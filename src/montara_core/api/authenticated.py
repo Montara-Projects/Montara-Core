@@ -54,6 +54,8 @@ def create_authenticated_server(port, origin, core, auth, *, pilot=False):
             self.connection.settimeout(15)
 
         def end_headers(self):
+            if getattr(self, "_response_context", None) is not None:
+                self.send_header("X-Montara-Session-Context", self._response_context)
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Referrer-Policy", "no-referrer")
             policy = ("default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
@@ -120,6 +122,7 @@ def create_authenticated_server(port, origin, core, auth, *, pilot=False):
             return body
 
         def _dispatch(self, method):
+            self._response_context = None
             if self.path == "/health" and method == "GET":
                 return super().do_GET()
             if self.headers.get_all("Host", []) != [host]:
@@ -159,6 +162,7 @@ def create_authenticated_server(port, origin, core, auth, *, pilot=False):
                 return self._redirect("/" if pilot else "/api/me", ((LOGIN, "", 0), (SESSION, session, auth.SESSION_TTL)))
             session = auth.session(self._cookie(SESSION))
             actor = session.account
+            self._response_context = session.context
             if method == "POST":
                 body = self._read_body()
                 context = body.pop("session_context", None)

@@ -26,6 +26,9 @@ async function api(path, body) {
         409:"Conflicto o límite de piloto",503:"Almacenamiento no disponible"})[res.status] || "Error de solicitud");
     const data = await res.json();
     if (path !== "/api/me") {
+        if (!context || res.headers.get("X-Montara-Session-Context") !== context) {
+            clear(); revalidatePending = true; throw new Error("La sesión cambió. Vuelve a confirmar.");
+        }
         const me = await api("/api/me");
         if (!context || me.session_context !== context || me.account_id !== account) {
             clear(); revalidatePending = true; throw new Error("La sesión cambió. Vuelve a confirmar.");
@@ -61,7 +64,8 @@ function render() {
         name => media.some(item => item.label === name));
     $("submit").disabled = busy || !summary?.recipe || (summary.jobs || []).some(j => ["queued","running"].includes(j.state));
     $("refresh").disabled = busy || !valid;
-    $("create").disabled = busy; $("projects").disabled = busy;
+    $("create").disabled = busy || !account; $("projects").disabled = busy || !account;
+    $("logout").disabled = busy || !account;
 }
 async function loadProjects() {
     const items = await api("/api/projects");
@@ -112,15 +116,15 @@ $("submit").addEventListener("click", () => run(async () => {
 }));
 $("refresh").addEventListener("click", () => run(refresh));
 $("logout").addEventListener("click", async () => {
-    if (busy) return;
-    busy = true;
+    if (busy || !account) return;
+    busy = true; render();
     try {
         const response = await fetch("/auth/logout",{method:"POST",headers:{"Content-Type":"application/json"},
             body:JSON.stringify({session_context:context}),credentials:"same-origin",cache:"no-store",redirect:"follow"});
         if (response.status === 401 || response.status === 409) {
             clear(); revalidatePending = true; throw new Error("La sesión cambió. Revisa la identidad.");
         }
-        if (!response.ok) throw new Error("No se confirmó el cierre de sesión.");
+        if (!response.ok || !response.redirected) throw new Error("No se confirmó el cierre de sesión.");
         clear(); status("Sesión cerrada.");
     } catch (error) { status(error.message); }
     finally { busy = false; render(); if (revalidatePending) await revalidate(); }
