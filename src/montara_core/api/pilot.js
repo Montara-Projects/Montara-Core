@@ -1,7 +1,7 @@
 "use strict";
 const $ = id => document.getElementById(id);
 let account = null, context = null, project = "", summary = null, busy = false, requestKey = null;
-let revalidatePending = false;
+let revalidatePending = false, sessionNotice = false;
 function status(message) { $("status").textContent = message; }
 function clear() {
     account = null; context = null; project = ""; summary = null; requestKey = null;
@@ -19,19 +19,18 @@ async function api(path, body) {
     }
     const res = await fetch(path, options);
     if (res.status === 401) { clear(); throw new Error("Sesión no disponible. Entra de nuevo."); }
-    if (res.status === 409 && (await res.clone().json()).error === "session_changed") {
-        clear(); revalidatePending = true; throw new Error("La sesión cambió. Revisa la identidad y vuelve a confirmar.");
+    if ((path !== "/api/me" && res.headers.get("X-Montara-Session-Context") !== context)
+        || (res.status === 409 && (await res.clone().json()).error === "session_changed")) {
+        sessionNotice = true; clear(); revalidatePending = true;
+        throw new Error("La sesión cambió. Revisa la identidad y vuelve a confirmar.");
     }
     if (!res.ok) throw new Error(({400:"Entrada no válida",404:"Recurso no disponible",
         409:"Conflicto o límite de piloto",503:"Almacenamiento no disponible"})[res.status] || "Error de solicitud");
     const data = await res.json();
     if (path !== "/api/me") {
-        if (!context || res.headers.get("X-Montara-Session-Context") !== context) {
-            clear(); revalidatePending = true; throw new Error("La sesión cambió. Vuelve a confirmar.");
-        }
         const me = await api("/api/me");
         if (!context || me.session_context !== context || me.account_id !== account) {
-            clear(); revalidatePending = true; throw new Error("La sesión cambió. Vuelve a confirmar.");
+            sessionNotice = true; clear(); revalidatePending = true; throw new Error("La sesión cambió. Vuelve a confirmar.");
         }
     }
     return data;
@@ -122,10 +121,10 @@ $("logout").addEventListener("click", async () => {
         const response = await fetch("/auth/logout",{method:"POST",headers:{"Content-Type":"application/json"},
             body:JSON.stringify({session_context:context}),credentials:"same-origin",cache:"no-store",redirect:"follow"});
         if (response.status === 401 || response.status === 409) {
-            clear(); revalidatePending = true; throw new Error("La sesión cambió. Revisa la identidad.");
+            sessionNotice = true; clear(); revalidatePending = true; throw new Error("La sesión cambió. Revisa la identidad.");
         }
         if (!response.ok || !response.redirected) throw new Error("No se confirmó el cierre de sesión.");
-        clear(); status("Sesión cerrada.");
+        clear(); sessionNotice = false; status("Sesión cerrada.");
     } catch (error) { status(error.message); }
     finally { busy = false; render(); if (revalidatePending) await revalidate(); }
 });
@@ -135,11 +134,13 @@ async function revalidate() {
     try {
         const me = await api("/api/me");
         if (me.session_context === context && me.account_id === account) return;
+        if (context !== null) sessionNotice = true;
         clear(); account = me.account_id; context = me.session_context;
         $("account").textContent = account; $("panel").hidden = false;
         $("login").hidden = true; $("logout").hidden = false;
-        await loadProjects(); status("Sesión activa.");
-    } catch (error) { clear(); status(error.message); }
+        await loadProjects(); status(sessionNotice ? "La sesión cambió. Revisa la identidad y vuelve a confirmar." : "Sesión activa.");
+        sessionNotice = false;
+    } catch (error) { clear(); revalidatePending = false; status(error.message); }
     finally { busy = false; render(); if (revalidatePending) void revalidate(); }
 }
 setInterval(() => {

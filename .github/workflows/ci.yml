@@ -28,3 +28,10 @@ jobs:
           "$RUNNER_TEMP/core-venv/bin/python" -I -c 'import pathlib, sys, montara_core; p = pathlib.Path(montara_core.__file__).resolve(); assert p.is_relative_to(pathlib.Path(sys.prefix).resolve()) and "site-packages" in p.parts; print("INSTALLED_PACKAGE=PASS")'
           "$RUNNER_TEMP/core-venv/bin/python" -I -m montara_core --check-config --config "$GITHUB_WORKSPACE/config.example.toml"
           "$RUNNER_TEMP/core-venv/bin/python" -I -m unittest discover -s "$GITHUB_WORKSPACE/tests" -v
+      - name: N1 focused Chromium session context (no render)
+        shell: bash
+        run: |
+          "$RUNNER_TEMP/core-venv/bin/python" -m pip install 'playwright==1.56.0'
+          "$RUNNER_TEMP/core-venv/bin/python" -m playwright install --with-deps chromium
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/core-venv/bin/python" -I -c 'import runpy,sys; sys.path.insert(0,sys.argv.pop(1)); runpy.run_path(sys.argv.pop(1),run_name="__main__")' "$GITHUB_WORKSPACE/tests" "$GITHUB_WORKSPACE/tests/session_context_browser.py"
