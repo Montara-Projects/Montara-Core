@@ -59,6 +59,21 @@ def main():
         auth = AuthenticationService(core.identity, provider, admitted={
             (idp.issuer, subject) for subject in pilot.allowed_subjects})
         server = create_authenticated_server(0, proxy.origin, core, auth, pilot=True)
+        # Record the real HTTP dispatch and response in the test process.
+        # No Playwright body round-trip or request interception; no mock reply.
+        fixture_posts, fixture_responses = [], []
+        handler = server.RequestHandlerClass
+        dispatch, send_json = handler._dispatch, handler._json
+        def track_dispatch(instance, method):
+            if method == "POST" and instance.path.endswith("/fixture"):
+                fixture_posts.append(instance.path)
+            return dispatch(instance, method)
+        def track_json(instance, status, payload):
+            if instance.command == "POST" and instance.path.endswith("/fixture"):
+                fixture_responses.append((instance.path,status,payload))
+            return send_json(instance,status,payload)
+        patches.enter_context(patch.object(handler,"_dispatch",track_dispatch))
+        patches.enter_context(patch.object(handler,"_json",track_json))
         proxy.target = server.server_port
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
@@ -138,9 +153,6 @@ def main():
                 roots = (bank, media, workspace, artifacts)
                 project_a = core.projects.list_projects(owner_a)[0].id
                 project_b = core.projects.list_projects(owner_b)[0].id
-                fixture_posts = []
-                shared.on("request", lambda request: fixture_posts.append(request.url)
-                          if request.method=="POST" and request.url.endswith("/fixture") else None)
                 def select(page,project):
                     page.locator("#projects").select_option(project)
                     expect(page.locator("#register")).to_be_enabled()
@@ -148,12 +160,15 @@ def main():
                 def stale_fixture(page,expected_owner,project):
                     before = durable_snapshot(core,roots)
                     count = len(fixture_posts)
+                    phase("stale-snapshot-ok")
                     with observe_fixture(core) as (calls,sql):
+                        phase("stale-click")
                         with page.expect_response(lambda r: r.url.endswith("/fixture") and r.request.method=="POST") as response:
                             page.locator("#register").click()
+                        phase("stale-response")
                         assert response.value.status == 409
-                        assert response.value.json()=={"error":"session_changed"}
                         assert response.value.url.endswith("/"+project+"/fixture")
+                        assert fixture_responses[count] == ("/api/projects/"+project+"/fixture",409,{"error":"session_changed"})
                         expect(page.locator("#account")).to_have_text(expected_owner)
                         expect(page.locator("#project-id")).to_have_text("")
                         expect(page.locator("#projects")).to_have_value("")
@@ -164,7 +179,7 @@ def main():
                         assert all(c.call_count==0 for c in calls)
                         assert not any(s.upper().startswith("BEGIN IMMEDIATE") for s in sql)
                     assert durable_snapshot(core,roots)==before
-                    assert len(fixture_posts)==count+1
+                    assert len(fixture_posts)==len(fixture_responses)==count+1
                 phase("select-fixture-a")
                 select(a,project_a)
                 a.evaluate("window.qaStale=true")
@@ -194,7 +209,8 @@ def main():
                     expect(a.locator("#media li")).to_have_count(3)
                     expect(a.locator("#status")).to_have_text("Listo.")
                     assert calls[0].call_count==calls[1].call_count==calls[2].call_count==1
-                assert len(fixture_posts)==3
+                assert len(fixture_posts)==len(fixture_responses)==3
+                assert fixture_responses[-1][1]==200
                 assert all((media/project_b/name).read_bytes()==blob for name,blob in data.items())
                 assert not (media/project_a).exists()
                 print("N1_FIXTURE_TWO_TABS=PASS; SAME_OWNER_ROTATION=PASS; NO_RETRY=PASS; ZERO_STALE_EFFECTS=PASS; EXPLICIT_B=PASS; RENDERS=0")
