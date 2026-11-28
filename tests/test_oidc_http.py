@@ -430,7 +430,9 @@ class OIDCHTTPTests(unittest.TestCase):
                    return_value=time.monotonic()+3601):
             self.assertEqual(self.request("POST","/api/projects",cookie=again,
                              body={"name":"expired","session_context":cb})[0],401)
-        self.assertEqual(len(self.get(again,"/api/projects")),1)
+        # Expiry pruning is irreversible, even after restoring the test clock.
+        self.assertEqual(self.request("GET","/api/me",cookie=again)[0],401)
+        self.assertEqual(len(self.core.projects.list_projects(bid)),1)
 
     def test_identity_concurrent_provisioning(self):
         with ThreadPoolExecutor(4) as pool:
