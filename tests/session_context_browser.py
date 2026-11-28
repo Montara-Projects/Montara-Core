@@ -10,6 +10,7 @@ from montara_core.api.authenticated import create_authenticated_server
 from montara_core.application.identity import AuthenticationService
 from montara_core.bootstrap.config import Config
 from montara_core.bootstrap.core import build_core
+from montara_core.domain.pilot import PilotSettings
 from pilot_browser_smoke import TestProxy
 from test_oidc_http import TestIdP
 
@@ -25,9 +26,15 @@ def main():
         secret.write_text(idp.secret)
         secret.chmod(0o600)
         settings = idp.settings(secret)
-        core = build_core(Config(sqlite_path=root/"core.db"))
+        media, workspace, artifacts, renderer, engine = [root/n for n in
+            ("media", "workspace", "artifacts", "renderer", "engine")]
+        for p in (media, workspace, artifacts, renderer, engine): p.mkdir()
+        pilot = PilotSettings(idp.issuer, ("owner-a", "owner-b"), renderer, engine)
+        core = build_core(Config(sqlite_path=root/"core.db", media_root=media,
+            workspace_root=workspace, artifact_root=artifacts, oidc=settings, pilot=pilot))
         provider = OIDCProvider(settings, idp.secret, ssl_context=idp.context)
-        auth = AuthenticationService(core.identity, provider)
+        auth = AuthenticationService(core.identity, provider, admitted={
+            (idp.issuer, subject) for subject in pilot.allowed_subjects})
         server = create_authenticated_server(0, proxy.origin, core, auth, pilot=True)
         proxy.target = server.server_port
         thread = threading.Thread(target=server.serve_forever, daemon=True)
