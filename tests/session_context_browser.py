@@ -1,6 +1,7 @@
 """N1: installed pilot, two tabs sharing cookies, no Engine or real media."""
 import os
 import hashlib
+import faulthandler
 from contextlib import ExitStack
 from unittest.mock import patch
 from pathlib import Path
@@ -19,7 +20,12 @@ from pilot_browser_smoke import TestProxy
 from test_oidc_http import TestIdP
 
 
+def phase(name):
+    print("N1_PHASE="+name, flush=True)
+
+
 def main():
+    phase("setup")
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         idp = TestIdP(root)
@@ -58,9 +64,13 @@ def main():
         thread.start()
         os.environ["NODE_EXTRA_CA_CERTS"] = str(root/"test-ca.pem")
         try:
+            phase("browser-start")
             with sync_playwright() as playwright:
                 browser = playwright.chromium.launch()
                 shared = browser.new_context(ignore_https_errors=True)
+                shared.set_default_timeout(10000)
+                shared.set_default_navigation_timeout(15000)
+                phase("first-login")
                 def choose(subject):
                     shared.add_cookies([{"name":"fixture-subject","value":subject,
                         "domain":"127.0.0.1","path":"/authorize","secure":True,"sameSite":"Lax"}])
@@ -81,6 +91,7 @@ def main():
                 a.locator("#name").fill("Stale draft")
                 a.evaluate("window.qaStale=true")
                 old = a.evaluate("fetch('/api/me').then(r=>r.json()).then(x=>x.session_context)")
+                phase("initial-rotation")
                 b = shared.new_page()
                 choose("owner-b")
                 b.goto(proxy.origin+"/auth/login")
@@ -100,6 +111,7 @@ def main():
                 expect(a.locator("#status")).to_contain_text("La sesión cambió")
                 assert len(core.projects.list_projects(owner_a)) == 1
                 assert core.projects.list_projects(owner_b) == []
+                phase("initial-stale-create-pass")
                 # Stale logout must not revoke B.
                 stale = b.evaluate("""ctx=>fetch('/auth/logout',{method:'POST',
                     headers:{'Content-Type':'application/json'},body:JSON.stringify({session_context:ctx})})
@@ -110,6 +122,7 @@ def main():
                 a.locator("#create").click()
                 expect(a.locator("#status")).to_have_text("Listo.")
                 assert len(core.projects.list_projects(owner_b)) == 1
+                phase("initial-explicit-b-pass")
                 # Actual focus hint after another rotation, even to a known user.
                 a.evaluate("window.qaStale=false")
                 choose("owner-a")
@@ -119,6 +132,7 @@ def main():
                 expect(a.locator("#account")).to_have_text(owner_a)
                 expect(a.locator("#project-id")).to_have_text("")
                 expect(a.locator("#projects option")).to_have_count(2)
+                phase("initial-focus-pass")
                 # Fixture-selected A -> B with actual shared cookie. Neither
                 # service nor bank may be entered, even if owner would reject.
                 roots = (bank, media, workspace, artifacts)
@@ -151,22 +165,28 @@ def main():
                         assert not any(s.upper().startswith("BEGIN IMMEDIATE") for s in sql)
                     assert durable_snapshot(core,roots)==before
                     assert len(fixture_posts)==count+1
+                phase("select-fixture-a")
                 select(a,project_a)
                 a.evaluate("window.qaStale=true")
                 choose("owner-b")
                 b.goto(proxy.origin+"/auth/login")
                 expect(b.locator("#status")).to_have_text("Sesión activa.")
+                phase("stale-fixture-a-to-b")
                 stale_fixture(a,owner_b,project_a)
+                phase("stale-fixture-a-to-b-pass")
                 # Rotate B to a new B session: owner would ACCEPT this exact
                 # selected project, so the guard alone prevents persistence.
                 select(a,project_b)
                 choose("owner-b")
                 b.goto(proxy.origin+"/auth/login")
                 expect(b.locator("#status")).to_have_text("Sesión activa.")
+                phase("stale-fixture-same-owner")
                 stale_fixture(a,owner_b,project_b)
+                phase("stale-fixture-same-owner-pass")
                 assert len(fixture_posts)==2
                 assert not (media/project_a).exists() and not (media/project_b).exists()
                 select(a,project_b)
+                phase("explicit-b-fixture")
                 with observe_fixture(core) as (calls,sql):
                     with a.expect_response(lambda r: r.url.endswith("/fixture") and r.request.method=="POST") as response:
                         a.locator("#register").click()
@@ -181,6 +201,7 @@ def main():
                 browser.close()
             print("N1_TWO_TABS=PASS; ZERO_STALE_WRITES=PASS; STALE_LOGOUT=PASS; FOCUS=PASS; RENDERS=0")
         finally:
+            phase("cleanup")
             server.shutdown()
             server.server_close()
             thread.join(timeout=5)
@@ -190,4 +211,10 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    # Bound test harness itself, not the product. A stalled browser or cleanup
+    # yields all thread stacks well before the job timeout; no false PASS.
+    faulthandler.dump_traceback_later(90, exit=True)
+    try:
+        main()
+    finally:
+        faulthandler.cancel_dump_traceback_later()
