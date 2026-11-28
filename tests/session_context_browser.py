@@ -1,5 +1,8 @@
 """N1: installed pilot, two tabs sharing cookies, no Engine or real media."""
 import os
+import hashlib
+from contextlib import ExitStack
+from unittest.mock import patch
 from pathlib import Path
 import tempfile
 import threading
@@ -10,7 +13,8 @@ from montara_core.api.authenticated import create_authenticated_server
 from montara_core.application.identity import AuthenticationService
 from montara_core.bootstrap.config import Config
 from montara_core.bootstrap.core import build_core
-from montara_core.domain.pilot import PilotSettings
+from montara_core.domain.pilot import PilotSettings, FIXTURES
+from test_fixture_bank import durable_snapshot, observe_fixture
 from pilot_browser_smoke import TestProxy
 from test_oidc_http import TestIdP
 
@@ -29,7 +33,20 @@ def main():
         media, workspace, artifacts, renderer, engine = [root/n for n in
             ("media", "workspace", "artifacts", "renderer", "engine")]
         for p in (media, workspace, artifacts, renderer, engine): p.mkdir()
-        pilot = PilotSettings(idp.issuer, ("owner-a", "owner-b"), renderer, engine)
+        bank = root/"bank"
+        bank.mkdir(mode=0o750)
+        data = {name: ("test-only:"+name).encode() for name in FIXTURES}
+        pins = tuple((name, hashlib.sha256(blob).hexdigest(), len(blob)) for name,blob in data.items())
+        for name,blob in data.items():
+            file = bank/name
+            file.write_bytes(blob)
+            file.chmod(0o440)
+        patches = ExitStack()
+        for name,value in (("montara_core.adapters.local_fixture.FIXTURE_PINS",pins),
+                           ("montara_core.adapters.sqlite_media.FIXTURE_PINS",pins),
+                           ("montara_core.adapters.local_fixture._BANK_OWNER",os.getuid())):
+            patches.enter_context(patch(name,value))
+        pilot = PilotSettings(idp.issuer, ("owner-a", "owner-b"), renderer, engine, fixture_bank_root=bank)
         core = build_core(Config(sqlite_path=root/"core.db", media_root=media,
             workspace_root=workspace, artifact_root=artifacts, oidc=settings, pilot=pilot))
         provider = OIDCProvider(settings, idp.secret, ssl_context=idp.context)
@@ -102,6 +119,65 @@ def main():
                 expect(a.locator("#account")).to_have_text(owner_a)
                 expect(a.locator("#project-id")).to_have_text("")
                 expect(a.locator("#projects option")).to_have_count(2)
+                # Fixture-selected A -> B with actual shared cookie. Neither
+                # service nor bank may be entered, even if owner would reject.
+                roots = (bank, media, workspace, artifacts)
+                project_a = core.projects.list_projects(owner_a)[0].id
+                project_b = core.projects.list_projects(owner_b)[0].id
+                fixture_posts = []
+                shared.on("request", lambda request: fixture_posts.append(request.url)
+                          if request.method=="POST" and request.url.endswith("/fixture") else None)
+                def select(page,project):
+                    page.locator("#projects").select_option(project)
+                    expect(page.locator("#register")).to_be_enabled()
+                    expect(page.locator("#register")).to_have_text("Preparar y registrar fixture autorizado")
+                def stale_fixture(page,expected_owner,project):
+                    before = durable_snapshot(core,roots)
+                    count = len(fixture_posts)
+                    with observe_fixture(core) as (calls,sql):
+                        with page.expect_response(lambda r: r.url.endswith("/fixture") and r.request.method=="POST") as response:
+                            page.locator("#register").click()
+                        assert response.value.status == 409
+                        assert response.value.json()=={"error":"session_changed"}
+                        assert response.value.url.endswith("/"+project+"/fixture")
+                        expect(page.locator("#account")).to_have_text(expected_owner)
+                        expect(page.locator("#project-id")).to_have_text("")
+                        expect(page.locator("#projects")).to_have_value("")
+                        expect(page.locator("#register")).to_be_disabled()
+                        expect(page.locator("#media li")).to_have_count(0)
+                        expect(page.locator("#status")).to_contain_text("La sesión cambió")
+                        expect(page.locator("#projects")).to_be_enabled()
+                        assert all(c.call_count==0 for c in calls)
+                        assert not any(s.upper().startswith("BEGIN IMMEDIATE") for s in sql)
+                    assert durable_snapshot(core,roots)==before
+                    assert len(fixture_posts)==count+1
+                select(a,project_a)
+                a.evaluate("window.qaStale=true")
+                choose("owner-b")
+                b.goto(proxy.origin+"/auth/login")
+                expect(b.locator("#status")).to_have_text("Sesión activa.")
+                stale_fixture(a,owner_b,project_a)
+                # Rotate B to a new B session: owner would ACCEPT this exact
+                # selected project, so the guard alone prevents persistence.
+                select(a,project_b)
+                choose("owner-b")
+                b.goto(proxy.origin+"/auth/login")
+                expect(b.locator("#status")).to_have_text("Sesión activa.")
+                stale_fixture(a,owner_b,project_b)
+                assert len(fixture_posts)==2
+                assert not (media/project_a).exists() and not (media/project_b).exists()
+                select(a,project_b)
+                with observe_fixture(core) as (calls,sql):
+                    with a.expect_response(lambda r: r.url.endswith("/fixture") and r.request.method=="POST") as response:
+                        a.locator("#register").click()
+                    assert response.value.status==200
+                    expect(a.locator("#media li")).to_have_count(3)
+                    expect(a.locator("#status")).to_have_text("Listo.")
+                    assert calls[0].call_count==calls[1].call_count==calls[2].call_count==1
+                assert len(fixture_posts)==3
+                assert all((media/project_b/name).read_bytes()==blob for name,blob in data.items())
+                assert not (media/project_a).exists()
+                print("N1_FIXTURE_TWO_TABS=PASS; SAME_OWNER_ROTATION=PASS; NO_RETRY=PASS; ZERO_STALE_EFFECTS=PASS; EXPLICIT_B=PASS; RENDERS=0")
                 browser.close()
             print("N1_TWO_TABS=PASS; ZERO_STALE_WRITES=PASS; STALE_LOGOUT=PASS; FOCUS=PASS; RENDERS=0")
         finally:
@@ -110,6 +186,7 @@ def main():
             thread.join(timeout=5)
             proxy.close()
             idp.close()
+            patches.close()
 
 
 if __name__ == "__main__":

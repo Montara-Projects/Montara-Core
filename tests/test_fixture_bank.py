@@ -4,6 +4,7 @@ Test-only substitute pins and bank UID; production pins and root ownership
 are checked separately, never configured by an HTTP client.
 """
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, ExitStack
 from dataclasses import replace
 import fcntl
 import hashlib
@@ -15,12 +16,14 @@ from pathlib import Path
 import stat
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
 from montara_core.adapters import local_fixture
 from montara_core.adapters.sqlite_core import SQLiteCoreStore
 from montara_core.application.identity import AuthenticationService, OIDCSettings
+from montara_core.adapters.sqlite_db import SQLiteDatabase
 from montara_core.application.ports import StorageError
 from montara_core.api.authenticated import create_authenticated_server, SESSION
 from montara_core.bootstrap.config import Config, ConfigError, load_config
@@ -29,6 +32,44 @@ from montara_core.domain.jobs import TransitionError
 from montara_core.domain.pilot import FIXTURE_PINS, FIXTURES, PilotSettings
 from montara_core.domain.projects import ProjectNotFound
 from test_pilot import TestProvider
+
+
+def durable_snapshot(core, roots):
+    """Inventory/digest/mode/inode and actual metadata rows (not just counts)."""
+    inventory = []
+    for root in roots:
+        for path in [root, *sorted(root.rglob("*"))]:
+            info = path.stat()
+            inventory.append((root.name, str(path.relative_to(root)),
+                stat.S_IMODE(info.st_mode), info.st_ino,
+                hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None))
+    with core.media._store._connection() as db:
+        rows = tuple(tuple(db.execute(f"SELECT * FROM {table} ORDER BY id"))
+                     for table in ("assets", "representations", "media_locations"))
+    return inventory, rows
+
+
+@contextmanager
+def observe_fixture(core):
+    """Keep actual implementation; observe entry points and SQLite statements."""
+    store = core.media._store
+    bank = store._fixture_bank
+    sql = []
+    original = SQLiteDatabase._connection
+    @contextmanager
+    def traced(instance):
+        with original(instance) as db:
+            db.set_trace_callback(sql.append)
+            yield db
+    with ExitStack() as stack:
+        service = stack.enter_context(patch.object(core.media, "prepare_fixture", wraps=core.media.prepare_fixture))
+        adapter = stack.enter_context(patch.object(store, "prepare_fixture", wraps=store.prepare_fixture))
+        calls = [service, adapter]
+        if bank is not None:
+            for name in ("prepare", "_bank", "_project", "_copy"):
+                calls.append(stack.enter_context(patch.object(bank, name, wraps=getattr(bank, name))))
+        stack.enter_context(patch.object(SQLiteDatabase, "_connection", traced))
+        yield calls, sql
 
 
 class FixtureBankTests(unittest.TestCase):
@@ -309,3 +350,87 @@ class FixtureBankTests(unittest.TestCase):
             self.assertIn(b'"/fixture", {}',script)
         finally:
             server.shutdown(); server.server_close(); thread.join(timeout=5)
+
+    def test_combined_fixture_context_precedes_service_fs_and_sql(self):
+        provider=TestProvider()
+        auth=AuthenticationService(self.core.identity,provider,
+             admitted={(self.issuer,s) for s in self.config.pilot.allowed_subjects})
+        def login(sub):
+            pending,_=auth.begin()
+            token=auth.complete(pending,provider.state,sub)
+            return token,auth.session(token).context
+        a,ca=login("a")
+        b,cb=login("b")
+        project=self.core.projects.create_project(self.b,"B empty").id
+        roots=(self.bank,self.media,self.work,self.artifacts)
+        path=f"/api/projects/{project}/fixture"
+        @contextmanager
+        def serve(core):
+            server=create_authenticated_server(0,self.oidc.public_origin,core,auth,pilot=True)
+            thread=threading.Thread(target=server.serve_forever,daemon=True)
+            thread.start()
+            def request(target,token,body,origin=True):
+                h={"Host":"pilot.invalid","Content-Type":"application/json"}
+                if token: h["Cookie"]=SESSION+"="+token
+                if origin: h["Origin"]=self.oidc.public_origin
+                conn=HTTPConnection("127.0.0.1",server.server_port,timeout=5)
+                try:
+                    conn.request("POST",target,body=json.dumps(body).encode(),headers=h)
+                    res=conn.getresponse()
+                    return res.status,json.loads(res.read())
+                finally: conn.close()
+            try: yield request
+            finally: server.shutdown(); server.server_close(); thread.join(timeout=5)
+        def reject(core,request,target,token,body,status,error,origin=True,foreign=False):
+            before=durable_snapshot(core,roots)
+            with observe_fixture(core) as (calls,sql):
+                self.assertEqual(request(target,token,body,origin),(status,{"error":error}))
+                if foreign:
+                    # Owner rejection may open and roll back the existing
+                    # write transaction; it must never reach the bank or DML.
+                    self.assertEqual([c.call_count for c in calls[:2]],[1,1])
+                    self.assertTrue(all(c.call_count==0 for c in calls[2:]))
+                else:
+                    self.assertTrue(all(c.call_count==0 for c in calls))
+                    self.assertFalse(any(s.upper().startswith("BEGIN IMMEDIATE") for s in sql))
+                self.assertFalse(any(s.lstrip().upper().startswith(("INSERT ","UPDATE ","DELETE ","REPLACE ")) for s in sql))
+            self.assertEqual(durable_snapshot(core,roots),before)
+        with serve(self.core) as request:
+            # B's own empty project: owner alone cannot explain the rejection.
+            for payload in ({},{"session_context":ca},{"session_context":42},
+                            {"session_context":"é"},{"session_context":""}):
+                reject(self.core,request,path,b,payload,409,"session_changed")
+            reject(self.core,request,path,None,{"session_context":cb},401,"authentication_required")
+            reject(self.core,request,path,b,{"session_context":cb},401,"authentication_required",origin=False)
+            reject(self.core,request,path,b,{"session_context":cb,"locator":"master.wav"},400,"invalid_request")
+            reject(self.core,request,f"/api/projects/{self.project}/fixture",b,
+                   {"session_context":cb},404,"not_found",foreign=True)
+            self.assertFalse((self.media/project).exists())
+            status,first=request(path,b,{"session_context":cb})
+            self.assertEqual(status,200)
+            self.assertEqual(len(first["media"]),3)
+            self.assertTrue(first["fixture_available"])
+            for name,data in self.data.items():
+                self.assertEqual((self.media/project/name).read_bytes(),data)
+            before=durable_snapshot(self.core,roots)
+            self.assertEqual(request(path,b,{"session_context":cb}),(200,first))
+            self.assertEqual(durable_snapshot(self.core,roots),before)
+            self.assertEqual(tuple(len(rows) for rows in before[1]),(3,3,3))
+            # Rate exhaustion on A does not reach any business function.
+            for _ in range(30): auth.allow_mutation(self.a)
+            reject(self.core,request,f"/api/projects/{self.project}/fixture",a,
+                   {"session_context":ca},401,"authentication_required")
+        disabled=build_core(replace(self.config,pilot=replace(self.config.pilot,fixture_bank_root=None)))
+        empty=self.core.projects.create_project(self.b,"disabled").id
+        with serve(disabled) as request:
+            before=durable_snapshot(disabled,roots)
+            with observe_fixture(disabled) as (calls,sql):
+                self.assertEqual(request(f"/api/projects/{empty}/fixture",b,{"session_context":cb}),
+                                 (404,{"error":"not_found"}))
+                self.assertFalse(any(s.upper().startswith("BEGIN IMMEDIATE") for s in sql))
+            self.assertEqual(durable_snapshot(disabled,roots),before)
+            self.assertFalse((self.media/empty).exists())
+        with serve(self.core) as request:
+            with patch("montara_core.application.identity.time.monotonic",return_value=time.monotonic()+3601):
+                reject(self.core,request,path,b,{"session_context":cb},401,"authentication_required")
+        print("FIXTURE_CONTEXT_PRE_DISPATCH=PASS; ZERO_FS_SQL=PASS; OWNER=PASS; REPLAY=PASS; OPT_OUT=PASS; RATE_ORIGIN_EXPIRY=PASS")
