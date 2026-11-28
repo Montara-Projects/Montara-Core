@@ -50,6 +50,7 @@ class Pending:
 class Session:
     account: str
     expires: float
+    context: str
 
 
 class AuthenticationService:
@@ -135,16 +136,19 @@ class AuthenticationService:
             self._sessions.pop(self._key(old_session), None)
             if len(self._sessions) >= self.CAPACITY:
                 raise AuthError("session capacity reached")
-            self._sessions[self._key(token)] = Session(account, time.monotonic()+self.SESSION_TTL)
+            self._sessions[self._key(token)] = Session(account, time.monotonic()+self.SESSION_TTL, self._token())
         return token
 
-    def actor(self, token):
+    def session(self, token):
         with self._lock:
             self._prune()
             session = self._sessions.get(self._key(token))
             if session is None:
                 raise AuthError("authentication required")
-            return session.account
+            return session
+
+    def actor(self, token):
+        return self.session(token).account
 
     def logout(self, token):
         with self._lock:
