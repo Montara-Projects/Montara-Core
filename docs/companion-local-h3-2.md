@@ -4,3 +4,9 @@
 
 Publicación: intención local fsync antes de commit, no tokens ni paths remotos; Core conserva resultado lógico y autorización. Recibo exacto autorizado por Core se verifica contra intención y candidato; link local sin overwrite en mismo filesystem, identidad inode y digest, marcador privado. Si resultado alterado/perdido, disponibilidad falla cerrada, no rerender automático. Candidato privado se conserva. No atomicidad distribuida ni seguridad de canal/nativa. Pruebas focalizadas sin render con bytes sintéticos, no afirmar MP4. La integración real depende de firmas definitivas #40 y oracle #41, no duplicar módulos. Una ejecución audiovisual canónica coordinada posterior sobre combinación exacta, no disparar workflows históricos por este delta.
 
+
+## Integración preparada
+
+`gate.py` sólo se ejecuta con combinación exacta de PR25/26/27 en rama separada. Autoridad opt-in schema6, authorize_execution antes de staging y antes de adapter, envelope y receipt schema1 verificados, catálogo fixture H2 provisionado localmente y raíces separadas antes de ejecución. Una llamada a execute_measured y verify_candidate de Eugenia, sin otro renderer. Tras commit lógico se simula ACK perdido, se revoca ejecución, se recupera en intérprete nuevo desde SQLite y journal con permiso de lectura fresco; segundo replay sin candidato privado. Si se pierde salida confirmada falla cerrada. Comprobar ausencia de originales/candidato en raíces de Core; contabilizar bytes de serialización del bridge in-process, NO captura egress de red. Mide disco asignado por checkpoints (no pico continuo) y high-water RSS (no agregado simultáneo). No subir medios ni journal/DB como artefacto, sólo quality-report saneado.
+
+Workflow de gate se añade exclusivamente a combinación aislada, no a PR26, para evitar H2 automático adicional. No modificar engine-h2.yml ni controlar CI de terceros. Si ocurre fallo después de H3_RENDER_START, no relanzar a ciegas.
