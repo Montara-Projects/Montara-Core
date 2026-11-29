@@ -1,0 +1,102 @@
+"""Persistent certificate registry in Core's existing SQLite lifecycle."""
+import time
+from montara_core.adapters.sqlite_db import SQLiteDatabase
+from montara_core.adapters.sqlite_jobs import SQLiteJobStore
+from montara_core.adapters.sqlite_publication import SQLitePublicationStore
+from montara_core.domain.channel import Peer, ChannelDenied, ChannelReplay, MAX_NONCES
+from montara_core.domain.jobs import JobState, TransitionError
+
+
+class SQLiteChannelStore(SQLiteDatabase):
+    @staticmethod
+    def _peer(db, fingerprint):
+        row=db.execute("SELECT d.owner_id,d.id,d.project_id,d.origin,d.environment "
+            "FROM channel_credentials c JOIN channel_devices d ON d.id=c.device_id "
+            "JOIN projects p ON p.id=d.project_id AND p.owner_id=d.owner_id "
+            "WHERE c.fingerprint=? AND c.revoked=0 AND d.revoked=0 AND c.expires>?",
+            (fingerprint,int(time.time()))).fetchone()
+        if row is None:
+            raise ChannelDenied("peer denied")
+        return Peer(fingerprint,*row)
+
+    @staticmethod
+    def _device(db, actor, device_id):
+        row=db.execute("SELECT d.project_id,d.revoked FROM channel_devices d JOIN projects p "
+                       "ON p.id=d.project_id AND p.owner_id=d.owner_id WHERE d.id=? AND d.owner_id=?",
+                       (device_id,actor)).fetchone()
+        if row is None or row[1]:
+            raise ChannelDenied("device denied")
+        return row[0]
+
+    def enroll_channel(self, actor, project, device_id, origin, environment, fingerprint, expires):
+        with self._connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if not db.execute("SELECT 1 FROM projects WHERE id=? AND owner_id=?",(project,actor)).fetchone():
+                raise ChannelDenied("project denied")
+            if db.execute("SELECT 1 FROM channel_devices WHERE id=?",(device_id,)).fetchone() or db.execute(
+                    "SELECT 1 FROM channel_credentials WHERE fingerprint=?",(fingerprint,)).fetchone():
+                raise ChannelDenied("credential or device already registered")
+            db.execute("INSERT INTO channel_devices VALUES (?,?,?,?,?,0)",(device_id,actor,project,origin,environment))
+            db.execute("INSERT INTO channel_credentials VALUES (?,?,?,0)",(fingerprint,device_id,expires))
+
+    @staticmethod
+    def _retire(db, device_id):
+        db.execute("UPDATE channel_credentials SET revoked=1 WHERE device_id=?",(device_id,))
+        db.execute("DELETE FROM companion_grants WHERE attempt_id IN "
+                   "(SELECT attempt_id FROM channel_assignments WHERE device_id=?)",(device_id,))
+
+    def rotate_channel(self, actor, device_id, fingerprint, expires):
+        with self._connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            self._device(db,actor,device_id)
+            if db.execute("SELECT 1 FROM channel_credentials WHERE fingerprint=?",(fingerprint,)).fetchone():
+                raise ChannelDenied("credential already registered")
+            self._retire(db,device_id)
+            db.execute("INSERT INTO channel_credentials VALUES (?,?,?,0)",(fingerprint,device_id,expires))
+
+    def revoke_channel(self, actor, device_id):
+        with self._connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            self._device(db,actor,device_id)
+            self._retire(db,device_id)
+            db.execute("UPDATE channel_devices SET revoked=1 WHERE id=?",(device_id,))
+
+    def assign_channel(self, actor, ref, device_id, request_id):
+        with self._connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            project=self._device(db,actor,device_id)
+            job,_=SQLitePublicationStore._export_authority(db,actor,ref)
+            if job.project_id!=project or job.state!=JobState.RUNNING or not db.execute(
+                    "SELECT 1 FROM companion_tasks WHERE task_id=?",(ref.task_id,)).fetchone():
+                raise ChannelDenied("assignment denied")
+            existing=db.execute("SELECT device_id,request_id FROM channel_assignments WHERE attempt_id=?",(ref.id,)).fetchone()
+            if existing==(device_id,request_id):
+                return
+            if existing or db.execute("SELECT 1 FROM companion_deliveries WHERE attempt_id=?",(ref.id,)).fetchone() or db.execute(
+                    "SELECT 1 FROM channel_assignments WHERE request_id=?",(request_id,)).fetchone():
+                raise ChannelDenied("assignment conflict")
+            db.execute("INSERT INTO channel_assignments VALUES (?,?,?)",(ref.id,device_id,request_id))
+
+    def consume_channel_nonce(self, fingerprint, nonce):
+        with self._connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            peer=self._peer(db,fingerprint)
+            if db.execute("SELECT 1 FROM channel_nonces WHERE fingerprint=? AND nonce=?",(fingerprint,nonce)).fetchone():
+                raise ChannelReplay("nonce consumed")
+            if db.execute("SELECT count(*) FROM channel_nonces WHERE fingerprint=?",(fingerprint,)).fetchone()[0]>=MAX_NONCES:
+                raise ChannelReplay("credential capacity")
+            db.execute("INSERT INTO channel_nonces VALUES (?,?)",(fingerprint,nonce))
+            return peer
+
+    def check_channel_peer(self, db, peer, actor, ref, project):
+        if not isinstance(peer,Peer) or self._peer(db,peer.fingerprint)!=peer or peer.actor!=actor or peer.project!=project:
+            raise ChannelDenied("peer denied")
+        if not db.execute("SELECT 1 FROM channel_assignments WHERE attempt_id=? AND device_id=?",
+                          (ref.id,peer.device_id)).fetchone():
+            raise ChannelDenied("assignment denied")
+
+    @staticmethod
+    def check_channel_request(db,ref,request_id):
+        if not db.execute("SELECT 1 FROM channel_assignments WHERE attempt_id=? AND request_id=?",
+                          (ref.id,request_id)).fetchone():
+            raise ChannelDenied("delivery denied")
