@@ -1,0 +1,361 @@
+"""H3.2 Linux-only local fixture boundary; no device auth or remote API."""
+from contextlib import contextmanager
+from dataclasses import dataclass
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import stat
+import time
+
+from montara_core.domain.execution import (
+    ExecutionSpec, InputFile, OutputProfile, Shot, canonical_json,
+    snapshot_digest, spec_document, stage_semantics,
+)
+
+
+class LocalError(RuntimeError):
+    pass
+
+
+def require(condition, message):
+    if not condition:
+        raise LocalError(message)
+
+
+def name(value):
+    require(isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", value),
+            "invalid identifier")
+    return value
+
+
+def locator(value):
+    require(isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,180}", value)
+            and value not in {".", ".."}, "invalid local selection")
+    return value
+
+
+def fingerprint(info):
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+class Root:
+    """Trusted picker chooses an absolute directory; retain its original identity.
+
+    Linux-only; ancestors of the configured private root are operator trusted.
+    No claim of isolation against a malicious process running as the same UID.
+    """
+    def __init__(self, path):
+        self.path = Path(path)
+        require(self.path.is_absolute() and self.path.resolve() == self.path,
+                "root must be canonical")
+        with self.open() as fd:
+            info = os.fstat(fd)
+            self.identity = (info.st_dev, info.st_ino)
+
+    @contextmanager
+    def open(self):
+        fd = os.open(self.path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            info = os.fstat(fd)
+            if hasattr(self, "identity"):
+                require(self.identity == (info.st_dev, info.st_ino), "root changed")
+            yield fd
+        finally:
+            os.close(fd)
+
+
+@contextmanager
+def regular(fd, filename):
+    descriptor = os.open(locator(filename), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                         dir_fd=fd)
+    with os.fdopen(descriptor, "rb") as stream:
+        require(stat.S_ISREG(os.fstat(stream.fileno()).st_mode), "not regular")
+        yield stream
+
+
+def hash_stream(stream, *, limit, target=None):
+    before = os.fstat(stream.fileno())
+    require(0 < before.st_size <= limit, "byte limit")
+    h = hashlib.sha256()
+    size = 0
+    while chunk := stream.read(1024 * 1024):
+        size += len(chunk)
+        require(size <= limit, "byte limit")
+        h.update(chunk)
+        if target is not None:
+            target.write(chunk)
+    require(fingerprint(before) == fingerprint(os.fstat(stream.fileno()))
+            and size == before.st_size, "file changed while reading")
+    return h.hexdigest(), size
+
+
+@dataclass(frozen=True)
+class Binding:
+    root: Root
+    filename: str
+    sha256: str
+    size_bytes: int
+
+
+class Registry:
+    """Trusted local selection, scoped to environment/owner/project/rep/revision."""
+    def __init__(self, *, max_file=32 * 1024 * 1024, max_total=96 * 1024 * 1024):
+        self.bindings = {}
+        self.max_file = max_file
+        self.max_total = max_total
+
+    @staticmethod
+    def key(context, source):
+        return (*context, source["representation_id"], source["revision"])
+
+    def register(self, context, source, root, filename):
+        require(len(context) == 4 and all(isinstance(x, str) and x for x in context),
+                "invalid local scope")
+        require(source["role"] == "original", "HQ requires original")
+        root = Root(root)
+        with root.open() as fd, regular(fd, filename) as stream:
+            actual = hash_stream(stream, limit=self.max_file)
+        require(actual == (source["sha256"], source["size_bytes"]), "source identity mismatch")
+        key = self.key(context, source)
+        binding = Binding(root, locator(filename), *actual)
+        previous = self.bindings.get(key)
+        require(previous is None or (previous.sha256, previous.size_bytes) == actual,
+                "revision already bound to other bytes")
+        self.bindings[key] = binding
+
+    def stage(self, context, sources, snapshot, snapshot_sha256, scope, workspace_root):
+        """Snapshot is Core supplied; no path is accepted from it."""
+        require(snapshot_digest(snapshot) == snapshot_sha256
+                and snapshot["stage_semantics"] == stage_semantics(), "snapshot or pin mismatch")
+        expected = {x["representation_id"]: x for x in snapshot["inputs"]}
+        require(len(expected) == len(snapshot["inputs"]) == len(sources)
+                and {x["representation_id"] for x in sources} == set(expected),
+                "source set mismatch")
+        require(sum(x["size_bytes"] for x in sources) <= self.max_total, "total byte limit")
+        require(all(x["role"] == "original" and 0 < x["size_bytes"] <= self.max_file
+                    and expected[x["representation_id"]] == {
+                        k: x[k] for k in ("representation_id", "sha256", "size_bytes")}
+                    for x in sources), "source role or identity mismatch")
+        require(context == (scope["environment"], scope["owner"], scope["project"], scope["device"]),
+                "scope mismatch")
+        # Reject missing bindings before allocating any workspace.
+        require(all(self.key(context, source) in self.bindings for source in sources),
+                "source not registered for scope")
+        root = Root(workspace_root)
+        attempt = name(scope["attempt"])
+        start = time.monotonic()
+        # Exclusive attempt directory. Never reuse or delete an existing workspace.
+        with root.open() as fd:
+            os.mkdir(attempt, 0o700, dir_fd=fd)
+            os.fsync(fd)
+        workspace = root.path / attempt
+        work = Root(workspace)
+        inputs = []
+        with work.open() as dst:
+            for source in sources:
+                rep = name(source["representation_id"])
+                binding = self.bindings.get(self.key(context, source))
+                require(binding is not None, "source not registered for scope")
+                require((binding.sha256, binding.size_bytes) ==
+                        (source["sha256"], source["size_bytes"]), "registry identity mismatch")
+                suffix = Path(binding.filename).suffix.lower()
+                require(suffix in {".mp4", ".mov", ".wav"}, "unsupported H2 suffix")
+                filename = rep + suffix
+                with binding.root.open() as src, regular(src, binding.filename) as stream:
+                    out = os.open(filename, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                                  0o600, dir_fd=dst)
+                    with os.fdopen(out, "wb") as target:
+                        actual = hash_stream(stream, limit=min(self.max_file, source["size_bytes"]),
+                                             target=target)
+                        target.flush()
+                        os.fsync(target.fileno())
+                    require(actual == (source["sha256"], source["size_bytes"]), "staged bytes changed")
+                inputs.append(InputFile(rep, workspace / filename, *actual))
+            os.fsync(dst)
+        spec = ExecutionSpec(scope["job"], scope["task"], attempt, scope["generation"],
+                             snapshot["recipe_revision_id"], tuple(inputs),
+                             snapshot["master_representation_id"],
+                             tuple(Shot(**s) for s in snapshot["shots"]),
+                             OutputProfile(**snapshot["profile"]), workspace, snapshot_sha256)
+        require(spec_document(spec) == snapshot, "portable spec mismatch")
+        return spec, {"stage_sec": time.monotonic() - start,
+                      "staged_bytes": sum(x.size_bytes for x in inputs)}
+
+
+def validate_envelope(envelope, expected_digest, expected_scope, request_id):
+    """Trusted in-process adapter: verify complete envelope before file I/O."""
+    digest = hashlib.sha256(canonical_json(envelope).encode("utf-8")).hexdigest()
+    require(digest == expected_digest, "envelope digest mismatch")
+    require(envelope.get("schema") == 1 and type(envelope.get("protocol")) is int
+            and envelope["protocol"] == 1
+            and envelope.get("capability") == "export.stage-engineering-v0"
+            and envelope.get("profile") == "stage-engineering-v0",
+            "operation capability or profile incompatible")
+    require(envelope["scope"] == expected_scope and envelope["request_id"] == request_id
+            and expected_scope["operation"] == "export", "execution scope mismatch")
+    require(snapshot_digest(envelope["snapshot"]) == envelope["snapshot_sha256"]
+            and envelope["snapshot"]["stage_semantics"] == stage_semantics(),
+            "snapshot or pin mismatch")
+    require(envelope["snapshot"]["profile"] == {
+        "width": 1920, "height": 1080, "fps": 30, "video_codec": "h264",
+        "audio_codec": "aac", "container": "mp4"}, "profile incompatible")
+    require(0 < envelope["max_candidate_bytes"] <= 256 * 1024 * 1024,
+            "candidate byte limit")
+    return envelope
+
+
+def verify_portable_receipt(record, receipt):
+    """Exact schema-1 Core receipt, no inferred availability and no paths."""
+    scope, manifest = record["scope"], record["manifest"]
+    expected = {
+        "schema": 1, "receipt_id": scope["attempt"], "job_id": scope["job"],
+        "task_id": scope["task"], "attempt_id": scope["attempt"],
+        "generation": scope["generation"], "recipe_revision_id": manifest["recipe_revision_id"],
+        "snapshot_sha256": manifest["snapshot_sha256"],
+        "envelope_sha256": record["envelope_sha256"], "request_id": record["request_id"],
+        "sha256": manifest["candidate"]["sha256"],
+        "size_bytes": manifest["candidate"]["size_bytes"],
+        "stage_semantics": manifest["stage_semantics"],
+        "location": {"kind": "local", "id": record["location_id"], "device": scope["device"]},
+        "availability": "unverified_local",
+    }
+    return receipt == expected
+
+
+class Publication:
+    """Local journal in a private authorized destination, no Core media transfer.
+
+    The Core receipt is the authority; candidate/link presence is not success.
+    On loss after commit, reconcile with a freshly authorized receipt.
+    The same private attempt workspace is retained; never delete referenced bytes.
+    """
+    def __init__(self, destination, *, max_candidate=64 * 1024 * 1024):
+        self.root = Root(destination)
+        self.limit = max_candidate
+
+    def _candidate(self, workspace, expected):
+        root = Root(Path(workspace) / "engine")
+        with root.open() as fd, regular(fd, "candidate.mp4") as stream:
+            actual = hash_stream(stream, limit=self.limit)
+        require(actual == (expected["sha256"], expected["size_bytes"]),
+                "candidate bytes unavailable or altered")
+        return root
+
+    @staticmethod
+    def _journal_name(attempt):
+        return name(attempt) + ".json"
+
+    def prepare(self, *, scope, envelope_sha256, request_id, manifest, workspace, location_id):
+        """Durable intent before calling Core.commit; no token or path in journal."""
+        attempt = name(scope["attempt"])
+        name(location_id)
+        expected = manifest["candidate"]
+        self._candidate(workspace, expected)
+        record = {"scope": scope, "envelope_sha256": envelope_sha256,
+                  "request_id": request_id, "manifest": manifest,
+                  "location_id": location_id, "filename": location_id + ".mp4"}
+        require(manifest["attempt_id"] == attempt and manifest["job_id"] == scope["job"]
+                and manifest["task_id"] == scope["task"]
+                and manifest["generation"] == scope["generation"], "manifest scope mismatch")
+        with self.root.open() as fd:
+            # Create immutable intent atomically by link from an fsynced temp file.
+            temp = attempt + "." + secrets.token_hex(8) + ".partial"
+            out = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                          0o600, dir_fd=fd)
+            with os.fdopen(out, "w", encoding="utf-8") as stream:
+                stream.write(canonical_json(record))
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.link(temp, self._journal_name(attempt), src_dir_fd=fd, dst_dir_fd=fd,
+                    follow_symlinks=False)
+            os.fsync(fd)
+            os.unlink(temp, dir_fd=fd)
+            os.fsync(fd)
+        return record
+
+    def read_intent(self, attempt):
+        with self.root.open() as fd, regular(fd, self._journal_name(attempt)) as stream:
+            require(os.fstat(stream.fileno()).st_size <= 1024 * 1024, "journal too large")
+            return json.loads(stream.read())
+
+    def reconcile(self, *, attempt, workspace, receipt, verify_receipt):
+        """verify_receipt maps the authoritative Core receipt to this exact intent.
+
+        No remote bytes or path accepted. Caller must obtain the receipt with
+        a fresh authorized Core read, not by trusting a local record.
+        """
+        record = self.read_intent(attempt)
+        require(record["scope"]["attempt"] == attempt, "journal scope mismatch")
+        require(verify_receipt(record, receipt), "receipt mismatch")
+        expected = record["manifest"]["candidate"]
+        target = locator(record["filename"])
+        require(target == name(record["location_id"]) + ".mp4", "journal target mismatch")
+        with self.root.open() as fd:
+            completed = self._read_marker(fd, attempt + ".confirmed")
+            pending = self._read_marker(fd, attempt + ".published")
+            if completed is not None:
+                require(completed == pending, "publication marker conflict")
+            try:
+                with regular(fd, target) as stream:
+                    actual = hash_stream(stream, limit=self.limit)
+                    info = os.fstat(stream.fileno())
+            except FileNotFoundError:
+                require(completed is None, "published result missing")
+            else:
+                require(actual == (expected["sha256"], expected["size_bytes"]),
+                        "destination collision or altered result")
+                marker = {"filename": target, "dev": info.st_dev, "ino": info.st_ino}
+                require(pending == marker, "unowned destination")
+                if completed is None:
+                    self._write_marker(fd, attempt + ".confirmed", marker)
+                return self.root.path / target
+            source = self._candidate(workspace, expected)
+            with source.open() as src, regular(src, "candidate.mp4") as stream:
+                info = os.fstat(stream.fileno())
+                marker = {"filename": target, "dev": info.st_dev, "ino": info.st_ino}
+                # An interruption before link is recoverable only from the exact inode.
+                if pending is None:
+                    self._write_marker(fd, attempt + ".published", marker)
+                else:
+                    require(pending == marker, "candidate inode changed")
+                require(hash_stream(stream, limit=self.limit) ==
+                        (expected["sha256"], expected["size_bytes"]), "candidate changed")
+                os.fsync(stream.fileno())
+                os.link("candidate.mp4", target, src_dir_fd=src, dst_dir_fd=fd,
+                        follow_symlinks=False)
+                os.fsync(fd)
+                with regular(fd, target) as linked:
+                    require(os.path.samestat(info, os.fstat(linked.fileno())),
+                            "candidate changed at publication")
+                    require(hash_stream(linked, limit=self.limit) ==
+                            (expected["sha256"], expected["size_bytes"]),
+                            "published bytes changed")
+                self._write_marker(fd, attempt + ".confirmed", marker)
+            return self.root.path / target
+
+    @staticmethod
+    def _write_marker(fd, marker, record):
+        # Atomic durable marker, no overwrite; a partial file is not authority.
+        temp = marker + "." + secrets.token_hex(8) + ".tmp"
+        out = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                      0o600, dir_fd=fd)
+        with os.fdopen(out, "w", encoding="utf-8") as stream:
+            stream.write(canonical_json(record))
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.link(temp, marker, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
+        os.fsync(fd)
+        os.unlink(temp, dir_fd=fd)
+        os.fsync(fd)
+
+    @staticmethod
+    def _read_marker(fd, marker):
+        try:
+            with regular(fd, marker) as stream:
+                require(os.fstat(stream.fileno()).st_size < 4096, "invalid marker")
+                return json.loads(stream.read())
+        except FileNotFoundError:
+            return None
