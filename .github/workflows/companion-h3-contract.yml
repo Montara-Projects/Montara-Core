@@ -1,0 +1,20 @@
+name: H3 Companion contract model
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'experiments/companion_h3/**'
+      - '.github/workflows/companion-h3-contract.yml'
+      - 'docs/companion-contract-h3-1.md'
+permissions:
+  contents: read
+jobs:
+  contract-model:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m unittest discover -s experiments/companion_h3 -v
