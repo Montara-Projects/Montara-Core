@@ -20,10 +20,11 @@ class ContractTests(unittest.TestCase):
         self.request = Request(self.scope, "request", digest(b"recipe"), (self.source,))
         self.authority = Authority()
         self.authority.activate(self.scope)
-        self.token = self.authority.issue(self.scope, 100)
+        self.token = self.authority.issue(self.request, 100)
         self.transport = TransferLedger()
         self.local = LocalHarness(self.authority, self.scope,
                                   {("rep", "rev"): self.path}, self.transport)
+        self.local.handshake(1, 1, CAPS, CAPS)
         self.now = 10
 
     def run_job(self, request=None, token=None, before_publish=lambda: None):
@@ -41,6 +42,16 @@ class ContractTests(unittest.TestCase):
     def test_required_missing(self):
         with self.assertRaisesRegex(Rejected, "capability"):
             negotiate(1, 1, CAPS, {"export.real.v1"})
+
+    def test_no_handshake(self):
+        self.local.negotiated = None
+        with self.assertRaisesRegex(Rejected, "handshake"):
+            self.run_job()
+
+    def test_snapshot_bound_before_first_render(self):
+        with self.assertRaisesRegex(Rejected, "snapshot"):
+            self.run_job(replace(self.request, recipe_sha256=digest(b"changed")))
+        self.assertEqual(self.local.renders, 0)
 
     def test_roundtrip_replay(self):
         first = self.run_job()
@@ -62,6 +73,7 @@ class ContractTests(unittest.TestCase):
     def test_grant_bound_even_on_other_device(self):
         scope = replace(self.scope, device="another")
         other = LocalHarness(self.authority, scope, {}, self.transport)
+        other.handshake(1, 1, CAPS, CAPS)
         with self.assertRaisesRegex(Rejected, "grant"):
             other.run(replace(self.request, scope=scope), self.token, lambda: 10)
 
@@ -85,9 +97,11 @@ class ContractTests(unittest.TestCase):
         with self.assertRaisesRegex(Rejected, "stale"):
             self.run_job(before_publish=lambda: self.authority.activate(newer))
         self.assertFalse(self.authority.receipts)
-        token = self.authority.issue(newer, 100)
+        next_request = replace(self.request, scope=newer)
+        token = self.authority.issue(next_request, 100)
         local = LocalHarness(self.authority, newer, {("rep", "rev"): self.path}, self.transport)
-        local.run(replace(self.request, scope=newer), token, lambda: 10)
+        local.handshake(1, 1, CAPS, CAPS)
+        local.run(next_request, token, lambda: 10)
         self.assertEqual(len(self.authority.receipts), 1)
         with self.assertRaisesRegex(Rejected, "stale"):
             self.run_job()
@@ -96,13 +110,16 @@ class ContractTests(unittest.TestCase):
         self.run_job()
         for request in (replace(self.request, recipe_sha256=digest(b"different")),
                         replace(self.request, request_id="new")):
-            with self.assertRaisesRegex(Rejected, "conflict"):
+            with self.assertRaisesRegex(Rejected, "snapshot"):
                 self.run_job(request)
+            with self.assertRaisesRegex(Rejected, "conflict"):
+                self.run_job(request, self.authority.issue(request, 100))
         self.assertEqual(self.local.renders, 1)
 
     def test_missing_revision(self):
+        request = replace(self.request, sources=(replace(self.source, revision="other"),))
         with self.assertRaisesRegex(Rejected, "missing"):
-            self.run_job(replace(self.request, sources=(replace(self.source, revision="other"),)))
+            self.run_job(request, self.authority.issue(request, 100))
 
     def test_partial_fingerprint_collision(self):
         self.path.write_bytes(b"A" * 65536 + b"change" + b"Z" * 65536)
@@ -111,8 +128,9 @@ class ContractTests(unittest.TestCase):
             self.run_job()
 
     def test_proxy_rejected(self):
+        request = replace(self.request, sources=(replace(self.source, kind="proxy"),))
         with self.assertRaisesRegex(Rejected, "hq_requires"):
-            self.run_job(replace(self.request, sources=(replace(self.source, kind="proxy"),)))
+            self.run_job(request, self.authority.issue(request, 100))
 
     def test_no_original_transfer(self):
         with self.assertRaisesRegex(Rejected, "transfer"):

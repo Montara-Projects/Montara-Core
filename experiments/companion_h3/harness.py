@@ -66,6 +66,11 @@ class Receipt:
     size: int
 
 
+def request_fingerprint(request):
+    return digest(json.dumps(asdict(request), sort_keys=True,
+                             separators=(",", ":")).encode())
+
+
 class Authority:
     """In-process trusted Core double: deliberately not persistent or networked."""
     def __init__(self):
@@ -84,11 +89,12 @@ class Authority:
             raise Rejected("generation_not_increasing")
         self.active[key] = scope
 
-    def issue(self, scope, expires):
+    def issue(self, request, expires):
+        scope = request.scope
         if scope.operation != "export" or self.active.get(self.task_key(scope)) != scope:
             raise Rejected("attempt_stale")
         token = secrets.token_urlsafe(32)
-        self.grants[token] = (scope, expires)
+        self.grants[token] = (scope, expires, request_fingerprint(request))
         return token
 
     def revoke(self, token):
@@ -103,6 +109,8 @@ class Authority:
 
     def lookup(self, request, token, now, fingerprint):
         self.check(request.scope, token, now)
+        if fingerprint != request_fingerprint(request) or self.grants[token][2] != fingerprint:
+            raise Rejected("snapshot_denied")
         record = self.receipts.get(self.task_key(request.scope))
         if record is None:
             return None
@@ -143,14 +151,20 @@ class LocalHarness:
         self.bindings = dict(bindings)
         self.transport = transport
         self.renders = 0
+        self.negotiated = None
+
+    def handshake(self, peer_min, peer_max, offered, required):
+        self.negotiated = negotiate(peer_min, peer_max, offered, required)
+        return self.negotiated
 
     def run(self, request, token, clock, before_publish=lambda: None):
+        if self.negotiated is None or not CAPS.issubset(self.negotiated[1]):
+            raise Rejected("handshake_required")
         if request.scope != self.scope:
             raise Rejected("local_scope_denied")
         if not request.sources or not request.request_id:
             raise Rejected("invalid_request")
-        fingerprint = digest(json.dumps(asdict(request), sort_keys=True,
-                                        separators=(",", ":")).encode())
+        fingerprint = request_fingerprint(request)
         prior = self.authority.lookup(request, token, clock(), fingerprint)
         if prior is not None:
             return prior
