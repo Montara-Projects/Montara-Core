@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import stat
 import time
 
@@ -111,7 +112,7 @@ class Registry:
         return (*context, source["representation_id"], source["revision"])
 
     def register(self, context, source, root, filename):
-        require(len(context) == 3 and all(isinstance(x, str) and x for x in context),
+        require(len(context) == 4 and all(isinstance(x, str) and x for x in context),
                 "invalid local scope")
         require(source["role"] == "original", "HQ requires original")
         root = Root(root)
@@ -138,8 +139,11 @@ class Registry:
                     and expected[x["representation_id"]] == {
                         k: x[k] for k in ("representation_id", "sha256", "size_bytes")}
                     for x in sources), "source role or identity mismatch")
-        require(context == (scope["environment"], scope["owner"], scope["project"]),
+        require(context == (scope["environment"], scope["owner"], scope["project"], scope["device"]),
                 "scope mismatch")
+        # Reject missing bindings before allocating any workspace.
+        require(all(self.key(context, source) in self.bindings for source in sources),
+                "source not registered for scope")
         root = Root(workspace_root)
         attempt = name(scope["attempt"])
         start = time.monotonic()
@@ -181,6 +185,46 @@ class Registry:
                       "staged_bytes": sum(x.size_bytes for x in inputs)}
 
 
+def validate_envelope(envelope, expected_digest, expected_scope, request_id):
+    """Trusted in-process adapter: verify complete envelope before file I/O."""
+    digest = hashlib.sha256(canonical_json(envelope).encode("utf-8")).hexdigest()
+    require(digest == expected_digest, "envelope digest mismatch")
+    require(envelope.get("schema") == 1 and type(envelope.get("protocol")) is int
+            and envelope["protocol"] == 1
+            and envelope.get("capability") == "export.stage-engineering-v0"
+            and envelope.get("profile") == "stage-engineering-v0",
+            "operation capability or profile incompatible")
+    require(envelope["scope"] == expected_scope and envelope["request_id"] == request_id
+            and expected_scope["operation"] == "export", "execution scope mismatch")
+    require(snapshot_digest(envelope["snapshot"]) == envelope["snapshot_sha256"]
+            and envelope["snapshot"]["stage_semantics"] == stage_semantics(),
+            "snapshot or pin mismatch")
+    require(envelope["snapshot"]["profile"] == {
+        "width": 1920, "height": 1080, "fps": 30, "video_codec": "h264",
+        "audio_codec": "aac", "container": "mp4"}, "profile incompatible")
+    require(0 < envelope["max_candidate_bytes"] <= 256 * 1024 * 1024,
+            "candidate byte limit")
+    return envelope
+
+
+def verify_portable_receipt(record, receipt):
+    """Exact schema-1 Core receipt, no inferred availability and no paths."""
+    scope, manifest = record["scope"], record["manifest"]
+    expected = {
+        "schema": 1, "receipt_id": scope["attempt"], "job_id": scope["job"],
+        "task_id": scope["task"], "attempt_id": scope["attempt"],
+        "generation": scope["generation"], "recipe_revision_id": manifest["recipe_revision_id"],
+        "snapshot_sha256": manifest["snapshot_sha256"],
+        "envelope_sha256": record["envelope_sha256"], "request_id": record["request_id"],
+        "sha256": manifest["candidate"]["sha256"],
+        "size_bytes": manifest["candidate"]["size_bytes"],
+        "stage_semantics": manifest["stage_semantics"],
+        "location": {"kind": "local", "id": record["location_id"], "device": scope["device"]},
+        "availability": "unverified_local",
+    }
+    return receipt == expected
+
+
 class Publication:
     """Local journal in a private authorized destination, no Core media transfer.
 
@@ -218,7 +262,7 @@ class Publication:
                 and manifest["generation"] == scope["generation"], "manifest scope mismatch")
         with self.root.open() as fd:
             # Create immutable intent atomically by link from an fsynced temp file.
-            temp = attempt + ".partial"
+            temp = attempt + "." + secrets.token_hex(8) + ".partial"
             out = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
                           0o600, dir_fd=fd)
             with os.fdopen(out, "w", encoding="utf-8") as stream:
@@ -295,7 +339,7 @@ class Publication:
     @staticmethod
     def _write_marker(fd, marker, record):
         # Atomic durable marker, no overwrite; a partial file is not authority.
-        temp = marker + ".tmp"
+        temp = marker + "." + secrets.token_hex(8) + ".tmp"
         out = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
                       0o600, dir_fd=fd)
         with os.fdopen(out, "w", encoding="utf-8") as stream:

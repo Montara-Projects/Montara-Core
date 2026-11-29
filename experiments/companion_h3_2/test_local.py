@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch
 import os
 from montara_core.domain.execution import OutputProfile, Shot, snapshot_document, snapshot_digest
-from local import Registry, Publication, LocalError
+from local import Registry, Publication, LocalError, validate_envelope, verify_portable_receipt
 
 
 class LocalTests(unittest.TestCase):
@@ -24,9 +24,10 @@ class LocalTests(unittest.TestCase):
         self.source_path.write_bytes(self.data)
         self.source = {"representation_id": "rep", "revision": 1, "role": "original",
                        "sha256": hashlib.sha256(self.data).hexdigest(), "size_bytes": len(self.data)}
-        self.context = ("v2", "owner", "project")
+        self.context = ("v2", "owner", "project", "device")
         self.scope = {"environment":"v2","owner":"owner","project":"project",
-                      "job":"job","task":"task","attempt":"attempt","generation":1}
+                      "job":"job","task":"task","attempt":"attempt","generation":1,
+                      "device":"device","origin":"https://test.invalid","operation":"export"}
         self.snapshot = snapshot_document("recipe", "rep", (Shot("rep",0,100),), OutputProfile(),
                                           [{k:self.source[k] for k in ("representation_id","sha256","size_bytes")}])
         self.registry = Registry()
@@ -161,6 +162,41 @@ class LocalTests(unittest.TestCase):
         output=Publication(self.exports).reconcile(attempt="attempt",workspace=workspace,
                         receipt=receipt,verify_receipt=self.verify)
         self.assertEqual(output.read_bytes(),path.read_bytes())
+
+    def test_envelope_checks_before_io(self):
+        from montara_core.domain.execution import canonical_json
+        envelope={"schema":1,"protocol":1,"capability":"export.stage-engineering-v0",
+                  "profile":"stage-engineering-v0","scope":self.scope,"request_id":"request",
+                  "snapshot":self.snapshot,"snapshot_sha256":snapshot_digest(self.snapshot),
+                  "sources":[self.source],"max_candidate_bytes":100}
+        def digest(value):
+            return hashlib.sha256(canonical_json(value).encode()).hexdigest()
+        self.assertEqual(validate_envelope(envelope,digest(envelope),self.scope,"request"),envelope)
+        for key,value in (("protocol",2),("profile","other"),("capability","other")):
+            altered={**envelope,key:value}
+            with self.assertRaises(LocalError):
+                validate_envelope(altered,digest(altered),self.scope,"request")
+        with self.assertRaises(LocalError):
+            validate_envelope(envelope,"0"*64,self.scope,"request")
+        with self.assertRaises(LocalError):
+            validate_envelope(envelope,digest(envelope),{**self.scope,"device":"other"},"request")
+        self.assertFalse(list(self.work.iterdir()))
+
+    def test_exact_portable_receipt(self):
+        record={"scope":self.scope,"request_id":"delivery","envelope_sha256":"e"*64,
+                "location_id":"loc","manifest":{"recipe_revision_id":"recipe",
+                "snapshot_sha256":"s"*64,"stage_semantics":{"id":"stage-engineering-v0"},
+                "candidate":{"sha256":"c"*64,"size_bytes":12}}}
+        receipt={"schema":1,"receipt_id":"attempt","job_id":"job","task_id":"task",
+                 "attempt_id":"attempt","generation":1,"recipe_revision_id":"recipe",
+                 "snapshot_sha256":"s"*64,"envelope_sha256":"e"*64,"request_id":"delivery",
+                 "sha256":"c"*64,"size_bytes":12,"stage_semantics":{"id":"stage-engineering-v0"},
+                 "location":{"kind":"local","id":"loc","device":"device"},
+                 "availability":"unverified_local"}
+        self.assertTrue(verify_portable_receipt(record,receipt))
+        for key,value in (("receipt_id","other"),("sha256","bad"),("availability","verified"),
+                          ("location",{"kind":"local","id":"loc","device":"other"})):
+            self.assertFalse(verify_portable_receipt(record,{**receipt,key:value}))
 
 if __name__=="__main__":
     unittest.main()
