@@ -103,7 +103,7 @@ class SQLiteCompanionStore(SQLiteDatabase):
                 raise TransitionError("invalid operation")
             token = secrets.token_urlsafe(32)
             # Retire previous grants of this operation on explicit reissue.
-            db.execute("UPDATE companion_grants SET revoked=1 WHERE attempt_id=? AND operation=?",
+            db.execute("DELETE FROM companion_grants WHERE attempt_id=? AND operation=?",
                        (ref.id,operation))
             db.execute("INSERT INTO companion_grants VALUES (?,?,?,?,0)",
                        (self._token_hash(token),ref.id,operation,now+ttl))
@@ -122,6 +122,17 @@ class SQLiteCompanionStore(SQLiteDatabase):
         if allowed is None or allowed[0]!=operation or now>=allowed[1] or allowed[2]:
             raise TransitionError("grant denied")
         return job,document,row,envelope
+
+    def authorize_companion_execution(self, actor, ref, device_id, origin, environment, grant,
+                                      envelope_sha256, now):
+        with self._connection() as db:
+            db.execute("BEGIN")
+            job,_,row,envelope = self._authorized(db,actor,ref,device_id,origin,environment,grant,now,"execute")
+            if job.state != JobState.RUNNING or row[2] is not None:
+                raise TransitionError("execution no longer authorized; reconcile receipt")
+            if envelope_digest(envelope) != envelope_sha256:
+                raise TransitionError("delivery fingerprint mismatch")
+            return envelope
 
     def commit_companion(self, actor, ref, device_id, origin, environment, grant,
                          envelope_sha256, candidate_manifest, location_id, now):

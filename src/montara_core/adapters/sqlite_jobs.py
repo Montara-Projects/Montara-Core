@@ -107,7 +107,7 @@ class SQLiteJobStore(SQLiteDatabase):
                 recipe = SQLiteMediaStore._recipe(latest)
                 SQLiteMediaStore._validated_recipe_locations(connection, recipe)
                 snapshot = SQLiteMediaStore._snapshot_document(connection, recipe)
-                if self._pilot is not None:
+                if self._pilot is not None or companion:
                     validate_pilot_snapshot(snapshot)
             job_id = str(uuid4())
             connection.execute(

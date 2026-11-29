@@ -218,6 +218,32 @@ class CompanionAuthorityTests(unittest.TestCase):
         with self.assertRaises(StorageError):
             build_core(config)
 
+    def test_pre_io_authorization_and_retired_grants(self):
+        def check(token, now=11, fingerprint=None):
+            return self.core.companion.authorize_execution(self.owner,self.ref,self.device,
+                self.origin,self.env,token,fingerprint or envelope_digest(self.envelope),now=now)
+        self.assertEqual(check(self.token),self.envelope)
+        with self.assertRaises(TransitionError):
+            check(self.token,now=110)
+        with self.assertRaises(TransitionError):
+            check(self.token,fingerprint="a"*64)
+        fresh,envelope=self.issue(now=200)
+        self.assertEqual(envelope,self.envelope)
+        with self.assertRaises(TransitionError):
+            check(self.token)
+        self.assertEqual(check(fresh,now=201),self.envelope)
+        self.commit(grant=fresh,now=201)
+        with self.assertRaises(TransitionError):
+            check(fresh,now=202)
+        self.assertEqual(self.read(self.receipt_token(now=202),now=203)["receipt_id"],self.ref.id)
+
+    def test_interrupt_before_recovery_fences_grant(self):
+        self.core.jobs.recover(self.ref)
+        with self.assertRaises(TransitionError):
+            self.commit()
+        with self.assertRaises(TransitionError):
+            self.issue()
+
     def test_delivery_bound_and_no_reissue_terminal(self):
         with self.assertRaises(TransitionError):
             self.core.companion.issue_execution(self.owner,self.ref,self.device,self.origin,self.env,"another",now=10)
