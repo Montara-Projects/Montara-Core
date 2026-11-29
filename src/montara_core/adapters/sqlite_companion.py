@@ -1,0 +1,181 @@
+"""Persistent local result authority in the same Core SQLite transaction.
+
+The caller is an explicitly trusted in-process fixture adapter. No remote
+manifest is trusted, no paths or media bytes enter this boundary.
+"""
+import hashlib
+import json
+import secrets
+from montara_core.adapters.sqlite_db import SQLiteDatabase
+from montara_core.adapters.sqlite_jobs import SQLiteJobStore
+from montara_core.adapters.sqlite_publication import SQLitePublicationStore
+from montara_core.application.ports import StorageError
+from montara_core.domain.companion import PROTOCOL, CAPABILITY, PROFILE, MAX_CANDIDATE_BYTES, envelope_digest
+from montara_core.domain.execution import canonical_json, snapshot_digest
+from montara_core.domain.jobs import JobState, TransitionError
+from montara_core.domain.pilot import validate_pilot_snapshot
+
+
+class SQLiteCompanionStore(SQLiteDatabase):
+    def claim_companion(self, actor, job_id):
+        with self._connection() as db:
+            job = SQLiteJobStore._read(db, job_id, actor)
+            if not db.execute("SELECT 1 FROM companion_tasks WHERE task_id=?", (job.task_id,)).fetchone():
+                raise TransitionError("not a companion task")
+        return self._claim(companion_job=(actor, job_id))
+
+    @staticmethod
+    def _scope(actor, ref, device_id, origin, environment, project):
+        return {"owner": actor, "device": device_id, "origin": origin, "environment": environment,
+                "project": project, "job": ref.job_id, "task": ref.task_id,
+                "attempt": ref.id, "generation": ref.generation, "operation": "export"}
+
+    def _local_authority(self, db, actor, ref):
+        if not self._companion_enabled:
+            raise TransitionError("companion disabled")
+        job, document = SQLitePublicationStore._export_authority(db, actor, ref)
+        if not db.execute("SELECT 1 FROM companion_tasks WHERE task_id=?", (ref.task_id,)).fetchone():
+            raise TransitionError("not a companion task")
+        return job, document
+
+    @staticmethod
+    def _delivery(db, ref):
+        return db.execute("SELECT request_id,envelope,receipt,location_id FROM companion_deliveries "
+                          "WHERE attempt_id=?", (ref.id,)).fetchone()
+
+    @staticmethod
+    def _token_hash(token):
+        if not isinstance(token, str) or len(token) != 43 or not token.isascii():
+            raise TransitionError("grant denied")
+        return hashlib.sha256(token.encode("ascii")).hexdigest()
+
+    @staticmethod
+    def _sources(db, job, document):
+        result = []
+        for item in document["inputs"]:
+            row = db.execute("SELECT r.revision,r.sha256,r.size_bytes,a.kind FROM representations r "
+                "JOIN assets a ON a.id=r.asset_id WHERE r.id=? AND a.project_id=?",
+                (item["representation_id"],job.project_id)).fetchone()
+            if row is None or row[1:3] != (item["sha256"],item["size_bytes"]):
+                raise StorageError("snapshot source mismatch")
+            locations = [r[0] for r in db.execute("SELECT id FROM media_locations WHERE representation_id=? "
+                         "ORDER BY id",(item["representation_id"],))]
+            if not locations:
+                raise StorageError("no authorized catalog location")
+            # H2 catalog only registers originals; never accept caller role.
+            result.append({**item,"revision":row[0],"kind":row[3],"role":"original",
+                           "catalog_location_ids":locations})
+        return result
+
+    def issue_companion(self, actor, ref, device_id, origin, environment, request_id, now, ttl, operation):
+        with self._connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            job, document = self._local_authority(db, actor, ref)
+            scope = self._scope(actor, ref, device_id, origin, environment, job.project_id)
+            row = self._delivery(db, ref)
+            if operation == "execute":
+                if job.state != JobState.RUNNING:
+                    raise TransitionError("execution no longer authorized")
+                validate_pilot_snapshot(document)
+                if document["stage_semantics"]["id"] != PROFILE:
+                    raise TransitionError("unsupported snapshot profile")
+                if row is None:
+                    envelope = {"schema":1,"protocol":PROTOCOL,"capability":CAPABILITY,"profile":PROFILE,
+                                "scope":scope,"request_id":request_id,"snapshot_sha256":snapshot_digest(document),
+                                "snapshot":document,"sources":self._sources(db,job,document),
+                                "max_candidate_bytes":MAX_CANDIDATE_BYTES}
+                    if db.execute("SELECT 1 FROM companion_deliveries WHERE request_id=?", (request_id,)).fetchone():
+                        raise TransitionError("delivery request conflict")
+                    db.execute("INSERT INTO companion_deliveries(attempt_id,request_id,envelope) VALUES (?,?,?)",
+                               (ref.id,request_id,canonical_json(envelope)))
+                else:
+                    # Do not recompute the sealed envelope on reauthorization.
+                    envelope = json.loads(row[1])
+                    if row[0] != request_id or envelope["scope"] != scope:
+                        raise TransitionError("delivery conflict")
+            elif operation == "receipt":
+                if job.state != JobState.SUCCEEDED or row is None or row[2] is None:
+                    raise TransitionError("receipt not committed")
+                envelope = json.loads(row[1])
+                if row[0] != request_id or envelope["scope"] != scope:
+                    raise TransitionError("delivery conflict")
+            else:
+                raise TransitionError("invalid operation")
+            token = secrets.token_urlsafe(32)
+            # Retire previous grants of this operation on explicit reissue.
+            db.execute("UPDATE companion_grants SET revoked=1 WHERE attempt_id=? AND operation=?",
+                       (ref.id,operation))
+            db.execute("INSERT INTO companion_grants VALUES (?,?,?,?,0)",
+                       (self._token_hash(token),ref.id,operation,now+ttl))
+            return token,envelope
+
+    def _authorized(self, db, actor, ref, device_id, origin, environment, grant, now, operation):
+        job, document = self._local_authority(db, actor, ref)
+        row = self._delivery(db,ref)
+        if row is None:
+            raise TransitionError("grant denied")
+        envelope = json.loads(row[1])
+        if envelope["scope"] != self._scope(actor,ref,device_id,origin,environment,job.project_id):
+            raise TransitionError("grant denied")
+        allowed = db.execute("SELECT operation,expires,revoked FROM companion_grants "
+                             "WHERE token_sha256=? AND attempt_id=?",(self._token_hash(grant),ref.id)).fetchone()
+        if allowed is None or allowed[0]!=operation or now>=allowed[1] or allowed[2]:
+            raise TransitionError("grant denied")
+        return job,document,row,envelope
+
+    def commit_companion(self, actor, ref, device_id, origin, environment, grant,
+                         envelope_sha256, candidate_manifest, location_id, now):
+        with self._connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            job,document,row,envelope = self._authorized(db,actor,ref,device_id,origin,environment,grant,now,"execute")
+            if envelope_digest(envelope) != envelope_sha256:
+                raise TransitionError("delivery fingerprint mismatch")
+            try:
+                candidate = candidate_manifest["candidate"]
+                expected = SQLitePublicationStore._expected_metadata(ref,document,
+                    candidate["sha256"],candidate["size_bytes"],candidate["engine_version"],candidate["engine_revision"])
+                if canonical_json(expected)!=canonical_json(candidate_manifest):
+                    raise StorageError("candidate attestation mismatch")
+                if candidate["size_bytes"]>MAX_CANDIDATE_BYTES:
+                    raise TransitionError("candidate exceeds engineering limit")
+            except (KeyError,TypeError,ValueError,RecursionError):
+                raise StorageError("invalid candidate attestation") from None
+            receipt = {"schema":1,"receipt_id":ref.id,"job_id":ref.job_id,"task_id":ref.task_id,
+                       "attempt_id":ref.id,"generation":ref.generation,"recipe_revision_id":document["recipe_revision_id"],
+                       "snapshot_sha256":snapshot_digest(document),"envelope_sha256":envelope_sha256,
+                       "request_id":row[0],"sha256":candidate["sha256"],"size_bytes":candidate["size_bytes"],
+                       "stage_semantics":document["stage_semantics"],"location":{"kind":"local","id":location_id,
+                       "device":device_id},"availability":"unverified_local"}
+            if row[2] is not None:
+                if job.state != JobState.SUCCEEDED or job.result != ref.id or row[2] != canonical_json(receipt):
+                    raise TransitionError("conflicting publication replay")
+                return json.loads(row[2])
+            if job.state != JobState.RUNNING:
+                raise TransitionError("attempt no longer active")
+            if db.execute("SELECT 1 FROM artifact_publications WHERE attempt_id=?",(ref.id,)).fetchone():
+                raise TransitionError("incompatible existing publication")
+            if db.execute("SELECT 1 FROM companion_deliveries WHERE location_id=?",(location_id,)).fetchone():
+                raise TransitionError("location already committed")
+            db.execute("UPDATE companion_deliveries SET receipt=?,location_id=? WHERE attempt_id=?",
+                       (canonical_json(receipt),location_id,ref.id))
+            SQLitePublicationStore._commit_export(db,ref)
+            return receipt
+
+    def read_companion_receipt(self, actor, ref, device_id, origin, environment, grant, now):
+        with self._connection() as db:
+            db.execute("BEGIN")
+            job,_,row,_ = self._authorized(db,actor,ref,device_id,origin,environment,grant,now,"receipt")
+            if job.state != JobState.SUCCEEDED or job.result != ref.id or row[2] is None:
+                raise TransitionError("receipt not committed")
+            return json.loads(row[2])
+
+    def revoke_companion(self, actor, ref, device_id, origin, environment, grant):
+        with self._connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            job = SQLiteJobStore._read(db,ref.job_id,actor)
+            row = self._delivery(db,ref)
+            if row is None or json.loads(row[1])["scope"] != self._scope(actor,ref,device_id,origin,environment,job.project_id):
+                raise TransitionError("grant denied")
+            if db.execute("UPDATE companion_grants SET revoked=1 WHERE token_sha256=? AND attempt_id=?",
+                          (self._token_hash(grant),ref.id)).rowcount != 1:
+                raise TransitionError("grant denied")
