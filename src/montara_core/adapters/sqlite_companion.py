@@ -6,6 +6,7 @@ manifest is trusted, no paths or media bytes enter this boundary.
 import hashlib
 import json
 import secrets
+import time
 from montara_core.adapters.sqlite_db import SQLiteDatabase
 from montara_core.adapters.sqlite_jobs import SQLiteJobStore
 from montara_core.adapters.sqlite_publication import SQLitePublicationStore
@@ -30,14 +31,14 @@ class SQLiteCompanionStore(SQLiteDatabase):
                 "project": project, "job": ref.job_id, "task": ref.task_id,
                 "attempt": ref.id, "generation": ref.generation, "operation": "export"}
 
-    def _local_authority(self, db, actor, ref, peer=None):
+    def _local_authority(self, db, actor, ref, peer=None, binding=None):
         if not self._companion_enabled:
             raise TransitionError("companion disabled")
         job, document = SQLitePublicationStore._export_authority(db, actor, ref)
         if not db.execute("SELECT 1 FROM companion_tasks WHERE task_id=?", (ref.task_id,)).fetchone():
             raise TransitionError("not a companion task")
         if self._channel_enabled:
-            self.check_channel_peer(db, peer, actor, ref, job.project_id)
+            self.check_channel_peer(db, peer, actor, ref, job.project_id, binding)
         return job, document
 
     @staticmethod
@@ -72,7 +73,9 @@ class SQLiteCompanionStore(SQLiteDatabase):
     def issue_companion(self, actor, ref, device_id, origin, environment, request_id, now, ttl, operation, *, peer=None):
         with self._connection() as db:
             db.execute("BEGIN IMMEDIATE")
-            job, document = self._local_authority(db, actor, ref, peer)
+            job, document = self._local_authority(db, actor, ref, peer, (device_id,origin,environment))
+            if self._channel_enabled:
+                now = int(time.time())
             scope = self._scope(actor, ref, device_id, origin, environment, job.project_id)
             if self._channel_enabled:
                 self.check_channel_request(db, ref, request_id)
@@ -114,7 +117,9 @@ class SQLiteCompanionStore(SQLiteDatabase):
             return token,envelope
 
     def _authorized(self, db, actor, ref, device_id, origin, environment, grant, now, operation, peer=None):
-        job, document = self._local_authority(db, actor, ref, peer)
+        job, document = self._local_authority(db, actor, ref, peer, (device_id,origin,environment))
+        if self._channel_enabled:
+            now = int(time.time())
         row = self._delivery(db,ref)
         if row is None:
             raise TransitionError("grant denied")

@@ -269,6 +269,28 @@ class ChannelTests(unittest.TestCase):
             db.execute("UPDATE channel_credentials SET expires=? WHERE fingerprint=?",(int(time.time())-1,self.a[2]))
         self.assertEqual(self.hello()[0],403)
 
+    def test_expired_grant_and_revalidate_after_authentication(self):
+        issued=self.issue()
+        with sqlite3.connect(self.config.sqlite_path) as db:
+            db.execute("UPDATE companion_grants SET expires=?",(int(time.time())-1,))
+        self.assertEqual(self.post("commit",self.commit_body(issued))[0],409)
+        issued=self.issue()
+        # Simulate the narrow race: mTLS peer was authenticated and nonce
+        # consumed, then the operator rotated before the domain transaction.
+        store=self.core.channel._store
+        peer=store.consume_channel_nonce(self.a[2],str(uuid4()))
+        self.core.channel.rotate(self.owner,self.device,self.rotated[2],self.exp,consent=True)
+        with self.assertRaises(ChannelDenied):
+            store.commit_companion(self.owner,self.ref,self.device,self.origin,self.env,issued["grant"],
+                envelope_digest(issued["envelope"]),self.manifest(issued["envelope"]),self.location,
+                int(time.time()),peer=peer)
+        peer=store.consume_channel_nonce(self.rotated[2],str(uuid4()))
+        with self.assertRaises(ChannelDenied):
+            store.issue_companion(self.owner,self.ref,self.device,"https://wrong.invalid",self.env,
+                self.req,int(time.time()),120,"execute",peer=peer)
+        current=self.issue(self.rotated)
+        self.assertEqual(self.post("commit",self.commit_body(current),self.rotated)[0],200)
+
     def test_schema_isolation(self):
         with self.assertRaises(StorageError):
             build_core(self.config,enable_companion=True)

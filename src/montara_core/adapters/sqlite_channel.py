@@ -88,8 +88,10 @@ class SQLiteChannelStore(SQLiteDatabase):
             db.execute("INSERT INTO channel_nonces VALUES (?,?)",(fingerprint,nonce))
             return peer
 
-    def check_channel_peer(self, db, peer, actor, ref, project):
-        if not isinstance(peer,Peer) or self._peer(db,peer.fingerprint)!=peer or peer.actor!=actor or peer.project!=project:
+    def check_channel_peer(self, db, peer, actor, ref, project, binding):
+        if (not isinstance(peer,Peer) or self._peer(db,peer.fingerprint)!=peer
+                or peer.actor!=actor or peer.project!=project
+                or binding!=(peer.device_id,peer.origin,peer.environment)):
             raise ChannelDenied("peer denied")
         if not db.execute("SELECT 1 FROM channel_assignments WHERE attempt_id=? AND device_id=?",
                           (ref.id,peer.device_id)).fetchone():
