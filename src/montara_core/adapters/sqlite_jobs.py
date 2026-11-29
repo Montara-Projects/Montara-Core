@@ -58,7 +58,9 @@ class SQLiteJobStore(SQLiteDatabase):
             raise TransitionError("stale or invalid attempt")
         return current[1]
 
-    def create(self, actor: str, project: str, key: str, recipe_id: str | None = None) -> Job:
+    def create(self, actor: str, project: str, key: str, recipe_id: str | None = None, *, companion=False) -> Job:
+        if companion and (not self._companion_enabled or recipe_id is None):
+            raise TransitionError("local companion export not enabled")
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             if not connection.execute(
@@ -72,7 +74,11 @@ class SQLiteJobStore(SQLiteDatabase):
             if existing:
                 if existing[1] != recipe_id:
                     raise TransitionError("request key conflict")
-                return self._read(connection, existing[0], actor)
+                job = self._read(connection, existing[0], actor)
+                if self._companion_enabled and bool(connection.execute(
+                    "SELECT 1 FROM companion_tasks WHERE task_id=?", (job.task_id,)).fetchone()) != companion:
+                    raise TransitionError("request key execution target conflict")
+                return job
             if self._pilot is not None and recipe_id is not None:
                 if connection.execute(
                     "SELECT count(*) FROM jobs j JOIN projects p ON p.id=j.project_id WHERE p.owner_id=?",
@@ -116,6 +122,8 @@ class SQLiteJobStore(SQLiteDatabase):
             if recipe_id is not None:
                 connection.execute("INSERT INTO export_snapshots VALUES (?, ?)",
                                    (task_id, canonical_json(snapshot)))
+            if companion:
+                connection.execute("INSERT INTO companion_tasks VALUES (?)", (task_id,))
             return self._read(connection, job_id, actor)
 
     def get(self, actor: str, job_id: str) -> Job:
@@ -140,7 +148,9 @@ class SQLiteJobStore(SQLiteDatabase):
             raise TransitionError("pilot worker is not configured")
         return self._claim(export_only=True)
 
-    def _claim(self, synthetic_only=False, export_only=False):
+    def _claim(self, synthetic_only=False, export_only=False, *, companion_job=None):
+        if companion_job is not None and not self._companion_enabled:
+            raise TransitionError("local companion export not enabled")
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             if connection.execute("SELECT 1 FROM jobs WHERE state = 'running'").fetchone():
@@ -157,6 +167,13 @@ class SQLiteJobStore(SQLiteDatabase):
                         " AND EXISTS(SELECT 1 FROM oidc_identities i WHERE i.account_id=p.owner_id "
                         f"AND i.issuer=? AND i.subject IN ({marks}))")
                 params = (self._pilot.issuer, *self._pilot.allowed_subjects)
+            if self._companion_enabled:
+                if companion_job is None:
+                    sql += " AND NOT EXISTS(SELECT 1 FROM companion_tasks c WHERE c.task_id=t.id)"
+                else:
+                    sql += (" AND EXISTS(SELECT 1 FROM companion_tasks c WHERE c.task_id=t.id)"
+                            " AND p.owner_id=? AND j.id=?")
+                    params += companion_job
             row = connection.execute(sql + " ORDER BY j.rowid LIMIT 1", params).fetchone()
             if row is None:
                 return None
@@ -180,6 +197,7 @@ class SQLiteJobStore(SQLiteDatabase):
                 "JOIN projects p ON p.id=j.project_id JOIN attempts a ON a.job_id=j.id AND a.generation=j.generation "
                 "JOIN tasks t ON t.id=a.task_id AND t.job_id=j.id "
                 "WHERE j.state='running' AND a.state='running' AND t.state='running' AND t.kind='export'"
+                + (" AND NOT EXISTS(SELECT 1 FROM companion_tasks c WHERE c.task_id=t.id)" if self._companion_enabled else "")
             ).fetchone()
             return ExportClaim(AttemptRef(*row[:4]), row[4]) if row else None
 
@@ -192,7 +210,8 @@ class SQLiteJobStore(SQLiteDatabase):
                 "JOIN tasks t ON t.id=a.task_id AND t.job_id=j.id "
                 "WHERE a.id=? AND t.kind='export' AND "
                 "((j.state='running' AND t.state='running' AND a.state='running') OR "
-                "(j.state='succeeded' AND t.state='succeeded' AND a.state='succeeded'))", (attempt_id,)
+                "(j.state='succeeded' AND t.state='succeeded' AND a.state='succeeded'))"
+                + (" AND NOT EXISTS(SELECT 1 FROM companion_tasks c WHERE c.task_id=t.id)" if self._companion_enabled else ""), (attempt_id,)
             ).fetchone()
             return ExportClaim(AttemptRef(*row[:4]), row[4]) if row else None
 
