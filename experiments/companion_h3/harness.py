@@ -75,6 +75,7 @@ class Authority:
     """In-process trusted Core double: deliberately not persistent or networked."""
     def __init__(self):
         self.active = {}
+        self.snapshots = {}
         self.grants = {}
         self.receipts = {}
 
@@ -82,17 +83,23 @@ class Authority:
     def task_key(scope):
         return (scope.environment, scope.owner, scope.project, scope.job, scope.task)
 
-    def activate(self, scope):
+    def activate(self, request):
+        scope = request.scope
         key = self.task_key(scope)
+        if key in self.receipts:
+            raise Rejected('task_already_committed')
         old = self.active.get(key)
         if old is not None and scope.generation <= old.generation:
             raise Rejected("generation_not_increasing")
         self.active[key] = scope
+        self.snapshots[key] = request_fingerprint(request)
 
     def issue(self, request, expires):
         scope = request.scope
         if scope.operation != "export" or self.active.get(self.task_key(scope)) != scope:
             raise Rejected("attempt_stale")
+        if self.snapshots[self.task_key(scope)] != request_fingerprint(request):
+            raise Rejected("snapshot_denied")
         token = secrets.token_urlsafe(32)
         self.grants[token] = (scope, expires, request_fingerprint(request))
         return token
@@ -154,6 +161,7 @@ class LocalHarness:
         self.negotiated = None
 
     def handshake(self, peer_min, peer_max, offered, required):
+        self.negotiated = None
         self.negotiated = negotiate(peer_min, peer_max, offered, required)
         return self.negotiated
 
