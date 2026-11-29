@@ -33,7 +33,7 @@ class SQLitePublicationStore(SQLiteDatabase):
         return self._files().workspace_root / attempt.id / "engine" / "candidate.mp4"
 
     @staticmethod
-    def _authority(db, actor, attempt):
+    def _export_authority(db, actor, attempt):
         job = SQLiteJobStore._read(db, attempt.job_id, actor)
         state = SQLiteJobStore._exact_attempt(db, job, attempt)
         if not ((job.state == JobState.RUNNING and state == "running") or
@@ -50,6 +50,13 @@ class SQLitePublicationStore(SQLiteDatabase):
         document = json.loads(row[1])
         if document["recipe_revision_id"] != row[0]:
             raise StorageError("snapshot identity mismatch")
+        return job, document
+
+    def _authority(self, db, actor, attempt):
+        job, document = self._export_authority(db, actor, attempt)
+        if self._companion_enabled and db.execute(
+                "SELECT 1 FROM companion_tasks WHERE task_id=?", (attempt.task_id,)).fetchone():
+            raise TransitionError("local result requires companion authority")
         return job, document
 
     @staticmethod
@@ -70,17 +77,24 @@ class SQLitePublicationStore(SQLiteDatabase):
                 or type(candidate.size_bytes) is not int
                 or not 0 < candidate.size_bytes <= 2**63 - 1):
             raise StorageError("invalid candidate metadata")
+        return SQLitePublicationStore._expected_metadata(attempt, document, candidate.sha256,
+            candidate.size_bytes, candidate.engine_version, candidate.engine_revision)
+
+    @staticmethod
+    def _expected_metadata(attempt, document, digest, size, version, revision):
+        if (not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                or type(size) is not int or not 0 < size <= 2**63 - 1):
+            raise StorageError("invalid candidate metadata")
         semantics = document["stage_semantics"]
-        if (candidate.engine_revision != semantics["engine_revision"] or
-                candidate.engine_version != semantics["engine_version"]):
+        if (revision != semantics["engine_revision"] or version != semantics["engine_version"]):
             raise StorageError("candidate Engine pin mismatch")
         return {"schema": 2, "job_id": attempt.job_id, "task_id": attempt.task_id,
                 "attempt_id": attempt.id, "generation": attempt.generation,
                 "recipe_revision_id": document["recipe_revision_id"],
                 "snapshot_sha256": snapshot_digest(document),
-                "candidate": {"sha256": candidate.sha256, "size_bytes": candidate.size_bytes,
-                              "engine_version": candidate.engine_version,
-                              "engine_revision": candidate.engine_revision},
+                "candidate": {"sha256": digest, "size_bytes": size,
+                              "engine_version": version,
+                              "engine_revision": revision},
                 "stage_semantics": semantics}
 
     @staticmethod
@@ -167,13 +181,17 @@ class SQLitePublicationStore(SQLiteDatabase):
         return self.publish(actor, attempt, self._candidate_from_manifest(path, manifest))
 
     @staticmethod
-    def _commit_publication(db, attempt):
+    def _commit_export(db, attempt):
         # Called only inside the same write transaction as the authority check
         # and durable no-overwrite promotion.
         db.execute("UPDATE attempts SET state='succeeded' WHERE id=?", (attempt.id,))
         db.execute("UPDATE tasks SET state='succeeded' WHERE id=?", (attempt.task_id,))
         db.execute("UPDATE jobs SET state='succeeded',result=? WHERE id=?",
                    (attempt.id, attempt.job_id))
+ 
+    @staticmethod
+    def _commit_publication(db, attempt):
+        SQLitePublicationStore._commit_export(db, attempt)
         db.execute("UPDATE artifact_publications SET committed=1 WHERE attempt_id=?", (attempt.id,))
 
     def _complete(self, actor, attempt):

@@ -3,6 +3,7 @@ from dataclasses import dataclass
 
 from montara_core.adapters.sqlite_core import SQLiteCoreStore
 from montara_core.application.jobs import JobService
+from montara_core.application.companion import CompanionService
 from montara_core.application.identity import IdentityStore
 from montara_core.application.media import MediaService
 from montara_core.application.publication import PublicationService
@@ -22,9 +23,12 @@ class CoreServices:
     media: MediaService
     publication: PublicationService
     identity: IdentityStore
+    companion: CompanionService | None = None
 
 
-def build_core(config: Config) -> CoreServices:
+def build_core(config: Config, *, enable_companion=False) -> CoreServices:
+    if enable_companion and (config.pilot is not None or config.oidc is not None):
+        raise StorageError("companion authority is isolated in-process only")
     if config.sqlite_path is None:
         raise StorageError("Core storage is not configured")
     if (config.media_root is None) != (config.workspace_root is None):
@@ -57,7 +61,8 @@ def build_core(config: Config) -> CoreServices:
         from montara_core.adapters.local_fixture import LocalFixtureBank
         fixture_bank = LocalFixtureBank(config.pilot.fixture_bank_root, config.media_root)
     store = SQLiteCoreStore(config.sqlite_path, local=local, artifact_root=config.artifact_root,
-                            pilot=config.pilot, fixture_bank=fixture_bank)
+                            pilot=config.pilot, fixture_bank=fixture_bank, enable_companion=enable_companion)
     media = MediaService(store)
     return CoreServices(ProjectService(store), JobService(store), media,
-                        PublicationService(store, media), store)
+                        PublicationService(store, media), store,
+                        CompanionService(store) if enable_companion else None)
