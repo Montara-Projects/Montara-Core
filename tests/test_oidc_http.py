@@ -234,7 +234,8 @@ class OIDCHTTPTests(unittest.TestCase):
         return json.loads(raw)
 
     def post(self,cookie,path,body,status=201):
-        actual,_,raw=self.request("POST",path,cookie=cookie,body=body)
+        context=self.get(cookie,"/api/me")["session_context"]
+        actual,_,raw=self.request("POST",path,cookie=cookie,body={**body,"session_context":context})
         self.assertEqual(actual,status,raw)
         return json.loads(raw)
 
@@ -326,7 +327,7 @@ class OIDCHTTPTests(unittest.TestCase):
                          headers={"Host":"evil.invalid"})[0],400)
         self.assertEqual(self.request("POST","/auth/logout",cookie=cookie,body={},origin=False)[0],401)
         self.assertEqual(self.get(cookie,"/api/me")["account_id"],actor)
-        self.assertEqual(self.request("POST","/auth/logout",cookie=cookie,body={})[0],303)
+        self.assertEqual(self.request("POST","/auth/logout",cookie=cookie,body={"session_context":self.get(cookie,"/api/me")["session_context"]})[0],303)
         self.assertEqual(self.request("GET","/api/me",cookie=cookie)[0],401)
         fresh,_=self.login("session-subject")
         token=fresh.split("=",1)[1]
@@ -390,11 +391,48 @@ class OIDCHTTPTests(unittest.TestCase):
         self.assertEqual(self.request("POST","/api/projects",cookie=a,body={"name":"csrf"},
                          headers={"Origin":"https://evil.invalid"},origin=False)[0],401)
         self.assertEqual(self.request("GET","/artifacts/"+results[0][5]+".mp4",cookie=a)[0],404)
-        self.assertEqual(self.request("POST","/api/claim",cookie=a,body={})[0],404)
+        self.assertEqual(self.request("POST","/api/claim",cookie=a,body={"session_context":self.get(a,"/api/me")["session_context"]})[0],404)
         job=results[0][5]
         receipt=self.core.publication.get_artifact(aid,job)
         receipt.path.write_bytes(b"x"*receipt.size_bytes)
         self.get(a,f"/api/jobs/{job}/artifact",503)
+
+    def test_stale_session_context_rejects_every_mutation(self):
+        a,aid=self.login("stale-a")
+        b,bid=self.login("stale-b")
+        ca=self.get(a,"/api/me")["session_context"]
+        cb=self.get(b,"/api/me")["session_context"]
+        self.assertNotEqual(ca,cb)
+        self.assertNotEqual(ca,a.split("=",1)[1])
+        p=self.post(b,"/api/projects",{"name":"B"})["id"]
+        self.assertEqual(self.request("GET","/api/projects",cookie=b)[1]["X-Montara-Session-Context"],cb)
+        for path,body in (
+            ("/api/projects",{"name":"stale"}),
+            (f"/api/projects/{p}/media",{"kind":"video","locator":"camera.mp4"}),
+            (f"/api/projects/{p}/recipes",{"expected_revision":None,"master":"invalid","shots":[]}),
+            (f"/api/projects/{p}/jobs",{"key":"stale","recipe_id":"invalid"}),
+            (f"/api/projects/{p}/fixture",{}),
+            ("/auth/logout",{}),
+        ):
+            for context in (None,ca,42,"é"):
+                payload=dict(body)
+                if context is not None: payload["session_context"]=context
+                status,_,raw=self.request("POST",path,cookie=b,body=payload)
+                self.assertEqual((status,json.loads(raw)),(409,{"error":"session_changed"}))
+        self.assertEqual(len(self.get(b,"/api/projects")),1)
+        self.assertEqual(self.get(a,"/api/projects"),[])
+        again,actor=self.login("stale-b")
+        self.assertEqual(actor,bid)
+        self.assertNotEqual(self.get(again,"/api/me")["session_context"],cb)
+        self.assertEqual(self.request("POST","/api/projects",cookie=again,
+                         body={"name":"stale","session_context":cb})[0],409)
+        with patch("montara_core.application.identity.time.monotonic",
+                   return_value=time.monotonic()+3601):
+            self.assertEqual(self.request("POST","/api/projects",cookie=again,
+                             body={"name":"expired","session_context":cb})[0],401)
+        # Expiry pruning is irreversible, even after restoring the test clock.
+        self.assertEqual(self.request("GET","/api/me",cookie=again)[0],401)
+        self.assertEqual(len(self.core.projects.list_projects(bid)),1)
 
     def test_identity_concurrent_provisioning(self):
         with ThreadPoolExecutor(4) as pool:

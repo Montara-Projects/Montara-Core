@@ -1,9 +1,11 @@
 "use strict";
 const $ = id => document.getElementById(id);
-let account = null, project = "", summary = null, busy = false, requestKey = null;
+let account = null, context = null, project = "", summary = null, busy = false, requestKey = null;
+let revalidatePending = false, sessionNotice = false;
 function status(message) { $("status").textContent = message; }
 function clear() {
-    account = null; project = ""; summary = null; requestKey = null;
+    account = null; context = null; project = ""; summary = null; requestKey = null;
+    $("name").value = "";
     $("panel").hidden = true; $("login").hidden = false; $("logout").hidden = true;
     $("account").textContent = ""; $("project-id").textContent = "";
     $("projects").replaceChildren(new Option("Selecciona proyecto", ""));
@@ -13,13 +15,25 @@ async function api(path, body) {
     const options = {credentials:"same-origin", cache:"no-store", redirect:"error"};
     if (body !== undefined) {
         options.method = "POST"; options.headers = {"Content-Type":"application/json"};
-        options.body = JSON.stringify(body);
+        options.body = JSON.stringify({...body, session_context:context});
     }
     const res = await fetch(path, options);
     if (res.status === 401) { clear(); throw new Error("Sesión no disponible. Entra de nuevo."); }
+    if ((path !== "/api/me" && res.headers.get("X-Montara-Session-Context") !== context)
+        || (res.status === 409 && (await res.clone().json()).error === "session_changed")) {
+        sessionNotice = true; clear(); revalidatePending = true;
+        throw new Error("La sesión cambió. Revisa la identidad y vuelve a confirmar.");
+    }
     if (!res.ok) throw new Error(({400:"Entrada no válida",404:"Recurso no disponible",
         409:"Conflicto o límite de piloto",503:"Almacenamiento no disponible"})[res.status] || "Error de solicitud");
-    return res.json();
+    const data = await res.json();
+    if (path !== "/api/me") {
+        const me = await api("/api/me");
+        if (!context || me.session_context !== context || me.account_id !== account) {
+            sessionNotice = true; clear(); revalidatePending = true; throw new Error("La sesión cambió. Vuelve a confirmar.");
+        }
+    }
+    return data;
 }
 function render() {
     $("project-id").textContent = project;
@@ -49,7 +63,8 @@ function render() {
         name => media.some(item => item.label === name));
     $("submit").disabled = busy || !summary?.recipe || (summary.jobs || []).some(j => ["queued","running"].includes(j.state));
     $("refresh").disabled = busy || !valid;
-    $("create").disabled = busy; $("projects").disabled = busy;
+    $("create").disabled = busy || !account; $("projects").disabled = busy || !account;
+    $("logout").disabled = busy || !account;
 }
 async function loadProjects() {
     const items = await api("/api/projects");
@@ -68,7 +83,7 @@ async function run(action) {
     busy = true; render();
     try { await action(); status("Listo."); }
     catch (error) { status(error.message || "Operación no completada."); }
-    finally { busy = false; render(); }
+    finally { busy = false; render(); if (revalidatePending) await revalidate(); }
 }
 $("create").addEventListener("click", () => run(async () => {
     const p = await api("/api/projects", {name:$("name").value.trim()});
@@ -100,27 +115,39 @@ $("submit").addEventListener("click", () => run(async () => {
 }));
 $("refresh").addEventListener("click", () => run(refresh));
 $("logout").addEventListener("click", async () => {
-    if (busy) return;
-    busy = true;
+    if (busy || !account) return;
+    busy = true; render();
     try {
         const response = await fetch("/auth/logout",{method:"POST",headers:{"Content-Type":"application/json"},
-            body:"{}",credentials:"same-origin",cache:"no-store",redirect:"follow"});
-        if (!response.ok) throw new Error("No se confirmó el cierre de sesión.");
-        clear(); status("Sesión cerrada.");
+            body:JSON.stringify({session_context:context}),credentials:"same-origin",cache:"no-store",redirect:"follow"});
+        if (response.status === 401 || response.status === 409) {
+            sessionNotice = true; clear(); revalidatePending = true; throw new Error("La sesión cambió. Revisa la identidad.");
+        }
+        if (!response.ok || !response.redirected) throw new Error("No se confirmó el cierre de sesión.");
+        clear(); sessionNotice = false; status("Sesión cerrada.");
     } catch (error) { status(error.message); }
-    finally { busy = false; render(); }
+    finally { busy = false; render(); if (revalidatePending) await revalidate(); }
 });
-async function init() {
+async function revalidate() {
+    if (busy) { revalidatePending = true; return; }
+    busy = true; revalidatePending = false; render();
     try {
-        account = (await api("/api/me")).account_id;
+        const me = await api("/api/me");
+        if (me.session_context === context && me.account_id === account) return;
+        if (context !== null) sessionNotice = true;
+        clear(); account = me.account_id; context = me.session_context;
         $("account").textContent = account; $("panel").hidden = false;
         $("login").hidden = true; $("logout").hidden = false;
-        await loadProjects(); status("Sesión activa.");
-    } catch (error) { status(error.message); }
+        await loadProjects(); status(sessionNotice ? "La sesión cambió. Revisa la identidad y vuelve a confirmar." : "Sesión activa.");
+        sessionNotice = false;
+    } catch (error) { clear(); revalidatePending = false; status(error.message); }
+    finally { busy = false; render(); if (revalidatePending) void revalidate(); }
 }
 setInterval(() => {
     if (account && project && !busy && summary?.jobs.some(j => ["queued","running"].includes(j.state)))
         run(refresh);
 }, 2500);
-window.addEventListener("pageshow", event => { if (event.persisted) { clear(); init(); } });
-init();
+window.addEventListener("pageshow", () => revalidate());
+window.addEventListener("focus", () => revalidate());
+document.addEventListener("visibilitychange", () => { if (!document.hidden) revalidate(); });
+revalidate();

@@ -187,7 +187,7 @@ def main():
             assert b.request.get(proxy.origin+"/api/projects/"+project+"/pilot").status==404
             assert b.request.get(proxy.origin+"/api/jobs/"+job+"/artifact").status==404
             assert a.request.get(proxy.origin+"/api/jobs/"+job+"/artifact").status==409
-            assert a.request.post(proxy.origin+"/api/claim",data={},headers={"Origin":proxy.origin}).status==404
+            assert a.request.post(proxy.origin+"/api/claim",data={"session_context":a.request.get(proxy.origin+"/api/me").json()["session_context"]},headers={"Origin":proxy.origin}).status==404
 
             # Exactly one real render from installed worker entrypoint; no actor
             # or job ID passed on its CLI, claim derives owner in SQLite.

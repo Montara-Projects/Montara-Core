@@ -10,6 +10,7 @@ from importlib.resources import files
 import json
 import re
 import shutil
+import secrets
 from urllib.parse import parse_qs, urlsplit
 
 from montara_core.api.http import HealthHandler
@@ -25,6 +26,10 @@ SESSION = "__Host-montara-session"
 LOGIN = "__Host-montara-login"
 MAX_BODY = 131072
 ID = r"([0-9a-f-]{36})"
+
+
+class SessionChanged(RuntimeError):
+    pass
 
 
 class RequestError(ValueError):
@@ -49,6 +54,8 @@ def create_authenticated_server(port, origin, core, auth, *, pilot=False):
             self.connection.settimeout(15)
 
         def end_headers(self):
+            if getattr(self, "_response_context", None) is not None:
+                self.send_header("X-Montara-Session-Context", self._response_context)
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Referrer-Policy", "no-referrer")
             policy = ("default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
@@ -86,7 +93,7 @@ def create_authenticated_server(port, origin, core, auth, *, pilot=False):
                 self._set_cookie(*cookie)
             self.end_headers()
 
-        def _body(self, keys, actor=None):
+        def _read_body(self):
             if self.headers.get_all("Origin", []) != [origin]:
                 raise AuthError("origin required")
             if (self.headers.get_all("Content-Type", []) != ["application/json"]
@@ -102,13 +109,20 @@ def create_authenticated_server(port, origin, core, auth, *, pilot=False):
             if len(raw) != size:
                 raise RequestError("incomplete body")
             body = json.loads(raw, object_pairs_hook=_unique)
-            if not isinstance(body, dict) or set(body) != set(keys):
+            if not isinstance(body, dict):
+                raise RequestError("invalid request fields")
+            return body
+
+        def _body(self, keys, actor=None):
+            body = self._mutation_body
+            if set(body) != set(keys):
                 raise RequestError("invalid request fields")
             if pilot and actor is not None:
                 auth.allow_mutation(actor)
             return body
 
         def _dispatch(self, method):
+            self._response_context = None
             if self.path == "/health" and method == "GET":
                 return super().do_GET()
             if self.headers.get_all("Host", []) != [host]:
@@ -146,13 +160,22 @@ def create_authenticated_server(port, origin, core, auth, *, pilot=False):
                 session = auth.complete(self._cookie(LOGIN), query["state"][0],
                                         query["code"][0], self._cookie(SESSION))
                 return self._redirect("/" if pilot else "/api/me", ((LOGIN, "", 0), (SESSION, session, auth.SESSION_TTL)))
-            actor = auth.actor(self._cookie(SESSION))
+            session = auth.session(self._cookie(SESSION))
+            actor = session.account
+            self._response_context = session.context
+            if method == "POST":
+                body = self._read_body()
+                context = body.pop("session_context", None)
+                if (not isinstance(context, str) or not context.isascii()
+                        or not secrets.compare_digest(context, session.context)):
+                    raise SessionChanged()
+                self._mutation_body = body
             if method == "POST" and path == "/auth/logout":
                 self._body(())
                 auth.logout(self._cookie(SESSION))
                 return self._redirect("/" if pilot else "/auth/login", ((SESSION, "", 0), (LOGIN, "", 0)))
             if method == "GET" and path == "/api/me":
-                return self._json(200, {"account_id": actor})
+                return self._json(200, {"account_id": actor, "session_context": session.context})
             if path == "/api/projects":
                 if method == "GET":
                     return self._json(200, [asdict(p) for p in core.projects.list_projects(actor)])
@@ -216,6 +239,8 @@ def create_authenticated_server(port, origin, core, auth, *, pilot=False):
         def _handle(self, method):
             try:
                 self._dispatch(method)
+            except SessionChanged:
+                self._json(409, {"error": "session_changed"})
             except AuthError:
                 self._json(401, {"error": "authentication_required"})
             except (ProjectNotFound, MediaNotFound, JobNotFound, UnknownAccount):
