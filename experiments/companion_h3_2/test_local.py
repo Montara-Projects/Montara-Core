@@ -3,6 +3,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import hashlib
 import unittest
+from unittest.mock import patch
+import os
 from montara_core.domain.execution import OutputProfile, Shot, snapshot_document, snapshot_digest
 from local import Registry, Publication, LocalError
 
@@ -131,6 +133,34 @@ class LocalTests(unittest.TestCase):
         with self.assertRaisesRegex(LocalError,"altered"):
             pub.reconcile(attempt="attempt",workspace=workspace,receipt=receipt,verify_receipt=self.verify)
         self.assertFalse((self.exports/"location.mp4").exists())
+
+    def test_recover_after_pending_before_link(self):
+        pub,workspace,path,manifest=self.candidate()
+        receipt={"location_id":"location","candidate":manifest["candidate"]}
+        real_link=os.link
+        def interrupt(src,dst,**kw):
+            if src=="candidate.mp4":
+                raise InterruptedError("simulated crash before link")
+            return real_link(src,dst,**kw)
+        with patch("local.os.link",side_effect=interrupt), self.assertRaises(InterruptedError):
+            pub.reconcile(attempt="attempt",workspace=workspace,receipt=receipt,verify_receipt=self.verify)
+        output=Publication(self.exports).reconcile(attempt="attempt",workspace=workspace,
+                        receipt=receipt,verify_receipt=self.verify)
+        self.assertEqual(output.read_bytes(),path.read_bytes())
+
+    def test_recover_after_link_before_confirm(self):
+        pub,workspace,path,manifest=self.candidate()
+        receipt={"location_id":"location","candidate":manifest["candidate"]}
+        write=pub._write_marker
+        def interrupt(fd,marker,record):
+            if marker.endswith(".confirmed"):
+                raise InterruptedError("simulated crash before confirmation")
+            return write(fd,marker,record)
+        with patch.object(pub,"_write_marker",side_effect=interrupt), self.assertRaises(InterruptedError):
+            pub.reconcile(attempt="attempt",workspace=workspace,receipt=receipt,verify_receipt=self.verify)
+        output=Publication(self.exports).reconcile(attempt="attempt",workspace=workspace,
+                        receipt=receipt,verify_receipt=self.verify)
+        self.assertEqual(output.read_bytes(),path.read_bytes())
 
 if __name__=="__main__":
     unittest.main()

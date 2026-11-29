@@ -250,30 +250,36 @@ class Publication:
         target = locator(record["filename"])
         require(target == name(record["location_id"]) + ".mp4", "journal target mismatch")
         with self.root.open() as fd:
+            completed = self._read_marker(fd, attempt + ".confirmed")
+            pending = self._read_marker(fd, attempt + ".published")
+            if completed is not None:
+                require(completed == pending, "publication marker conflict")
             try:
                 with regular(fd, target) as stream:
                     actual = hash_stream(stream, limit=self.limit)
+                    info = os.fstat(stream.fileno())
+            except FileNotFoundError:
+                require(completed is None, "published result missing")
+            else:
                 require(actual == (expected["sha256"], expected["size_bytes"]),
                         "destination collision or altered result")
-                # Only an existing file linked by this attempt can be accepted.
-                # A durable local marker records the inode before returning success.
-                self._verify_marker(fd, attempt, target)
+                marker = {"filename": target, "dev": info.st_dev, "ino": info.st_ino}
+                require(pending == marker, "unowned destination")
+                if completed is None:
+                    self._write_marker(fd, attempt + ".confirmed", marker)
                 return self.root.path / target
-            except FileNotFoundError:
-                pass
-            # If a marker exists but the file is missing, do not recreate it.
-            try:
-                with regular(fd, attempt + ".published") as stream:
-                    stream.read(1)
-            except FileNotFoundError:
-                pass
-            else:
-                raise LocalError("published result missing")
             source = self._candidate(workspace, expected)
             with source.open() as src, regular(src, "candidate.mp4") as stream:
                 info = os.fstat(stream.fileno())
-                # Durable pre-link identity enables recovery after link-before-return.
-                self._write_marker(fd, attempt, target, info)
+                marker = {"filename": target, "dev": info.st_dev, "ino": info.st_ino}
+                # An interruption before link is recoverable only from the exact inode.
+                if pending is None:
+                    self._write_marker(fd, attempt + ".published", marker)
+                else:
+                    require(pending == marker, "candidate inode changed")
+                require(hash_stream(stream, limit=self.limit) ==
+                        (expected["sha256"], expected["size_bytes"]), "candidate changed")
+                os.fsync(stream.fileno())
                 os.link("candidate.mp4", target, src_dir_fd=src, dst_dir_fd=fd,
                         follow_symlinks=False)
                 os.fsync(fd)
@@ -283,24 +289,29 @@ class Publication:
                     require(hash_stream(linked, limit=self.limit) ==
                             (expected["sha256"], expected["size_bytes"]),
                             "published bytes changed")
+                self._write_marker(fd, attempt + ".confirmed", marker)
             return self.root.path / target
 
-    def _write_marker(self, fd, attempt, target, info):
-        marker = attempt + ".published"
-        data = canonical_json({"filename": target, "dev": info.st_dev, "ino": info.st_ino})
-        out = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+    @staticmethod
+    def _write_marker(fd, marker, record):
+        # Atomic durable marker, no overwrite; a partial file is not authority.
+        temp = marker + ".tmp"
+        out = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
                       0o600, dir_fd=fd)
         with os.fdopen(out, "w", encoding="utf-8") as stream:
-            stream.write(data)
+            stream.write(canonical_json(record))
             stream.flush()
             os.fsync(stream.fileno())
+        os.link(temp, marker, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
+        os.fsync(fd)
+        os.unlink(temp, dir_fd=fd)
         os.fsync(fd)
 
-    def _verify_marker(self, fd, attempt, target):
-        with regular(fd, attempt + ".published") as stream:
-            require(os.fstat(stream.fileno()).st_size < 4096, "invalid marker")
-            record = json.loads(stream.read())
-        with regular(fd, target) as stream:
-            info = os.fstat(stream.fileno())
-        require(record == {"filename": target, "dev": info.st_dev, "ino": info.st_ino},
-                "unowned destination")
+    @staticmethod
+    def _read_marker(fd, marker):
+        try:
+            with regular(fd, marker) as stream:
+                require(os.fstat(stream.fileno()).st_size < 4096, "invalid marker")
+                return json.loads(stream.read())
+        except FileNotFoundError:
+            return None
