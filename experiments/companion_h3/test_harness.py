@@ -154,7 +154,7 @@ class ContractTests(unittest.TestCase):
     def test_proxy_rejected(self):
         request = replace(self.request, sources=(replace(self.source, kind="proxy"),))
         with self.assertRaisesRegex(Rejected, "hq_requires"):
-            self.run_job(request, self.authority.issue(request, 100))
+            self.run_job(request, self.authorize_fixture(request))
 
     def test_no_original_transfer(self):
         with self.assertRaisesRegex(Rejected, "transfer"):
