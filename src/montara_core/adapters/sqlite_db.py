@@ -138,9 +138,33 @@ _IDENTITY_DDL = (
 )
 _SCHEMA_5 = _SCHEMA_4 + _IDENTITY_DDL
 
+# Explicit H3.2 opt-in, isolated DB only. Existing pilot stays schema 5.
+_COMPANION_DDL = (
+    """CREATE TABLE companion_tasks (
+        task_id TEXT PRIMARY KEY NOT NULL REFERENCES tasks(id)
+    )""",
+    """CREATE TABLE companion_deliveries (
+        attempt_id TEXT PRIMARY KEY NOT NULL REFERENCES attempts(id),
+        request_id TEXT NOT NULL UNIQUE,
+        envelope TEXT NOT NULL,
+        receipt TEXT,
+        location_id TEXT UNIQUE,
+        CHECK((receipt IS NULL) = (location_id IS NULL))
+    )""",
+    """CREATE TABLE companion_grants (
+        token_sha256 TEXT PRIMARY KEY NOT NULL CHECK(length(token_sha256) = 64),
+        attempt_id TEXT NOT NULL REFERENCES companion_deliveries(attempt_id),
+        operation TEXT NOT NULL CHECK(operation IN ('execute','receipt')),
+        expires INTEGER NOT NULL,
+        revoked INTEGER NOT NULL CHECK(revoked IN (0,1))
+    )""",
+)
+_SCHEMA_6 = _SCHEMA_5 + _COMPANION_DDL
+
 
 class SQLiteDatabase:
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, enable_companion=False) -> None:
+        self._companion_enabled = enable_companion
         self._path = Path(path)
         if not self._path.is_absolute() or not self._path.parent.is_dir():
             raise StorageError("database requires an absolute path and existing directory")
@@ -234,9 +258,19 @@ class SQLiteDatabase:
                 self._validate_schema(connection, _SCHEMA_5)
                 if connection.execute("PRAGMA foreign_key_check").fetchone():
                     raise StorageError("invalid foreign keys in migrated database")
-            elif version == SCHEMA_VERSION:
+                version = 5
+            if version == SCHEMA_VERSION:
                 self._validate_schema(connection, _SCHEMA_5)
-            else:
+                if self._companion_enabled:
+                    for statement in _COMPANION_DDL:
+                        connection.execute(statement)
+                    connection.execute("PRAGMA user_version = 6")
+                    version = 6
+            if version == 6 and self._companion_enabled:
+                self._validate_schema(connection, _SCHEMA_6)
+                if connection.execute("PRAGMA foreign_key_check").fetchone():
+                    raise StorageError("invalid foreign keys in companion database")
+            elif version != SCHEMA_VERSION:
                 raise StorageError("unsupported database schema version")
 
     @staticmethod

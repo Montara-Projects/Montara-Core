@@ -288,6 +288,9 @@ class SQLiteMediaStore(SQLiteDatabase):
         local = self._files()
         with self._connection() as db:
             recipe = self._active_recipe(db, attempt)
+            if self._companion_enabled and db.execute(
+                    "SELECT 1 FROM companion_tasks WHERE task_id=?", (attempt.task_id,)).fetchone():
+                raise TransitionError("companion stages its own authorized sources")
             rows = self._validated_recipe_locations(db, recipe)
             document = self._snapshot(db, attempt.task_id, recipe)
             if self._pilot is not None:
