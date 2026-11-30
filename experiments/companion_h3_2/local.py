@@ -1,4 +1,4 @@
-"""H3.2 Linux-only local fixture boundary; no device auth or remote API."""
+"""H3.2/H3.4 shared local fixture boundary; no device auth or remote API."""
 from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
@@ -8,6 +8,11 @@ from pathlib import Path
 import re
 import secrets
 import stat
+import sys
+import errno
+
+if os.name == "nt":
+    import native_fs
 import time
 
 from montara_core.domain.execution import (
@@ -52,23 +57,90 @@ class Root:
         require(self.path.is_absolute() and self.path.resolve() == self.path,
                 "root must be canonical")
         with self.open() as fd:
-            info = os.fstat(fd)
-            self.identity = (info.st_dev, info.st_ino)
+            self.identity = directory_identity(fd)
 
     @contextmanager
     def open(self):
-        fd = os.open(self.path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        if os.name == "nt":
+            fd = native_fs.Directory(self.path)
+        else:
+            if sys.platform == "darwin":
+                info = self.path.lstat()
+                require(info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) & 0o077 == 0,
+                        "private local root required")
+            fd = os.open(self.path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
-            info = os.fstat(fd)
             if hasattr(self, "identity"):
-                require(self.identity == (info.st_dev, info.st_ino), "root changed")
+                require(self.identity == directory_identity(fd), "root changed")
             yield fd
         finally:
-            os.close(fd)
+            if os.name == "nt":
+                fd.close()
+            else:
+                os.close(fd)
+
+
+def directory_identity(fd):
+    if os.name == "nt":
+        return native_fs.identity(fd)
+    info = os.fstat(fd)
+    return info.st_dev, info.st_ino
+
+
+def sync_dir(fd):
+    if os.name == "nt":
+        # Windows directory flush is not guaranteed/supported by this API.
+        # File fsync + no-overwrite link + journal give process-restart only.
+        fd.check()
+        return
+    try:
+        os.fsync(fd)
+    except OSError as exc:
+        if sys.platform != "darwin" or exc.errno != errno.EINVAL:
+            raise
+
+
+def mkdir_at(fd, filename):
+    if os.name == "nt":
+        native_fs.mkdir(fd, locator(filename))
+    else:
+        os.mkdir(locator(filename), 0o700, dir_fd=fd)
+
+
+def link_at(src, source, dst, target):
+    if os.name == "nt":
+        native_fs.link(src, locator(source), dst, locator(target))
+    else:
+        os.link(locator(source), locator(target), src_dir_fd=src, dst_dir_fd=dst,
+                follow_symlinks=False)
+
+
+def unlink_at(fd, filename):
+    if os.name == "nt":
+        native_fs.unlink(fd, locator(filename))
+    else:
+        os.unlink(locator(filename), dir_fd=fd)
+
+
+@contextmanager
+def exclusive(fd, filename):
+    if os.name == "nt":
+        with native_fs.open_file(fd, locator(filename), write=True) as stream:
+            yield stream
+        return
+    out = os.open(locator(filename), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                  0o600, dir_fd=fd)
+    with os.fdopen(out, "wb") as stream:
+        yield stream
 
 
 @contextmanager
 def regular(fd, filename):
+    if os.name == "nt":
+        with native_fs.open_file(fd, locator(filename)) as stream:
+            require(stat.S_ISREG(os.fstat(stream.fileno()).st_mode), "not regular")
+            yield stream
+        return
     descriptor = os.open(locator(filename), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
                          dir_fd=fd)
     with os.fdopen(descriptor, "rb") as stream:
@@ -149,8 +221,8 @@ class Registry:
         start = time.monotonic()
         # Exclusive attempt directory. Never reuse or delete an existing workspace.
         with root.open() as fd:
-            os.mkdir(attempt, 0o700, dir_fd=fd)
-            os.fsync(fd)
+            mkdir_at(fd, attempt)
+            sync_dir(fd)
         workspace = root.path / attempt
         work = Root(workspace)
         inputs = []
@@ -165,16 +237,14 @@ class Registry:
                 require(suffix in {".mp4", ".mov", ".wav"}, "unsupported H2 suffix")
                 filename = rep + suffix
                 with binding.root.open() as src, regular(src, binding.filename) as stream:
-                    out = os.open(filename, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                                  0o600, dir_fd=dst)
-                    with os.fdopen(out, "wb") as target:
+                    with exclusive(dst, filename) as target:
                         actual = hash_stream(stream, limit=min(self.max_file, source["size_bytes"]),
                                              target=target)
                         target.flush()
                         os.fsync(target.fileno())
                     require(actual == (source["sha256"], source["size_bytes"]), "staged bytes changed")
                 inputs.append(InputFile(rep, workspace / filename, *actual))
-            os.fsync(dst)
+            sync_dir(dst)
         spec = ExecutionSpec(scope["job"], scope["task"], attempt, scope["generation"],
                              snapshot["recipe_revision_id"], tuple(inputs),
                              snapshot["master_representation_id"],
@@ -263,17 +333,14 @@ class Publication:
         with self.root.open() as fd:
             # Create immutable intent atomically by link from an fsynced temp file.
             temp = attempt + "." + secrets.token_hex(8) + ".partial"
-            out = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                          0o600, dir_fd=fd)
-            with os.fdopen(out, "w", encoding="utf-8") as stream:
-                stream.write(canonical_json(record))
+            with exclusive(fd, temp) as stream:
+                stream.write(canonical_json(record).encode("utf-8"))
                 stream.flush()
                 os.fsync(stream.fileno())
-            os.link(temp, self._journal_name(attempt), src_dir_fd=fd, dst_dir_fd=fd,
-                    follow_symlinks=False)
-            os.fsync(fd)
-            os.unlink(temp, dir_fd=fd)
-            os.fsync(fd)
+            link_at(fd, temp, fd, self._journal_name(attempt))
+            sync_dir(fd)
+            unlink_at(fd, temp)
+            sync_dir(fd)
         return record
 
     def read_intent(self, attempt):
@@ -323,10 +390,10 @@ class Publication:
                     require(pending == marker, "candidate inode changed")
                 require(hash_stream(stream, limit=self.limit) ==
                         (expected["sha256"], expected["size_bytes"]), "candidate changed")
-                os.fsync(stream.fileno())
-                os.link("candidate.mp4", target, src_dir_fd=src, dst_dir_fd=fd,
-                        follow_symlinks=False)
-                os.fsync(fd)
+                if os.name != "nt":
+                    os.fsync(stream.fileno())
+                link_at(src, "candidate.mp4", fd, target)
+                sync_dir(fd)
                 with regular(fd, target) as linked:
                     require(os.path.samestat(info, os.fstat(linked.fileno())),
                             "candidate changed at publication")
@@ -340,16 +407,14 @@ class Publication:
     def _write_marker(fd, marker, record):
         # Atomic durable marker, no overwrite; a partial file is not authority.
         temp = marker + "." + secrets.token_hex(8) + ".tmp"
-        out = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                      0o600, dir_fd=fd)
-        with os.fdopen(out, "w", encoding="utf-8") as stream:
-            stream.write(canonical_json(record))
+        with exclusive(fd, temp) as stream:
+            stream.write(canonical_json(record).encode("utf-8"))
             stream.flush()
             os.fsync(stream.fileno())
-        os.link(temp, marker, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
-        os.fsync(fd)
-        os.unlink(temp, dir_fd=fd)
-        os.fsync(fd)
+        link_at(fd, temp, fd, marker)
+        sync_dir(fd)
+        unlink_at(fd, temp)
+        sync_dir(fd)
 
     @staticmethod
     def _read_marker(fd, marker):
