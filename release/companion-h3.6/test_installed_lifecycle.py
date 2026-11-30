@@ -6,6 +6,7 @@ The installed launcher/CLI, grants, journal, filesystem and receipt are real.
 Synthetic selection consent is injected only in the isolated test process.
 """
 import argparse
+from contextlib import closing
 import hashlib
 import importlib
 import json
@@ -333,7 +334,7 @@ def gate(slot, source, renderer, engine):
             check(verified["manifest"]["attempt_id"] == attempt, "verified attempt changed")
             check(not list(export.glob("*.mp4")), "offline publication")
             # Expire only disposable fixture grants; never extend authorization.
-            with sqlite3.connect(self.config.sqlite_path) as db:
+            with closing(sqlite3.connect(self.config.sqlite_path)) as db, db:
                 changed = db.execute("UPDATE companion_grants SET expires=? WHERE attempt_id=? AND operation='execute'",
                                      (int(time.time()) - 1, attempt)).rowcount
                 check(changed > 0, "missing execution grant")
@@ -377,7 +378,7 @@ def gate(slot, source, renderer, engine):
             check(b_before == {p.relative_to(bstate.root.path).as_posix(): digest(p)
                                for p in bstate.root.path.rglob("*") if p.is_file()}, "other link state changed")
             check(not list(base.rglob("settings.json")), "seeded settings")
-            with sqlite3.connect(self.config.sqlite_path) as db:
+            with closing(sqlite3.connect(self.config.sqlite_path)) as db, db:
                 for sql, count in (("SELECT count(*) FROM companion_deliveries WHERE receipt IS NOT NULL", 1),
                                    ("SELECT count(*) FROM lifecycle_originals", 2),
                                    ("SELECT count(*) FROM media_locations", 0),
@@ -389,10 +390,18 @@ def gate(slot, source, renderer, engine):
                   flush=True)
 
     # A single new installed gate; do not rerun inherited authority tests.
+    test = Gate("runTest")
     with patch.object(socket, "getfqdn", loopback_fqdn):
-        result = unittest.TextTestRunner(verbosity=2).run(unittest.TestSuite([Gate("runTest")]))
+        result = unittest.TextTestRunner(verbosity=2).run(unittest.TestSuite([test]))
     if not result.wasSuccessful():
         raise SystemExit(1)
+    # unittest has completed per-test and class cleanups; do not report
+    # teardown success merely because the functional flow passed.
+    check(not test.browser_thread.is_alive() and test.process.exitcode == 0,
+          "fixture servers not stopped")
+    check(not test.root.exists() and not test.config.sqlite_path.exists(),
+          "temporary Core fixture not removed")
+    print("INSTALLED_FIXTURE_TEARDOWN=PASS; SQLITE_CONNECTIONS_CLOSED=PASS", flush=True)
 
 
 if __name__ == "__main__":
