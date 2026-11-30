@@ -205,8 +205,23 @@ def serve(root, *, file_ready=False):
         phase="tls_bind"
         if file_ready:
             ready_file(root,phase)
-        server=create_channel_server(core,root/"server/device.crt",root/"server/device.key",
-                                     root/"ca.pem")
+        if file_ready:
+            # HTTPServer.server_bind asks getfqdn solely for its display name.
+            # The isolated fixture already binds an exact numeric loopback IP;
+            # no external resolver needed. Do NOT change TLS peer/Host checks.
+            observed=[]
+            def fixture_fqdn(address=""):
+                require(address=="127.0.0.1","unexpected reverse lookup")
+                observed.append(address)
+                ready_file(root,"loopback_name")
+                return address
+            with patch("socket.getfqdn",side_effect=fixture_fqdn):
+                server=create_channel_server(core,root/"server/device.crt",root/"server/device.key",
+                                             root/"ca.pem")
+            require(observed==["127.0.0.1"],"loopback name not observed")
+        else:
+            server=create_channel_server(core,root/"server/device.crt",root/"server/device.key",
+                                         root/"ca.pem")
     except Exception as exc:
         message="SERVER_START_FAILURE="+phase+":"+type(exc).__name__
         if file_ready:
@@ -247,7 +262,7 @@ def start_server_mac(root):
                     return server,port
                 if re.fullmatch(r"SERVER_START_FAILURE=(core_open|tls_bind):[A-Za-z_][A-Za-z0-9_]*",value):
                     raise RuntimeError(value)
-                if value in {"interpreter","core_open","tls_bind"}:
+                if value in {"interpreter","core_open","tls_bind","loopback_name"}:
                     phase=value
             if server.poll() is not None:
                 raise RuntimeError("server exited before readiness: "+phase)
