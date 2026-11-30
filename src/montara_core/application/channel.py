@@ -17,8 +17,9 @@ FIELDS = {
 
 
 class ChannelService:
-    def __init__(self,store):
+    def __init__(self,store,*,pairing=None):
         self._store=store
+        self._pairing=pairing
 
     @staticmethod
     def _expiry(expires_at, consent):
@@ -52,6 +53,8 @@ class ChannelService:
 
     def dispatch(self,certificate_sha256,operation,body):
         # The fingerprint comes ONLY from a TLS-verified socket in the HTTP adapter.
+        if self._pairing is not None and operation in ("pair-start","pair-confirm"):
+            return self._pairing.device_request(certificate_sha256,operation,body)
         if operation not in FIELDS or not isinstance(body,dict) or set(body)!=FIELDS[operation]|{"nonce"}:
             raise InvalidValue("invalid request schema")
         validate_id(body["nonce"])
