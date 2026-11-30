@@ -65,6 +65,21 @@ class NativeBoundaryTests(unittest.TestCase):
                     adapter.execute(spec, stop_requested=lambda: False)
             self.assertIsNone(_stop_scope.get())
 
+    def test_completed_candidate_survives_late_stop(self):
+        from types import SimpleNamespace
+        event = threading.Event()
+        spec = SimpleNamespace(workspace=Path("unused"))
+        adapter = ZuckerEngineAdapter(Path("unused"), Path("unused"))
+        result = dict(path=Path("sealed.mp4"), sha256="a"*64, size_bytes=1,
+                      engine_version="2.6.20", engine_revision="b"*40)
+        def sealed(spec):
+            event.set()
+            return result
+        with patch.object(adapter, "_render", side_effect=sealed):
+            self.assertEqual(adapter.execute(spec, stop_requested=event.is_set).path, result["path"])
+        self.assertTrue(event.is_set())
+        self.assertIsNone(_stop_scope.get())
+
     @unittest.skipUnless(sys.platform in ("win32", "darwin", "linux"), "supported OS only")
     def test_explicit_stop_child_tree_and_separate_streams(self):
         with tempfile.TemporaryDirectory() as tmp:

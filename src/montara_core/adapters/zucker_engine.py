@@ -318,9 +318,10 @@ class ZuckerEngineAdapter:
         token = _stop_scope.set((stop_requested, spec.workspace) if stop_requested is not None else None)
         try:
             _observe_stop()
-            candidate = EngineCandidate(**self._render(spec))
-            _observe_stop()
-            return candidate
+            # Once verification has finished, return the sealed candidate
+            # even if stop arrives at the return boundary. The caller must
+            # persist it and revalidate authority before any commit.
+            return EngineCandidate(**self._render(spec))
         except NativeStopped as exc:
             raise EngineStopped("Local audiovisual execution stopped") from exc
         except NativeStopUnconfirmed as exc:
@@ -485,7 +486,8 @@ class ZuckerEngineAdapter:
                          "engine_version": ENGINE_VERSION, "engine_revision": ENGINE_REVISION}
             # Record the actual pinned execution semantics beside the private
             # verified candidate. Core owns publication and future snapshot schema.
-            _observe_stop()
+            # No audiovisual process is live here and all byte checks passed.
+            # Seal the candidate for reconciliation, not publication.
             with (root / "candidate-manifest.json").open("x", encoding="utf-8") as stream:
                 json.dump({"schema": 2, "recipe_revision_id": spec.recipe_revision_id,
                            "job_id": spec.job_id, "task_id": spec.task_id,
