@@ -217,8 +217,16 @@ def capture_start(root,port):
                             "-s","96","tcp","port",str(port)],
                            stdout=out,stderr=subprocess.PIPE,text=True)
     try:
-        require(bool(select.select([proc.stderr],[],[],10)[0]),"capture startup timeout")
-        require("listening on" in proc.stderr.readline(),"capture unavailable")
+        deadline=time.monotonic()+10
+        startup=b""
+        while b"listening on" not in startup:
+            remaining=deadline-time.monotonic()
+            require(remaining>0 and bool(select.select([proc.stderr],[],[],remaining)[0]),
+                    "capture startup timeout")
+            chunk=os.read(proc.stderr.fileno(),4096)
+            require(bool(chunk),"capture unavailable")
+            startup+=chunk
+            require(len(startup)<16384,"capture startup output limit")
         return proc,out
     except BaseException:
         stop(proc)
@@ -289,18 +297,15 @@ def main(jm,engine,root):
         job=core.companion.create_job(owner,project,key,recipe.id)
         require(core.jobs.claim() is None,"H2 claimed local job")
         ref=core.companion.claim(owner,job.id)
+        require(ref is not None,"local attempt unavailable")
         request_id="delivery-"+str(uuid4())
         core.channel.assign(owner,ref,primary["device"],request_id)
         return job,ref,request_id
-    job,ref,request_id=assign("h3-3-real")
+    # Core permits one running export; first cancel the negative attempt.
     cancelled,cancel_ref,cancel_req=assign("h3-3-cancel")
     bank.rename(local_root/"originals")
     media.h3_bank=local_root/"originals"
     require(media.verify_inputs(media.h3_bank)==media.h3_manifest,"fixture changed")
-    settings={"scope":primary,"ref":asdict(ref),"request_id":request_id,"files":files}
-    path=local_root/"settings.json"
-    path.write_text(canonical_json(settings))
-    path.chmod(0o600)
     server,port=start_server(core_root)
     capture=None
     try:
@@ -319,6 +324,22 @@ def main(jm,engine,root):
         active._exchange("hello",hello,nonce=nonce)
         expect_denied(lambda:active._exchange("hello",hello,nonce=nonce))
         expect_denied(lambda:active._exchange("hello",{**hello,"actor":owner}))
+        cgrant,cenv=active.issue_execution(cancel_ref,cancel_req)
+        core.jobs.cancel(owner,cancelled.id,cancel_ref.generation,cancel_ref.id)
+        expect_denied(lambda:active.authorize_execution(cancel_ref,cgrant,envelope_digest(cenv)))
+        late={"schema":2,"job_id":cancel_ref.job_id,"task_id":cancel_ref.task_id,
+              "attempt_id":cancel_ref.id,"generation":cancel_ref.generation,
+              "recipe_revision_id":cenv["snapshot"]["recipe_revision_id"],
+              "snapshot_sha256":cenv["snapshot_sha256"],"stage_semantics":cenv["snapshot"]["stage_semantics"],
+              "candidate":{"sha256":hashlib.sha256(b"fake").hexdigest(),"size_bytes":4,
+                           "engine_version":cenv["snapshot"]["stage_semantics"]["engine_version"],
+                           "engine_revision":cenv["snapshot"]["stage_semantics"]["engine_revision"]}}
+        expect_denied(lambda:active.commit(cancel_ref,cgrant,envelope_digest(cenv),late,str(uuid4())))
+        job,ref,request_id=assign("h3-3-real")
+        settings={"scope":primary,"ref":asdict(ref),"request_id":request_id,"files":files}
+        path=local_root/"settings.json"
+        path.write_text(canonical_json(settings))
+        path.chmod(0o600)
         expect_denied(lambda:alien.issue_execution(ref,request_id))
         grant,env=active.issue_execution(ref,request_id)
         fp=envelope_digest(env)
@@ -331,17 +352,6 @@ def main(jm,engine,root):
                                (int(time.time())-1,hashlib.sha256(grant.encode()).hexdigest())).rowcount
             require(changed==1,"expiry injection failed")
         expect_denied(lambda:active.authorize_execution(ref,grant,fp))
-        cgrant,cenv=active.issue_execution(cancel_ref,cancel_req)
-        core.jobs.cancel(owner,cancelled.id,cancel_ref.generation,cancel_ref.id)
-        expect_denied(lambda:active.authorize_execution(cancel_ref,cgrant,envelope_digest(cenv)))
-        late={"schema":2,"job_id":cancel_ref.job_id,"task_id":cancel_ref.task_id,
-              "attempt_id":cancel_ref.id,"generation":cancel_ref.generation,
-              "recipe_revision_id":cenv["snapshot"]["recipe_revision_id"],
-              "snapshot_sha256":cenv["snapshot_sha256"],"stage_semantics":cenv["snapshot"]["stage_semantics"],
-              "candidate":{"sha256":hashlib.sha256(b"fake").hexdigest(),"size_bytes":4,
-                           "engine_version":cenv["snapshot"]["stage_semantics"]["engine_version"],
-                           "engine_revision":cenv["snapshot"]["stage_semantics"]["engine_revision"]}}
-        expect_denied(lambda:active.commit(cancel_ref,cgrant,envelope_digest(cenv),late,str(uuid4())))
         print("H3_3_NETWORK_NEGATIVES=PASS",flush=True)
         # Only after all negatives: a fresh client process, one actual AV render.
         executed=child("--execute",local_root,port,jm,engine)
