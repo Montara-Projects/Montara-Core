@@ -183,10 +183,17 @@ def _windows_job(argv, cwd, env, log, timeout):
         check(result == 0)
         code = D()
         check(exit_code(pi.hProcess, ct.byref(code)))
+        # Process handle signal may precede the job accounting update.
+        # Do not accept a candidate until the kernel reports zero members.
         accounting = Accounting()
-        check(query_job(job, 1, ct.byref(accounting), ct.sizeof(accounting), None))
-        if accounting.ActiveProcesses:
-            raise OSError("Renderer left active descendants")
+        deadline = time.monotonic() + 2
+        while True:
+            check(query_job(job, 1, ct.byref(accounting), ct.sizeof(accounting), None))
+            if not accounting.ActiveProcesses:
+                break
+            if time.monotonic() >= deadline:
+                raise OSError("Renderer left active descendants")
+            time.sleep(.025)
         return code.value
     except BaseException:
         if pi.hProcess:
