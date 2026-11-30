@@ -11,8 +11,8 @@ from unittest.mock import patch,MagicMock
 from uuid import uuid4
 
 from lifecycle import (State,Lease,recover,run_once,execute_new,installation_lock,
-                       poll_delay,reserve,release,read,write,budget_for,within_budget)
-from local import Root,exclusive,LocalError,Publication
+                       poll_delay,reserve,release,read,write,budget_for,within_budget,retire_local,parked,finish)
+from local import Root,exclusive,LocalError,Publication,Registry,hash_stream
 from client import LifecycleClient,ChannelError,ChannelRejected,LIFECYCLE,ALL_CAPS
 from montara_core.domain.execution import (OutputProfile,Shot,snapshot_document,snapshot_digest,
     stage_semantics,canonical_json)
@@ -218,6 +218,142 @@ class Tests(unittest.TestCase):
             run_once(self.client,State(self.root/"state",self.scope),self.execute)
         self.assertTrue(run_once(self.client,State(self.root/"state",self.scope),self.execute).is_file())
         self.assertEqual(self.renders,1)
+
+
+    def other_reserve(self):
+        other=State(self.root/"state",{**self.scope,"project":uid(),"device":uid()})
+        reserve(other,{"ref":{**self.ref,"id":uid()}},1)
+        return other
+
+    def test_qa_h36_01_staging_no_workspace(self):
+        with patch.object(Registry,"stage",side_effect=OSError("injected before mkdir")):
+            with installation_lock(self.state.install), self.assertRaises(OSError):
+                run_once(self.client,self.state,self.execute)
+        fresh=State(self.root/"state",self.scope)
+        self.assertTrue(parked(fresh,self.ref["id"]))
+        self.assertEqual(read(fresh.reservations,self.ref["id"]+".released"),{"reason":"parked"})
+        self.assertFalse(list(fresh.work.path.iterdir()))
+        with installation_lock(fresh.install), self.assertRaises(LocalError):
+            run_once(self.client,fresh,self.execute)
+        with installation_lock(fresh.install):
+            self.other_reserve()
+        self.assertEqual(self.renders,0)
+        self.client.commit.assert_not_called()
+
+    def test_qa_h36_01_staging_partial_owned_cleanup(self):
+        def fail_copy(stream,*,limit,target=None):
+            if target is not None:
+                target.write(b"partial")
+                raise OSError("injected ENOSPC")
+            return hash_stream(stream,limit=limit,target=target)
+        with patch("local.hash_stream",side_effect=fail_copy):
+            with installation_lock(self.state.install), self.assertRaises(OSError):
+                run_once(self.client,self.state,self.execute)
+        fresh=State(self.root/"state",self.scope)
+        self.assertTrue((fresh.attempts.path/(self.ref["id"]+".staged")).exists())
+        self.assertFalse((fresh.work.path/self.ref["id"]).exists())
+        self.assertTrue(parked(fresh,self.ref["id"]))
+        self.assertEqual(self.source.read_bytes(),b"fake camera")
+        self.assertEqual(self.master.read_bytes(),b"fake audio")
+        with installation_lock(fresh.install):
+            self.other_reserve()
+        self.assertEqual(self.renders,0)
+
+    def test_qa_h36_01_staging_foreign_path_preserved(self):
+        workspace=self.state.work.path/self.ref["id"]
+        mkdir(workspace)
+        sentinel=file(workspace,"foreign",b"do not touch")
+        with installation_lock(self.state.install), self.assertRaises(FileExistsError):
+            run_once(self.client,self.state,self.execute)
+        self.assertFalse((self.state.attempts.path/(self.ref["id"]+".staged")).exists())
+        self.assertTrue(parked(self.state,self.ref["id"]))
+        self.assertEqual(sentinel.read_bytes(),b"do not touch")
+        with installation_lock(self.state.install):
+            self.other_reserve()
+        self.assertEqual(self.renders,0)
+
+    def test_qa_h36_01_restart_pre_engine_partial_retained_on_cleanup_error(self):
+        rec=self.state.attempt(self.assignment)
+        ref=self.ref["id"]
+        write(self.state.attempts,ref+".pre-engine",{"attempt":ref})
+        reserve(self.state,rec,budget_for(self.env))
+        write(self.state.attempts,ref+".started",{"ref":self.ref,"location_id":uid()})
+        workspace=self.state.work.path/ref
+        mkdir(workspace)
+        partial=file(workspace,"partial",b"retained")
+        write(self.state.attempts,ref+".staged",{"identity":list(Root(workspace).identity)})
+        fresh=State(self.root/"state",self.scope)
+        with installation_lock(fresh.install), patch("lifecycle.clean_workspace",side_effect=OSError("denied")):
+            with self.assertRaises(LocalError):
+                run_once(self.client,fresh,self.execute)
+        self.assertEqual(partial.read_bytes(),b"retained")
+        self.assertEqual(read(fresh.attempts,ref+".parked")["future_bytes"],0)
+        with installation_lock(fresh.install):
+            self.other_reserve()
+        self.assertEqual(self.renders,0)
+
+    def test_qa_h36_01_uncertain_engine_blocks_even_with_consent(self):
+        def uncertain(*args,**kwargs):
+            raise RuntimeError("unconfirmed stop")
+        with installation_lock(self.state.install), self.assertRaises(RuntimeError):
+            run_once(self.client,self.state,uncertain)
+        fresh=State(self.root/"state",self.scope)
+        with installation_lock(fresh.install):
+            with self.assertRaises(LocalError):
+                retire_local(fresh,self.ref["id"],consent=True)
+            with self.assertRaises(LocalError):
+                self.other_reserve()
+        self.assertFalse(parked(fresh,self.ref["id"]))
+        self.assertTrue((fresh.work.path/self.ref["id"]).is_dir())
+        self.client.commit.assert_not_called()
+
+    def test_qa_h36_01_verified_retained_and_no_recovery_after_retirement(self):
+        self.client.commit.side_effect=ChannelError("offline")
+        with installation_lock(self.state.install), self.assertRaises(ChannelError):
+            run_once(self.client,self.state,self.execute)
+        fresh=State(self.root/"state",self.scope)
+        ref=self.ref["id"]
+        candidate=fresh.work.path/ref/"engine"/"candidate.mp4"
+        journal=self.root/"export"/(ref+".json")
+        before=(candidate.read_bytes(),journal.read_bytes())
+        self.client.reset_mock()
+        with installation_lock(fresh.install):
+            with self.assertRaises(LocalError):
+                retire_local(fresh,ref,consent=False)
+            self.assertEqual(retire_local(fresh,ref,consent=True),"verified-return")
+            self.assertEqual(retire_local(fresh,ref,consent=True),"verified-return")
+            rec=read(fresh.attempts,ref+".json")
+            with self.assertRaises(LocalError):
+                finish(fresh,self.client,rec)
+            with self.assertRaises(LocalError):
+                recover(self.client,fresh,rec)
+            self.other_reserve()
+        self.assertEqual((candidate.read_bytes(),journal.read_bytes()),before)
+        self.assertEqual(self.renders,1)
+        self.assertEqual(self.client.mock_calls,[])
+        self.assertFalse(list((self.root/"export").glob("*.mp4")))
+
+    def test_qa_h36_01_legacy_confirmed_stop_without_certificate(self):
+        from montara_core.adapters import zucker_engine
+        class ConfirmedStop(RuntimeError):
+            pass
+        def stop(*args,**kwargs):
+            raise ConfirmedStop("drained")
+        with patch.object(zucker_engine,"EngineStopped",ConfirmedStop,create=True):
+            with installation_lock(self.state.install), self.assertRaises(ConfirmedStop):
+                run_once(self.client,self.state,stop)
+        ref=self.ref["id"]
+        # Prior H3.6 journals lacked explicit pre-engine/engine-started markers.
+        for suffix in (".pre-engine",".engine-started"):
+            (self.state.attempts.path/(ref+suffix)).unlink()
+        fresh=State(self.root/"state",self.scope)
+        with installation_lock(fresh.install):
+            with self.assertRaises(LocalError):
+                self.other_reserve()
+            self.assertEqual(retire_local(fresh,ref,consent=True),"confirmed-stop")
+            self.other_reserve()
+        self.assertTrue((fresh.work.path/ref).is_dir())
+        self.assertEqual(self.renders,0)
 
     def test_idle_jitter(self):
         self.assertEqual(poll_delay(0,lambda a,b:a),5)
