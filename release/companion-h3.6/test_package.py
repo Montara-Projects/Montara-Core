@@ -1,0 +1,84 @@
+"""Package smoke only: user code slots, rejected corruption, safe selection.
+
+No network to Core, no credentials generated, no render or installed-device UX.
+"""
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import zipfile
+
+from package import sha, command, python_at, verify_installed, native_module, private
+from types import SimpleNamespace
+
+def call(args,success=True):
+    p=subprocess.run([sys.executable,"-I","-B",str(Path(__file__).with_name("package.py")),*map(str,args)],
+                     stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,timeout=600)
+    if (p.returncode==0)!=success:
+        print(p.stdout,flush=True)
+        raise AssertionError("unexpected package result")
+    return p.stdout
+
+def test(source,commit,wheels,renderer,engine,output,build_run):
+    root=output.parent
+    args=["--renderer",renderer,"--engine",engine]
+    build=["build","--source",source,"--commit",commit,"--wheels",wheels,*args]
+    print(call([*build,"--output",output,"--build-run",build_run]),end="")
+    old=sha(output)
+    with tempfile.TemporaryDirectory(prefix="montara-package-smoke-") as t:
+        temp=Path(t).resolve()
+        native=native_module(output)
+        # Create with the same native custody primitive, not chmod emulation.
+        scratch=private(temp/"test",native,create=True)
+        separate=private(scratch/"state",native,create=True)
+        for n in ("original.marker","receipt.marker","credential.marker"):
+            p=separate/n
+            p.write_bytes(("synthetic-only-"+n).encode())
+            if native: native.own_new(p)
+            else: p.chmod(0o600)
+        before={p.name:sha(p) for p in separate.iterdir()}
+        code=scratch/"code"
+        def action(action,archive,digest,success=True):
+            return call([action,"--archive",archive,"--sha256",digest,"--root",code,*args],success)
+        action("install",output,"0"*64,False)
+        assert not code.exists()
+        invalid=scratch/"invalid.zip"
+        with zipfile.ZipFile(invalid,"x") as z:
+            z.writestr("../escape",b"denied")
+        action("install",invalid,sha(invalid),False)
+        assert not code.exists() and not (scratch/"escape").exists()
+        # Two separate verified code slots. The second uses identical sources
+        # and a distinct build label, not a purported different client version.
+        print(action("install",output,old),end="")
+        print(action("preflight",output,old),end="")
+        action("install",output,old,False)
+        other=scratch/"candidate.zip"
+        print(call([*build,"--output",other,"--build-run",build_run+"-rollback-probe"]),end="")
+        new=sha(other); assert new!=old
+        print(action("install",other,new),end="")
+        print(action("verify",other,new),end="")
+        # No default pointer. Re-select previous verified slot; no state writes.
+        print(action("verify",output,old),end="")
+        installed=code/old
+        assert "usage:" in command([python_at(installed),"-I","-B",installed/"app/launch.py","lifecycle","--help"],cwd=separate).lower()
+        assert {p.name:sha(p) for p in separate.iterdir()}==before
+        victim=code/new/"app/companion_h3_3/client.py"
+        with victim.open("ab") as f: f.write(b"\n# test corruption\n")
+        action("verify",other,new,False)
+        print(action("verify",output,old),end="")
+        assert {p.name:sha(p) for p in separate.iterdir()}==before
+        print("TAMPER_WRONG_DIGEST_TRAVERSAL_EXISTING_SLOT_REFUSED=PASS")
+        print("PREVIOUS_SLOT_RESELECTED_STATE_UNCHANGED=PASS")
+        print("NO_PAIRING_NO_RENDER_NO_DATA_DELETION=PASS")
+    # Digest sidecar is an inventory, not a signature.
+    output.with_suffix(".sha256").write_text(old+"\n",encoding="ascii")
+
+if __name__=="__main__":
+    # -I drops script directory; workflow bootstraps this module explicitly.
+    if len(sys.argv)!=8: raise SystemExit(2)
+    test(Path(sys.argv[1]).resolve(),sys.argv[2],Path(sys.argv[3]).resolve(),
+         Path(sys.argv[4]).resolve(),Path(sys.argv[5]).resolve(),Path(sys.argv[6]).resolve(),sys.argv[7])
