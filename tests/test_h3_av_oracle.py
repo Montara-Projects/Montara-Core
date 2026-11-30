@@ -18,7 +18,7 @@ class OracleTests(unittest.TestCase):
     def setUp(self):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        root = Path(temp.name)
+        root = Path(temp.name).resolve()
         rows, inputs = [], []
         for ident, name in (("a", "camera-a.mp4"), ("b", "camera-b.mp4"), ("m", "master.wav")):
             p = root / name

@@ -10,7 +10,9 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import wave
+from montara_core.adapters.native_engine_process import native_env, plain_path, run_native
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -85,12 +87,22 @@ def _plan(spec):
 def _verify_staged_input(item):
     source = item.path
     if (not source.is_absolute() or source.is_symlink() or not source.is_file()
+            or (sys.platform in ('win32', 'darwin') and not plain_path(source))
             or source.stat().st_size != item.size_bytes or _digest(source) != item.sha256):
         raise EngineExecutionError("Input identity mismatch")
     return source
 
+def _tool(name):
+    if sys.platform == 'linux':
+        return name
+    path = shutil.which(name)
+    if not path or not Path(path).is_absolute():
+        raise EngineExecutionError('Native media tool unavailable')
+    return str(Path(path).resolve())
+
+
 def _probe(path, *args):
-    result = subprocess.run(["ffprobe", "-v", "error", *args, "-of", "json", str(path)],
+    result = subprocess.run([_tool("ffprobe"), "-v", "error", *args, "-of", "json", str(path)],
                             capture_output=True, text=True, timeout=180, check=True)
     if result.stderr.strip():
         raise EngineExecutionError("Source probe reported decode errors")
@@ -188,7 +200,7 @@ def _verify_manifest(root, recipe, sources, master):
 
 
 class ZuckerEngineAdapter:
-    """Use an authorized, pinned external renderer and Engine checkout on Linux.
+    """Use the pinned renderer on Linux or explicitly preflighted native OS.
 
     No bundled upstream code; no dependency on V1 runtime or Companion service.
     Paths and interpreter are trusted deployment configuration, not user inputs.
@@ -197,6 +209,47 @@ class ZuckerEngineAdapter:
         self.renderer_root = renderer_root
         self.engine_root = engine_root
         self.timeout = timeout
+        self._native_ready = None
+
+    def preflight_native(self):
+        """Native QA admission, no media, no export and no product capability claim."""
+        self._native_ready = None
+        if sys.platform not in ('win32', 'darwin'):
+            raise EngineExecutionError('Native preflight requires Windows or macOS')
+        try:
+            _checked_checkout(self.renderer_root, RENDERER_REVISION)
+            _checked_checkout(self.engine_root, ENGINE_REVISION)
+            tools = tuple(_tool(name) for name in ('ffmpeg', 'ffprobe'))
+            with tempfile.TemporaryDirectory(prefix='montara-native-preflight-') as scratch:
+                root = Path(scratch).resolve()
+                home, temp = root / 'home', root / 'tmp'
+                home.mkdir(); temp.mkdir()
+                env = native_env(home, temp)
+                log_path = root / 'preflight.log'
+                code = ('import json,sys; sys.path.insert(0,sys.argv[1]); '
+                        'from core.ffmpeg import tool_status; from core.stages.export import ExportStage; '
+                        'print(json.dumps(tool_status()))')
+                with log_path.open('xb') as log:
+                    result = run_native([sys.executable, '-I', '-B', '-X', 'utf8', '-c', code,
+                                         str(self.engine_root)], cwd=root, env=env, log=log, timeout=60)
+                if result:
+                    raise EngineExecutionError('Native Engine import or supervision failed')
+                actual = json.loads(log_path.read_text(encoding='utf-8').splitlines()[-1])
+                if any(Path(actual.get(name + '_path') or '').resolve() != Path(tool)
+                       for name, tool in zip(('ffmpeg', 'ffprobe'), tools)):
+                    raise EngineExecutionError('Native Engine and adapter media tools differ')
+                encoders = subprocess.check_output([tools[0], '-hide_banner', '-encoders'],
+                                                   text=True, encoding='utf-8', errors='replace', timeout=20)
+                if not all(any(name in line.split() for line in encoders.splitlines()) for name in ('libx264', 'aac')):
+                    raise EngineExecutionError('Native H264/AAC encoders unavailable')
+                versions = [subprocess.check_output([tool, '-version'], text=True, encoding='utf-8',
+                                                     errors='replace', timeout=15).splitlines()[0] for tool in tools]
+            self._native_ready = (sys.platform, tools)
+            return {'platform': sys.platform, 'engine_revision': ENGINE_REVISION,
+                    'renderer_revision': RENDERER_REVISION, 'media_tools': versions,
+                    'scope': 'native import/toolchain/process admission; no audiovisual execution'}
+        except (OSError, subprocess.SubprocessError, ValueError, KeyError, IndexError) as exc:
+            raise EngineExecutionError('Native preflight failed') from exc
 
     def execute(self, spec: ExecutionSpec) -> EngineCandidate:
         # The canonical class is supplied by H2.1; no duplicate domain type.
@@ -213,8 +266,10 @@ class ZuckerEngineAdapter:
 
     def _render_checked(self, spec):
         """Execute the canonical staged attempt, without publishing it."""
-        if sys.platform != "linux":
-            raise EngineExecutionError("Only isolated Linux is supported in H2")
+        native = sys.platform in ('win32', 'darwin')
+        if sys.platform != 'linux' and (not native or self._native_ready !=
+                (sys.platform, tuple(_tool(name) for name in ('ffmpeg', 'ffprobe')))):
+            raise EngineExecutionError('Native execution requires successful preflight on this instance')
         inputs, cameras, recipe, duration_ms = _plan(spec)
         if not spec.snapshot_sha256 or snapshot_digest(spec_document(spec)) != spec.snapshot_sha256:
             raise EngineExecutionError("Execution snapshot fingerprint mismatch")
@@ -222,11 +277,13 @@ class ZuckerEngineAdapter:
         _checked_checkout(self.engine_root, ENGINE_REVISION)
         workspace = spec.workspace
         if (not workspace.is_absolute() or workspace.is_symlink()
-                or not workspace.is_dir() or workspace.resolve() != workspace):
+                or not workspace.is_dir() or workspace.resolve() != workspace
+                or (native and not plain_path(workspace))):
             raise EngineExecutionError("Attempt requires a private workspace")
         paths = {item.path for item in inputs.values()}
         if (len(paths) != len(inputs) or set(workspace.iterdir()) != paths
-                or any(p.parent != workspace or p.is_symlink() or not p.is_file() for p in paths)):
+                or any(p.parent != workspace or p.is_symlink() or not p.is_file()
+                       or (native and not plain_path(p)) for p in paths)):
             raise EngineExecutionError("Attempt workspace must contain only staged Core inputs")
         # Core provides exclusive workspace; no retry overwrites prior bytes.
         root = workspace / "engine"
@@ -238,8 +295,17 @@ class ZuckerEngineAdapter:
         layout.mkdir(mode=0o700)
         for name in ("local_video.py", "video_recipe.py"):
             shutil.copyfile(self.renderer_root / "companion" / name, layout / name)
-        (layout / "engine").symlink_to(self.engine_root, target_is_directory=True)
-        (layout / "brand").symlink_to(self.renderer_root / "web" / "brand", target_is_directory=True)
+        if native:
+            # The pinned local_video runner only uses sibling engine for import
+            # lookup and sibling brand for paths in its private config. Inject
+            # the verified checkout in the child; copy just the two assets.
+            brand = layout / "brand"
+            brand.mkdir()
+            for name in ("montara-logo.png", "montara-watermark.png"):
+                shutil.copyfile(self.renderer_root / "web" / "brand" / name, brand / name)
+        else:
+            (layout / "engine").symlink_to(self.engine_root, target_is_directory=True)
+            (layout / "brand").symlink_to(self.renderer_root / "web" / "brand", target_is_directory=True)
         # Core already owns one private verified snapshot. The pinned runner
         # reads file_record/ffprobe and passes media as input to ExportStage;
         # all mutable project, cache and output paths belong to engine/.
@@ -274,6 +340,8 @@ class ZuckerEngineAdapter:
                "XDG_CONFIG_HOME": str(home / ".config"), "XDG_CACHE_HOME": str(home / ".cache"),
                "TMPDIR": str(temp), "PYTHONDONTWRITEBYTECODE": "1",
                "LANG": "C.UTF-8", "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1"}
+        if native:
+            env = native_env(home, temp)
         # Refuse probing one toolchain and rendering with another: legacy
         # resolution also searches fixed locations before PATH.
         actual_tools = json.loads(subprocess.check_output(
@@ -282,25 +350,37 @@ class ZuckerEngineAdapter:
              "from core.ffmpeg import tool_status; print(json.dumps(tool_status()))",
              str(self.engine_root)], cwd=root, env=env, timeout=15))
         for name in ("ffmpeg", "ffprobe"):
-            selected = shutil.which(name, path=env["PATH"])
+            selected = _tool(name) if native else shutil.which(name, path=env["PATH"])
             if (not selected or not actual_tools.get(name + "_path")
                     or Path(selected).resolve() != Path(actual_tools[name + "_path"]).resolve()):
                 raise EngineExecutionError("Engine and adapter media tools differ")
         try:
             with (root / "render.log").open("xb") as log:
-                process = subprocess.Popen([sys.executable, str(layout / "local_video.py"),
-                    str(manifest)], cwd=root, env=env, stdout=log, stderr=subprocess.STDOUT,
-                    start_new_session=True)
-                try:
-                    code = process.wait(timeout=self.timeout)
-                except subprocess.TimeoutExpired:
-                    os.killpg(process.pid, signal.SIGKILL)
-                    process.wait()
-                    raise EngineExecutionError("Engine timeout")
-            if code or output.is_symlink() or not output.is_file() or not output.stat().st_size:
+                if native:
+                    bootstrap = ("import runpy,sys; engine,runner,request=sys.argv[1:]; "
+                                 "sys.path[:0]=[engine,str(__import__('pathlib').Path(runner).parent)]; "
+                                 "sys.argv=[runner,request]; runpy.run_path(runner,run_name='__main__')")
+                    try:
+                        code = run_native([sys.executable, '-I', '-B', '-X', 'utf8', '-c', bootstrap,
+                                           str(self.engine_root), str(layout / 'local_video.py'), str(manifest)],
+                                          cwd=root, env=env, log=log, timeout=self.timeout)
+                    except subprocess.TimeoutExpired:
+                        raise EngineExecutionError("Engine timeout") from None
+                else:
+                    process = subprocess.Popen([sys.executable, str(layout / "local_video.py"),
+                        str(manifest)], cwd=root, env=env, stdout=log, stderr=subprocess.STDOUT,
+                        start_new_session=True)
+                    try:
+                        code = process.wait(timeout=self.timeout)
+                    except subprocess.TimeoutExpired:
+                        os.killpg(process.pid, signal.SIGKILL)
+                        process.wait()
+                        raise EngineExecutionError("Engine timeout")
+            if (code or output.is_symlink() or not output.is_file() or not output.stat().st_size
+                    or (native and not plain_path(output))):
                 raise EngineExecutionError("Engine failed; private diagnostic retained")
             probe = json.loads(subprocess.check_output(
-                ["ffprobe", "-v", "error", "-count_frames", "-show_streams", "-show_format", "-of", "json", str(output)],
+                [_tool("ffprobe"), "-v", "error", "-count_frames", "-show_streams", "-show_format", "-of", "json", str(output)],
                 timeout=60))
             video = [s for s in probe["streams"] if s["codec_type"] == "video"]
             audio = [s for s in probe["streams"] if s["codec_type"] == "audio"]
@@ -314,7 +394,7 @@ class ZuckerEngineAdapter:
                     or abs(float(probe["format"]["duration"]) - duration_ms / 1000) > 1 / 30):
                 raise EngineExecutionError("Candidate profile or duration mismatch")
             _verify_manifest(root, recipe, sources, master)
-            subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-i", str(output),
+            subprocess.run([_tool("ffmpeg"), "-nostdin", "-v", "error", "-xerror", "-i", str(output),
                             "-map", "0:v:0", "-map", "0:a:0", "-f", "null", "-"],
                            check=True, capture_output=True, timeout=180)
             for item in inputs.values():
