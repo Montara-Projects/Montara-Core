@@ -70,25 +70,38 @@ def verify_private(path):
     return path
 
 
+def security_attributes(*, directory):
+    acl=win32security.ACL()
+    flags=(win32con.OBJECT_INHERIT_ACE|win32con.CONTAINER_INHERIT_ACE) if directory else 0
+    for sid in (current_sid(),win32security.ConvertStringSidToSid("S-1-5-18")):
+        acl.AddAccessAllowedAceEx(win32security.ACL_REVISION,flags,0x1F01FF,sid)
+    descriptor=win32security.SECURITY_DESCRIPTOR()
+    descriptor.SetSecurityDescriptorOwner(current_sid(),False)
+    descriptor.SetSecurityDescriptorDacl(True,acl,False)
+    descriptor.SetSecurityDescriptorControl(win32security.SE_DACL_PROTECTED,
+                                            win32security.SE_DACL_PROTECTED)
+    attrs=pywintypes.SECURITY_ATTRIBUTES()
+    attrs.SECURITY_DESCRIPTOR=descriptor
+    return attrs
+
+
 def make_private(path):
     """Only for an exclusive new fixture directory under trusted runner root."""
     path = Path(path)
     no_reparse(path.parent)
-    path.mkdir()
-    acl = win32security.ACL()
-    flags = win32con.OBJECT_INHERIT_ACE | win32con.CONTAINER_INHERIT_ACE
-    for sid in (current_sid(),win32security.ConvertStringSidToSid("S-1-5-18")):
-        acl.AddAccessAllowedAceEx(win32security.ACL_REVISION,flags,0x1F01FF,sid)
-    win32security.SetNamedSecurityInfo(str(path),win32security.SE_FILE_OBJECT,
-        win32security.OWNER_SECURITY_INFORMATION|win32security.DACL_SECURITY_INFORMATION|win32security.PROTECTED_DACL_SECURITY_INFORMATION,
-        current_sid(),None,acl,None)
+    try:
+        win32file.CreateDirectory(str(path),security_attributes(directory=True))
+    except pywintypes.error as exc:
+        if exc.winerror in (80,183):
+            raise FileExistsError("local entry exists") from None
+        raise OSError("private directory creation rejected") from None
     return verify_private(path)
 
 
-def _open(path, access, share, disposition, flags):
+def _open(path, access, share, disposition, flags, security=None):
     try:
-        handle = win32file.CreateFile(str(path),access,share,None,disposition,
-                                      flags|win32con.FILE_FLAG_OPEN_REPARSE_POINT,None)
+        handle = win32file.CreateFile(str(path),access,share,security,disposition,
+                                      flags|0x00200000,None)
     except pywintypes.error as exc:
         if exc.winerror in (2,3):
             raise FileNotFoundError("local entry missing") from None
@@ -105,9 +118,9 @@ def _open(path, access, share, disposition, flags):
 class Directory:
     def __init__(self,path):
         self.path=verify_private(path)
-        self.handle,self.info=_open(self.path,win32con.FILE_READ_ATTRIBUTES,
+        self.handle,self.info=_open(self.path,0x80,
             win32con.FILE_SHARE_READ|win32con.FILE_SHARE_WRITE,
-            win32con.OPEN_EXISTING,win32con.FILE_FLAG_BACKUP_SEMANTICS)
+            win32con.OPEN_EXISTING,0x02000000)
         if not self.info[0]&win32con.FILE_ATTRIBUTE_DIRECTORY:
             self.handle.Close()
             raise OSError("not directory")
@@ -117,9 +130,9 @@ class Directory:
 
     def check(self):
         verify_private(self.path)
-        h,info=_open(self.path,win32con.FILE_READ_ATTRIBUTES,
+        h,info=_open(self.path,0x80,
             win32con.FILE_SHARE_READ|win32con.FILE_SHARE_WRITE,
-            win32con.OPEN_EXISTING,win32con.FILE_FLAG_BACKUP_SEMANTICS)
+            win32con.OPEN_EXISTING,0x02000000)
         try:
             if (info[4],info[8],info[9])!=(self.info[4],self.info[8],self.info[9]):
                 raise OSError("directory identity changed")
@@ -140,7 +153,8 @@ def open_file(directory,filename,*,write=False):
         verify_private(path)
     handle,info=_open(path,win32con.GENERIC_WRITE if write else win32con.GENERIC_READ,
         win32con.FILE_SHARE_READ if write else win32con.FILE_SHARE_READ|win32con.FILE_SHARE_DELETE,
-        win32con.CREATE_NEW if write else win32con.OPEN_EXISTING,win32con.FILE_ATTRIBUTE_NORMAL)
+        win32con.CREATE_NEW if write else win32con.OPEN_EXISTING,win32con.FILE_ATTRIBUTE_NORMAL,
+        security_attributes(directory=False) if write else None)
     if info[0]&win32con.FILE_ATTRIBUTE_DIRECTORY:
         handle.Close()
         raise OSError("not regular file")
@@ -150,8 +164,6 @@ def open_file(directory,filename,*,write=False):
         handle.Close()
         raise
     with os.fdopen(fd,"wb" if write else "rb") as stream:
-        if write:
-            own_new(path)
         verify_private(path)
         yield stream
     directory.check()
