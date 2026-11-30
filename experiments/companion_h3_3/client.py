@@ -5,6 +5,7 @@ Private keys are provisioned by the trusted operator, never by the server.
 """
 from dataclasses import asdict
 import hashlib
+import ipaddress
 import http.client
 import json
 import os
@@ -120,22 +121,38 @@ def _unique(pairs):
     return result
 
 
-class ChannelClient:
-    """One fresh TLS connection/request; operation-specific negotiation.
+def validate_scope(scope):
+    check(exact_dict(scope, {"owner", "project", "device", "origin", "environment"})
+          and all(uuid4_value(scope[k]) for k in ("owner", "project", "device"))
+          and all(bounded_key(scope[k]) for k in ("origin", "environment")),
+          "invalid local enrolment context")
+    return dict(scope)
 
-    host/port are trusted local configuration, not obtained from Core messages.
-    Expected scope is provisioned separately from the certificate/key and never
-    sent as a claim. No automatic retry: after an ambiguous commit use receipt.
-    """
-    def __init__(self, host, port, ca, cert, key, expected_scope, *, timeout=10):
-        check(host in {"localhost", "127.0.0.1"} and type(port) is int
-              and 1 <= port <= 65535, "isolated channel endpoint required")
-        check(exact_dict(expected_scope, {"owner", "project", "device", "origin", "environment"})
-              and all(uuid4_value(expected_scope[k]) for k in ("owner", "project", "device"))
-              and all(bounded_key(expected_scope[k]) for k in ("origin", "environment")),
-              "invalid local enrolment context")
+
+def validate_endpoint(host, port, remote_lab):
+    check(type(port) is int and 1 <= port <= 65535 and type(remote_lab) is bool,
+          "invalid channel endpoint")
+    if host in {"localhost", "127.0.0.1"}:
+        return
+    # Explicit laboratory opt-in, numeric RFC1918 only. No DNS, URL, public
+    # address, proxy or implicit production endpoint.
+    try:
+        addr = ipaddress.IPv4Address(host)
+        check(remote_lab and str(addr) == host and any(addr in ipaddress.IPv4Network(net)
+              for net in ("10.0.0.0/8","172.16.0.0/12","192.168.0.0/16")),
+              "isolated channel endpoint required")
+    except (ValueError, TypeError):
+        raise ChannelError("isolated channel endpoint required") from None
+
+
+class TLSMetadataTransport:
+    """Bounded TLS metadata exchange; no redirects, proxy, browser credential."""
+    operations = frozenset()
+
+    def __init__(self, host, port, ca, cert, key, *, timeout=10, remote_lab=False):
+        validate_endpoint(host, port, remote_lab)
+        check(type(timeout) in {int,float} and 0 < timeout <= 60, "invalid timeout")
         self.host, self.port, self.timeout = host, port, timeout
-        self.expected_scope = dict(expected_scope)
         try:
             context = ssl.create_default_context(ssl.Purpose.SERVER_AUTH, cafile=str(ca))
             context.minimum_version = ssl.TLSVersion.TLSv1_2
@@ -144,7 +161,6 @@ class ChannelClient:
             raise ChannelError("TLS credential configuration rejected") from None
         check(context.check_hostname and context.verify_mode == ssl.CERT_REQUIRED)
         self.context = context
-        self.negotiated = frozenset()
         self.traffic = {
             "metadata_tx": 0, "metadata_rx": 0, "receipt_rx": 0,
             "original_tx": 0, "candidate_tx": 0, "proxy_tx": 0, "preview_tx": 0,
@@ -152,7 +168,7 @@ class ChannelClient:
         }
 
     def _exchange(self, operation, payload, *, nonce=None, discard_response=False):
-        check(operation == "hello" or operation in OPS)
+        check(operation in self.operations)
         check("nonce" not in payload)
         nonce = str(uuid4()) if nonce is None else nonce
         check(uuid4_value(nonce))
@@ -196,6 +212,15 @@ class ChannelClient:
             raise ChannelError("authenticated channel unavailable; no automatic retry") from None
         finally:
             conn.close()
+
+class ChannelClient(TLSMetadataTransport):
+    """Existing device operations; separately trusted scope, no automatic retry."""
+    operations = frozenset({"hello", *OPS})
+
+    def __init__(self, host, port, ca, cert, key, expected_scope, *, timeout=10, remote_lab=False):
+        self.expected_scope = validate_scope(expected_scope)
+        super().__init__(host, port, ca, cert, key, timeout=timeout, remote_lab=remote_lab)
+        self.negotiated = frozenset()
 
     def hello(self, capabilities=ALL_CAPS, *, protocol_min=1, protocol_max=1):
         self.negotiated = frozenset()
