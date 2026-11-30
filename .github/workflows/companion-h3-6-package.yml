@@ -3,15 +3,14 @@ on:
   pull_request:
     branches: [main]
     paths:
-      - 'release/companion-h3.6/**'
-      - '.github/workflows/companion-h3-6-package.yml'
+      # One final matrix: the independent installed lifecycle gate is the handoff.
+      # Packaging-only changes before this file arrives do not build a kit.
+      - 'release/companion-h3.6/test_installed_lifecycle.py'
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
   package:
-    # Coordination checkpoint: enable only once Compi's installed gate is present.
-    if: ${{ false }}
     strategy:
       fail-fast: false
       matrix:
@@ -26,6 +25,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Require final installed lifecycle gate before provisioning
+        shell: bash
+        run: |
+          test -f release/companion-h3.6/test_installed_lifecycle.py
+          git hash-object --no-filters release/companion-h3.6/test_installed_lifecycle.py
+          git rev-parse HEAD
+          git rev-parse HEAD^{tree}
       # Final integrated runtime, never the intermediate client branch.
       - uses: actions/checkout@v4
         with:
