@@ -32,12 +32,12 @@ jobs:
               $a.eugenia -eq $a.compi) { throw 'Missing coordinated handoff' }
           foreach ($n in @('profile-gate.py','profile-gate.ps1')) {
             $p="release/companion-h3.7/$n"
-            if ((Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash.ToLowerInvariant() -ne $a.files.$n) { throw 'Gate hash mismatch' }
+            if ((git hash-object --no-filters -- $p) -ne $a.files.$n) { throw 'Gate blob mismatch' }
           }
           Write-Output ("EUGENIA_ACK=" + $a.eugenia)
           Write-Output ("COMPI_ACK=" + $a.compi)
           git rev-parse HEAD
-          git rev-parse HEAD^{tree}
+          git rev-parse "HEAD^{tree}"
       - uses: actions/checkout@v4
         with:
           ref: 8acd735d5699cdbfa1917437bb158bbec8bae2f5
