@@ -769,3 +769,16 @@ if __name__=="__main__":
     except (ChannelError,LocalError,OSError,ValueError,KeyError,TypeError):
         print("Operación detenida; comprobar estado y autorización. No repetir render automáticamente.",file=sys.stderr)
         raise SystemExit(1)
+    except Exception as exc:
+        # The typed timeout preserves its native cause for internal diagnosis,
+        # but the CLI must not expose the chained renderer argv/local paths.
+        from montara_core.adapters import zucker_engine
+        timeout_drained=getattr(zucker_engine,"EngineTimeoutDrained",())
+        uncertain=getattr(zucker_engine,"EngineStopUnconfirmed",())
+        if isinstance(exc,timeout_drained):
+            print("Tiempo de ejecución agotado; parada confirmada. Resolver el intento en Core antes de reconciliar.",file=sys.stderr)
+        elif isinstance(exc,uncertain):
+            print("Parada no confirmada; conservar reserva y workspace. No repetir ejecución.",file=sys.stderr)
+        else:
+            raise
+        raise SystemExit(1) from None
