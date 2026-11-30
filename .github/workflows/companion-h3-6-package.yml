@@ -74,7 +74,7 @@ jobs:
           python -I -B -c 'import sys,zipfile; from pathlib import Path; zipfile.ZipFile(sys.argv[1]).extractall(Path(sys.argv[2]))' "$RUNNER_TEMP/client-build.zip" "$RUNNER_TEMP/client-build"
           python -m pip wheel --no-build-isolation --no-deps --wheel-dir "$RUNNER_TEMP/package-wheels" "$RUNNER_TEMP/client-build"
           python -I -B -c 'import subprocess; print("SOURCE_DIRTY_COUNT="+str(len(subprocess.check_output(["git","-C","client-source","status","--porcelain","--untracked-files=all"],text=True).splitlines())))'
-          python -m pip download --only-binary=:all: --dest "$RUNNER_TEMP/package-wheels" -r renderer/tests/requirements-core-fixture.txt
+          python -m pip download --only-binary=:all: --dest "$RUNNER_TEMP/package-wheels" -r renderer/tests/requirements-core-fixture.txt "PyJWT==2.15.1" "cryptography==50.0.2" "cffi==2.1.1" "pycparser==3.12"
           if [ "$RUNNER_OS" = Windows ]; then
             python -m pip download --only-binary=:all: --dest "$RUNNER_TEMP/package-wheels" pywin32==311
             python -m pip install --no-index --no-deps --find-links "$RUNNER_TEMP/package-wheels" pywin32==311
