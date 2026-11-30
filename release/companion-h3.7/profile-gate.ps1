@@ -53,7 +53,7 @@ try {
         if (!$seen.Add($n)) { throw 'Duplicate NuGet entry' }
         $total += $e.Length
         if ($total -gt 1000000000) { throw 'NuGet expansion bound' }
-        if ($n -notmatch '^tools/') { continue }
+        if ($n -eq 'tools/' -or $n -notmatch '^tools/') { continue }
         $parts=$n.TrimEnd('/').Split('/')
         if ($parts.Count -lt 2 -or $n.Contains('\') -or $n.Contains(':')) { throw 'Invalid NuGet path' }
         foreach ($part in $parts) {
