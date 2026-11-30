@@ -8,8 +8,9 @@ from montara_core.domain.jobs import JobState, TransitionError
 
 
 class SQLiteChannelStore(SQLiteDatabase):
-    @staticmethod
-    def _peer(db, fingerprint):
+    def _peer(self, db, fingerprint):
+        if self._lifecycle_enabled:
+            self._check_lifecycle_clock(db)
         row=db.execute("SELECT d.owner_id,d.id,d.project_id,d.origin,d.environment "
             "FROM channel_credentials c JOIN channel_devices d ON d.id=c.device_id "
             "JOIN projects p ON p.id=d.project_id AND p.owner_id=d.owner_id "
@@ -45,9 +46,14 @@ class SQLiteChannelStore(SQLiteDatabase):
         db.execute("INSERT INTO channel_devices VALUES (?,?,?,?,?,0)",(device_id,actor,project,origin,environment))
         db.execute("INSERT INTO channel_credentials VALUES (?,?,?,0)",(fingerprint,device_id,expires))
 
-    @staticmethod
-    def _retire(db, device_id):
+    def _retire(self,db, device_id):
         db.execute("UPDATE channel_credentials SET revoked=1 WHERE device_id=?",(device_id,))
+        if self._lifecycle_enabled:
+            # Fingerprints remain permanently retired in registry; replay rows
+            # for these credentials can no longer authorize any request.
+            for table in ("channel_nonces","lifecycle_nonces"):
+                db.execute("DELETE FROM "+table+" WHERE fingerprint IN "
+                           "(SELECT fingerprint FROM channel_credentials WHERE device_id=? AND revoked=1)",(device_id,))
         db.execute("DELETE FROM companion_grants WHERE attempt_id IN "
                    "(SELECT attempt_id FROM channel_assignments WHERE device_id=?)",(device_id,))
 
@@ -80,6 +86,8 @@ class SQLiteChannelStore(SQLiteDatabase):
             if job.project_id!=project or job.state!=JobState.RUNNING or not db.execute(
                     "SELECT 1 FROM companion_tasks WHERE task_id=?",(ref.task_id,)).fetchone():
                 raise ChannelDenied("assignment denied")
+            if self._lifecycle_enabled:
+                self._validate_local_sources(db,ref,device_id)
             existing=db.execute("SELECT device_id,request_id FROM channel_assignments WHERE attempt_id=?",(ref.id,)).fetchone()
             if existing==(device_id,request_id):
                 return
@@ -92,11 +100,15 @@ class SQLiteChannelStore(SQLiteDatabase):
         with self._connection() as db:
             db.execute("BEGIN IMMEDIATE")
             peer=self._peer(db,fingerprint)
+            if self._lifecycle_enabled and db.execute("SELECT 1 FROM lifecycle_nonces WHERE fingerprint=? AND nonce=?",(fingerprint,nonce)).fetchone():
+                raise ChannelReplay("nonce consumed")
             if db.execute("SELECT 1 FROM channel_nonces WHERE fingerprint=? AND nonce=?",(fingerprint,nonce)).fetchone():
                 raise ChannelReplay("nonce consumed")
             if db.execute("SELECT count(*) FROM channel_nonces WHERE fingerprint=?",(fingerprint,)).fetchone()[0]>=MAX_NONCES:
                 raise ChannelReplay("credential capacity")
             db.execute("INSERT INTO channel_nonces VALUES (?,?)",(fingerprint,nonce))
+            if self._lifecycle_enabled:
+                self._advance_lifecycle_clock(db)
             return peer
 
     def check_channel_peer(self, db, peer, actor, ref, project, binding):

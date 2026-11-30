@@ -10,6 +10,8 @@ permissions:
   contents: read
 jobs:
   package:
+    # Coordination checkpoint: enable only once Compi's installed gate is present.
+    if: ${{ false }}
     strategy:
       fail-fast: false
       matrix:
@@ -24,10 +26,10 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      # Exact intermediate Compi candidate; not the final H3.6 integration.
+      # Final integrated runtime, never the intermediate client branch.
       - uses: actions/checkout@v4
         with:
-          ref: 650bc6265dbebe7404e914efe702896276902a63
+          ref: 7176e73eab5e7b14fe590e24b3d5f973ca3a244a
           path: client-source
           persist-credentials: false
       - uses: actions/checkout@v4
@@ -63,6 +65,8 @@ jobs:
       - name: Resolve wheelhouse on runner, no installation on user machines
         shell: bash
         run: |
+          test "$(git -C client-source rev-parse HEAD)" = 7176e73eab5e7b14fe590e24b3d5f973ca3a244a
+          test "$(git -C client-source rev-parse HEAD^{tree})" = b05a2c5e89ea7057bec1e8ed84e6d5b7589e70ec
           python -m pip install setuptools==75.8.2 wheel==0.45.1
           mkdir -p "$RUNNER_TEMP/package-wheels" "$RUNNER_TEMP/package-out"
           # Build only in a disposable copy of tracked bytes, never in the checked source.
@@ -78,12 +82,13 @@ jobs:
       - name: Verify installed package and code-slot rollback (no AV)
         shell: bash
         run: |
-          python -I -B -c 'import sys; from pathlib import Path; p=Path(sys.argv.pop(1)).resolve(); sys.path.insert(0,str(p)); import test_package; test_package.test(Path(sys.argv[1]).resolve(),sys.argv[2],Path(sys.argv[3]).resolve(),Path(sys.argv[4]).resolve(),Path(sys.argv[5]).resolve(),Path(sys.argv[6]).resolve(),sys.argv[7])' release/companion-h3.6 client-source 650bc6265dbebe7404e914efe702896276902a63 "$RUNNER_TEMP/package-wheels" renderer engine "$RUNNER_TEMP/package-out/companion-lab.zip" "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          python -I -B -c 'import sys; from pathlib import Path; p=Path(sys.argv.pop(1)).resolve(); sys.path.insert(0,str(p)); import test_package; test_package.test(Path(sys.argv[1]).resolve(),sys.argv[2],Path(sys.argv[3]).resolve(),Path(sys.argv[4]).resolve(),Path(sys.argv[5]).resolve(),Path(sys.argv[6]).resolve(),sys.argv[7])' release/companion-h3.6 client-source 7176e73eab5e7b14fe590e24b3d5f973ca3a244a "$RUNNER_TEMP/package-wheels" renderer engine "$RUNNER_TEMP/package-out/companion-lab.zip" "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
       - uses: actions/upload-artifact@v4
         with:
           name: companion-experimental-${{ matrix.os }}
           path: |
             ${{ runner.temp }}/package-out/companion-lab.zip
             ${{ runner.temp }}/package-out/companion-lab.sha256
+            ${{ runner.temp }}/package-out/companion-lab.manifest.json
           retention-days: 7
           if-no-files-found: error

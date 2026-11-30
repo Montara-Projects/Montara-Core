@@ -1,0 +1,760 @@
+"""H3.6 local lifecycle. Lab only, one explicit association per invocation.
+
+Persistent state is private, append-only, and contains no grants. Never discover
+paths from Core; never repeat an execution after an ambiguous start.
+"""
+import argparse
+from contextlib import contextmanager
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import random
+import shutil
+import stat
+import sys
+import time
+import threading
+from uuid import uuid4
+
+from client import (LifecycleClient,ChannelError,ChannelRejected,validate_scope,validated_manifest,
+                    validated_ref,uuid4_value,sha_value)
+from pairing import load_scope
+from local import (Root,Registry,Publication,LocalError,require,name,locator,
+                   regular,exclusive,hash_stream,link_at,unlink_at,sync_dir,
+                   mkdir_at,validate_envelope,verify_portable_receipt)
+from montara_core.domain.companion import envelope_digest
+from montara_core.domain.execution import canonical_json
+
+MAX_FILE=32*1024*1024
+MAX_RECORD=1024*1024
+
+
+def private(path):
+    root=Root(path)
+    if os.name!="nt":
+        info=root.path.lstat()
+        require(info.st_uid==os.getuid() and stat.S_IMODE(info.st_mode)==0o700,
+                "private directory required")
+    return root
+
+
+def read(root,filename):
+    with root.open() as fd,regular(fd,filename) as stream:
+        require(os.fstat(stream.fileno()).st_size<=MAX_RECORD,"record limit")
+        return json.loads(stream.read())
+
+
+def write(root,filename,value):
+    """Immutable atomic local record; existing exact record is idempotent."""
+    raw=canonical_json(value).encode("utf-8")
+    require(len(raw)<=MAX_RECORD,"record limit")
+    tmp="state-"+uuid4().hex+".partial"
+    with root.open() as fd:
+        with exclusive(fd,tmp) as stream:
+            stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
+        try:
+            link_at(fd,tmp,fd,filename)
+            sync_dir(fd)
+        except FileExistsError:
+            require(read(root,filename)==value,"local record conflict")
+        finally:
+            unlink_at(fd,tmp)
+            sync_dir(fd)
+
+
+def child(root,label):
+    with root.open() as fd:
+        try:
+            mkdir_at(fd,label)
+            sync_dir(fd)
+        except FileExistsError:
+            pass
+    return private(root.path/label)
+
+
+def binding_id(scope):
+    return hashlib.sha256(canonical_json(validate_scope(scope)).encode()).hexdigest()
+
+
+class State:
+    """One installation root, independent association state keyed by full scope."""
+    def __init__(self,root,scope):
+        self.scope=validate_scope(scope)
+        self.install=private(root)
+        self.root=child(self.install,binding_id(self.scope))
+        write(self.root,"scope.json",self.scope)
+        self.selections=child(self.root,"selections")
+        self.attempts=child(self.root,"attempts")
+        self.work=child(self.root,"work")
+        self.reservations=child(self.root,"reservations")
+
+    def selection(self,selection_id,source,kind,consent):
+        require(consent is True and uuid4_value(selection_id),"explicit local consent required")
+        p=Path(source)
+        require(p.is_absolute() and p.resolve()==p,"canonical local selection required")
+        require(kind in {"video","audio"} and p.suffix.lower() in
+                ({".mp4",".mov"} if kind=="video" else {".wav"}),"unsupported original")
+        root=Root(p.parent)
+        with root.open() as fd,regular(fd,locator(p.name)) as stream:
+            digest,size=hash_stream(stream,limit=MAX_FILE)
+        record={"selection_id":selection_id,"root":str(root.path),"identity":list(root.identity),
+                "filename":p.name,"kind":kind,"sha256":digest,"size_bytes":size}
+        require((self.selections.path/(selection_id+".json")).exists() or
+                len(list(self.selections.path.glob("*.json")))<256,"selection capacity")
+        write(self.selections,selection_id+".json",record)
+        return record
+
+    def register(self,client,selection_id):
+        """Retry only the exact consented selection, not an arbitrary new source."""
+        row=read(self.selections,name(selection_id)+".json")
+        require(row==self.selection(selection_id,Path(row["root"])/row["filename"],row["kind"],True),
+                "selection changed")
+        result=client.register_original(selection_id,row["kind"],row["sha256"],row["size_bytes"])
+        write(self.selections,selection_id+".registered",result)
+        return result
+
+    def registry(self,sources):
+        registry=Registry()
+        context=tuple(self.scope[k] for k in ("environment","owner","project","device"))
+        files=list(self.selections.path.glob("*.registered"))
+        require(len(files)<=256,"selection capacity")
+        for source in sources:
+            match=[]
+            for path in files:
+                row=read(self.selections,path.name)
+                if (row["representation_id"],row["revision"])==(source["representation_id"],source["revision"]):
+                    record=read(self.selections,path.stem+".json")
+                    match.append(record)
+            require(len(match)==1,"source selection absent or ambiguous")
+            row=match[0]
+            root=Root(row["root"])
+            require(list(root.identity)==row["identity"],"selection directory changed")
+            registry.register(context,source,root.path,row["filename"])
+        return registry
+
+    def destination(self,path,consent):
+        require(consent is True,"explicit destination consent required")
+        root=private(path)
+        # H3.4 publication uses a hardlink. No cross-volume overwrite fallback.
+        require(root.identity[0]==self.work.identity[0],"destination must share workspace volume")
+        record={"root":str(root.path),"identity":list(root.identity)}
+        write(self.root,"destination.json",record)
+        return root
+
+    def publication(self,limit):
+        row=read(self.root,"destination.json")
+        root=private(row["root"])
+        require(list(root.identity)==row["identity"],"destination changed")
+        return Publication(root.path,max_candidate=limit)
+
+    def attempt(self,assignment):
+        ref=validated_ref(assignment["ref"])
+        require(assignment["state"]=="running","assignment not running")
+        scope={**self.scope,"job":ref["job_id"],"task":ref["task_id"],
+               "attempt":ref["id"],"generation":ref["generation"],"operation":"export"}
+        envelope=assignment["envelope"]
+        digest=envelope_digest(envelope)
+        validate_envelope(envelope,digest,scope,assignment["request_id"])
+        record={"ref":ref,"request_id":assignment["request_id"],"envelope":envelope,
+                "envelope_sha256":digest}
+        write(self.attempts,ref["id"]+".json",record)
+        return record
+
+
+def same_running(record,status):
+    return status["state"]=="running" and status["ref"]==record["ref"] and (
+        status["request_id"],status["envelope"])==(record["request_id"],record["envelope"])
+
+
+class Lease:
+    """Monotonic offline deadline, no authority to commit offline."""
+    def __init__(self,client,record,clock=time.monotonic):
+        self.client,self.record,self.clock=client,record,clock
+        self.last=None
+        self.grant=None
+        self.denied=False
+
+    def refresh(self):
+        if self.denied or (self.last is not None and self.clock()-self.last>=60):
+            self.denied=True
+            return False
+        try:
+            status=self.client.status(self.record["ref"])
+            if not same_running(self.record,status):
+                self.denied=True
+                return False
+            grant,envelope=self.client.issue_execution(self.record["ref"],self.record["request_id"])
+            require(envelope==self.record["envelope"],"renewal changed envelope")
+            require(self.client.authorize_execution(self.record["ref"],grant,self.record["envelope_sha256"])==envelope,
+                    "authorization changed")
+        except ChannelRejected as exc:
+            if exc.status in {400,401,403,409}:
+                self.denied=True
+            return False
+        except ChannelError:
+            return False
+        if self.denied or (self.last is not None and self.clock()-self.last>=60):
+            self.denied=True
+            return False
+        self.grant=grant
+        self.last=self.clock()
+        return True
+
+    def stop(self):
+        if self.last is None or self.clock()-self.last>=60:
+            self.denied=True
+        return self.denied
+
+    def due(self):
+        return self.last is None or self.clock()-self.last>=30
+
+
+def recover(client,state,record):
+    """Same attempt only. Never invoke Engine; retry commit only after fresh status."""
+    ref=record["ref"]
+    require(not parked(state,ref["id"]),"attempt retired locally")
+    env=record["envelope"]
+    pub=state.publication(env["max_candidate_bytes"])
+    intent=pub.read_intent(ref["id"])
+    require((intent["scope"],intent["request_id"],intent["envelope_sha256"])==
+            (env["scope"],record["request_id"],record["envelope_sha256"]),"intent mismatch")
+    workspace=state.work.path/ref["id"]
+    reservation=read(state.reservations,ref["id"]+".json")
+    require(within_budget(state,ref["id"],reservation["bytes"]),"insufficient recovery headroom")
+    status=client.status(ref)
+    require(status["ref"]==ref and status["request_id"]==record["request_id"],"status identity mismatch")
+    if status["state"]=="running":
+        require(same_running(record,status),"assignment changed")
+        pub._candidate(workspace,intent["manifest"]["candidate"])
+        lease=Lease(client,record)
+        require(lease.refresh(),"no current authorization")
+        client.commit(ref,lease.grant,record["envelope_sha256"],intent["manifest"],intent["location_id"])
+        status=client.status(ref)
+    require(status["state"]=="succeeded" and status["ref"]==ref and
+            status["request_id"]==record["request_id"],"attempt cannot publish")
+    grant=client.issue_receipt(ref,record["request_id"])
+    receipt=client.read_receipt(ref,grant)
+    return pub.reconcile(attempt=ref["id"],workspace=workspace,receipt=receipt,
+                         verify_receipt=verify_portable_receipt)
+
+
+@contextmanager
+def installation_lock(root):
+    """Single active invocation across all links; OS releases lock at process exit."""
+    # Keep a stable file permanently; unlinking a lock could split ownership.
+    filename="companion.lock"
+    with root.open() as fd:
+        try:
+            with exclusive(fd,filename) as out:
+                out.write(b"0")
+                out.flush()
+                os.fsync(out.fileno())
+        except FileExistsError:
+            pass
+    path=root.path/filename
+    if os.name=="nt":
+        from native_fs import verify_private
+        verify_private(path)
+    else:
+        info=path.lstat()
+        require(stat.S_ISREG(info.st_mode) and info.st_uid==os.getuid() and stat.S_IMODE(info.st_mode)==0o600,
+                "invalid installation lock")
+    with path.open("r+b") as lock:
+        if os.name=="nt":
+            import msvcrt
+            msvcrt.locking(lock.fileno(),msvcrt.LK_NBLCK,1)
+        else:
+            import fcntl
+            fcntl.flock(lock.fileno(),fcntl.LOCK_EX|fcntl.LOCK_NB)
+        try:
+            yield
+        finally:
+            if os.name=="nt":
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(),msvcrt.LK_UNLCK,1)
+            else:
+                fcntl.flock(lock.fileno(),fcntl.LOCK_UN)
+
+
+def reserve(state,record,budget):
+    """Logical admission reservation, not physical allocation or disk quota."""
+    ref=record["ref"]["id"]
+    require(type(budget) is int and budget>0,"invalid reservation budget")
+    # Refuse to start another attempt while an earlier reservation is unresolved,
+    # including a reservation under another linked project in this installation.
+    for scope_dir in state.install.path.iterdir():
+        if not scope_dir.is_dir() or not sha_value(scope_dir.name):
+            continue
+        root=private(scope_dir)
+        folder=root.path/"reservations"
+        if not folder.exists():
+            continue
+        reservations=private(folder)
+        for file in reservations.path.glob("*.json"):
+            old=read(reservations,file.name)
+            require((reservations.path==state.reservations.path and file.stem==ref)
+                    or (reservations.path/(file.stem+".released")).exists(),
+                    "previous reservation unresolved")
+    require(shutil.disk_usage(state.work.path).free>=budget,"insufficient free disk")
+    write(state.reservations,ref+".json",{"ref":record["ref"],"bytes":budget})
+
+
+def release(state,record,reason):
+    """Only after verified publication or confirmed local stop; keep referenced files."""
+    require(reason in {"published","stopped","parked"},"invalid release")
+    ref=record["ref"]["id"]
+    read(state.reservations,ref+".json")
+    write(state.reservations,ref+".released",{"reason":reason})
+
+
+MIB=1024*1024
+FREE_FLOOR=128*MIB
+
+
+def budget_for(envelope):
+    """Eugenia #54 policy, not a measured physical upper bound."""
+    inputs=envelope["sources"]
+    require(len({x["representation_id"] for x in inputs})==len(inputs),"duplicate inputs")
+    staged=sum(s["size_bytes"] for s in inputs)
+    seconds=sum(s["end_ms"]-s["start_ms"] for s in envelope["snapshot"]["shots"])/1000
+    candidate=max(envelope["max_candidate_bytes"],math.ceil((seconds+20.2)*18_192_000/8))
+    scratch=max(512*MIB,6*candidate+256*MIB)
+    return staged+scratch+FREE_FLOOR
+
+
+def within_budget(state,ref,budget):
+    # Runs on heartbeat thread, never the encoder supervisor callback.
+    if shutil.disk_usage(state.work.path).free<FREE_FLOOR:
+        return False
+    path=state.work.path/ref
+    if not path.exists():
+        return True
+    total=0
+    count=0
+    for parent,dirs,files in os.walk(path,followlinks=False):
+        for entry in dirs+files:
+            count+=1
+            if count>8192:
+                return False
+            try:
+                info=(Path(parent)/entry).lstat()
+            except FileNotFoundError:
+                continue # concurrent engine temp rename
+            if getattr(info,"st_file_attributes",0)&0x400:
+                return False
+            if stat.S_ISREG(info.st_mode):
+                total+=info.st_size
+            if total>budget-FREE_FLOOR:
+                return False
+    return True
+
+
+class Watch:
+    """Independent authorization heartbeat. The supervisor reads a cheap predicate."""
+    def __init__(self,lease,*,check_resources=lambda:True):
+        self.lease=lease
+        self.check_resources=check_resources
+        self.done=threading.Event()
+        self.thread=None
+
+    def __enter__(self):
+        def loop():
+            while not self.done.wait(1):
+                try:
+                    if not self.check_resources():
+                        self.lease.denied=True
+                except OSError:
+                    self.lease.denied=True
+                if self.should_stop():
+                    return
+                if self.lease.due():
+                    try:
+                        self.lease.refresh()
+                    except Exception:
+                        self.lease.denied=True
+                        return
+                    if self.lease.stop():
+                        return
+                    # Failed network renewals are spaced, not a tight retry.
+                    if self.lease.due() and self.done.wait(5):
+                        return
+        self.thread=threading.Thread(target=loop,daemon=True)
+        self.thread.start()
+        return self
+
+    def __exit__(self,*args):
+        self.done.set()
+        self.thread.join(35)
+        require(not self.thread.is_alive(),"authorization heartbeat did not stop")
+
+    def should_stop(self):
+        return self.lease.stop()
+
+
+def parked(state,ref):
+    return (state.attempts.path/(name(ref)+".parked")).exists()
+
+
+def no_engine(state,ref):
+    """New journal only: lock excludes live staging; engine marker precedes adapter."""
+    try:
+        phase=read(state.attempts,ref+".pre-engine")
+    except FileNotFoundError:
+        return False
+    return phase=={"attempt":ref} and not (state.attempts.path/(ref+".engine-started")).exists()
+
+
+def safe_outcome(state,record):
+    ref=record["ref"]["id"]
+    if no_engine(state,ref):
+        return "pre-engine"
+    try:
+        stopped=read(state.attempts,ref+".stopped")
+    except FileNotFoundError:
+        stopped=None
+    if stopped in ({"reason":"engine-drained"},{"reason":"before-engine"}):
+        return "confirmed-stop"
+    try:
+        verified=read(state.attempts,ref+".verified")
+    except FileNotFoundError:
+        return None
+    validated_manifest(verified["manifest"],record["ref"])
+    started=read(state.attempts,ref+".started")
+    require(verified["location_id"]==started["location_id"],"local location changed")
+    return "verified-return"
+
+
+def retire_local(state,attempt,*,consent):
+    """Under installation lock: irrevocable local abandonment, not Core status.
+
+    No network, no remote claim/commit/read, no deletion. All retained bytes
+    already reduce filesystem free space; no future write obligation remains.
+    """
+    require(consent is True and uuid4_value(attempt),"explicit exact local consent required")
+    record=read(state.attempts,attempt+".json")
+    ref=validated_ref(record["ref"])
+    require(ref["id"]==attempt and record["envelope"]["scope"]==
+            {**state.scope,"job":ref["job_id"],"task":ref["task_id"],
+             "attempt":attempt,"generation":ref["generation"],"operation":"export"},
+            "attempt binding mismatch")
+    reservation=read(state.reservations,attempt+".json")
+    require(reservation["ref"]==ref,"reservation mismatch")
+    try:
+        released=read(state.reservations,attempt+".released")
+    except FileNotFoundError:
+        released=None
+    require(released is None or released=={"reason":"parked"},"reservation already settled")
+    outcome=safe_outcome(state,record)
+    require(outcome is not None,"local process outcome unknown")
+    write(state.attempts,attempt+".parked",{"ref":ref,"outcome":outcome,"future_bytes":0,
+                                          "retained_bytes":"accounted-in-volume-free"})
+    release(state,record,"parked")
+    return outcome
+
+
+def resolve_pre_engine(state,record):
+    """No child could have started. Clean only known exclusive partials.
+    If identity or cleanup is uncertain, retain bytes and retire the attempt.
+    A failure to persist the retirement keeps admission blocked.
+    """
+    ref=record["ref"]["id"]
+    require(no_engine(state,ref),"engine may have started")
+    if (state.attempts.path/(ref+".staged")).exists():
+        try:
+            clean_workspace(state,record)
+        except (OSError,LocalError,ValueError):
+            pass  # retained, never treat a foreign/missing path as ours
+    # This is local automatic resolution of a proven pre-engine failure,
+    # not a user claim that the device was revoked or Core cancelled.
+    retire_local(state,ref,consent=True)
+
+
+def staged_identity(state,ref):
+    row=read(state.attempts,ref+".staged")
+    workspace=private(state.work.path/ref)
+    require(list(workspace.identity)==row["identity"],"attempt workspace changed")
+    return workspace
+
+
+def clean_workspace(state,record):
+    """Only our recorded exclusive workspace, after stop or verified receipt.
+    Preserve journals, selections, originals and the confirmed final hardlink.
+    A failed or unconfirmed cleanup retains reservation.
+    """
+    ref=record["ref"]["id"]
+    require((state.attempts.path/(ref+".stopped")).exists() or
+            (state.attempts.path/(ref+".verified")).exists() or no_engine(state,ref),"local process outcome unknown")
+    row=read(state.attempts,ref+".staged")
+    path=state.work.path/ref
+    if not path.exists():
+        require((state.attempts.path/(ref+".cleanup")).exists(),"workspace disappeared")
+        return
+    root=staged_identity(state,ref)
+    write(state.attempts,ref+".cleanup",row)
+    if os.name=="nt":
+        # No junction/symlink traversals; generated files are within a private root.
+        for parent,dirs,files in os.walk(root.path,followlinks=False):
+            for entry in dirs+files:
+                info=(Path(parent)/entry).lstat()
+                require(not stat.S_ISLNK(info.st_mode) and not getattr(info,"st_file_attributes",0)&0x400,
+                        "unexpected reparse in workspace")
+        shutil.rmtree(root.path)
+    else:
+        require(shutil.rmtree.avoids_symlink_attacks,"safe cleanup unavailable")
+        with state.work.open() as fd:
+            shutil.rmtree(ref,dir_fd=fd)
+            sync_dir(fd)
+
+
+def prepare_verified(state,record):
+    ref=record["ref"]["id"]
+    env=record["envelope"]
+    pub=state.publication(env["max_candidate_bytes"])
+    verified=read(state.attempts,ref+".verified")
+    manifest=validated_manifest(verified["manifest"],record["ref"])
+    started=read(state.attempts,ref+".started")
+    require(verified["location_id"]==started["location_id"],"local location changed")
+    if (pub.root.path/(ref+".json")).exists():
+        intent=pub.read_intent(ref)
+        require(intent["manifest"]==manifest and intent["location_id"]==verified["location_id"],
+                "local intent changed")
+    else:
+        workspace=staged_identity(state,ref)
+        pub.prepare(scope=env["scope"],envelope_sha256=record["envelope_sha256"],
+                    request_id=record["request_id"],manifest=manifest,workspace=workspace.path,
+                    location_id=verified["location_id"])
+
+
+def finish(state,client,record):
+    ref=record["ref"]["id"]
+    require(not parked(state,ref),"attempt retired locally")
+    prepare_verified(state,record)
+    result=recover(client,state,record)
+    clean_workspace(state,record)
+    release(state,record,"published")
+    return result
+
+
+def record_verified(state,record,spec,location_id,candidate):
+    """Only called after the Engine has verified all bytes and returned."""
+    ref=record["ref"]["id"]
+    engine=spec.workspace/"engine"
+    if os.name=="nt":
+        from native_fs import own_new
+        for path in (engine,engine/"candidate-manifest.json",engine/"candidate.mp4"):
+            own_new(path)
+    manifest=read(private(engine),"candidate-manifest.json")
+    validated_manifest(manifest,record["ref"])
+    require((manifest["snapshot_sha256"],manifest["recipe_revision_id"])==
+            (spec.snapshot_sha256,spec.recipe_revision_id),"manifest snapshot changed")
+    require((candidate.sha256,candidate.size_bytes)==
+            (manifest["candidate"]["sha256"],manifest["candidate"]["size_bytes"]),
+            "candidate mismatch")
+    state.publication(record["envelope"]["max_candidate_bytes"])._candidate(spec.workspace,manifest["candidate"])
+    write(state.attempts,ref+".verified",{"manifest":manifest,"location_id":location_id})
+    prepare_verified(state,record)
+
+
+def execute_new(client,state,record,execute):
+    """Only the coordinated Engine adapter supervises children.
+    The caller holds installation_lock. A durable start marker prevents automatic
+    re-execution even if the process died before recording an outcome.
+    """
+    ref=record["ref"]["id"]
+    env=record["envelope"]
+    require(not parked(state,ref) and not (state.attempts.path/(ref+".started")).exists(),
+            "attempt already started or retired")
+    registry=state.registry(env["sources"])
+    state.publication(env["max_candidate_bytes"])
+    lease=Lease(client,record)
+    require(lease.refresh(),"no current authorization")
+    budget=budget_for(env)
+    write(state.attempts,ref+".pre-engine",{"attempt":ref})
+    reserve(state,record,budget)
+    location_id=str(uuid4())
+    write(state.attempts,ref+".started",{"ref":record["ref"],"location_id":location_id})
+    context=tuple(state.scope[k] for k in ("environment","owner","project","device"))
+    # Check free headroom at each heartbeat as an additional fail-closed guard;
+    # never promise a physical reservation or prevent unrelated apps writing.
+    try:
+        with Watch(lease,check_resources=lambda:within_budget(state,ref,budget)) as watch:
+            def created(workspace):
+                write(state.attempts,ref+".staged",{"identity":list(workspace.identity)})
+            spec,_=registry.stage(context,env["sources"],env["snapshot"],env["snapshot_sha256"],
+                                  env["scope"],state.work.path,on_created=created)
+            if watch.should_stop() or not within_budget(state,ref,budget):
+                raise LocalError("authorization lost before execution")
+            # Durable boundary immediately before adapter invocation. A crash
+            # after this marker is ambiguous unless confirmed stop/return exists.
+            write(state.attempts,ref+".engine-started",{"attempt":ref})
+            try:
+                candidate=execute(spec,stop_requested=watch.should_stop)
+            except Exception as exc:
+                from montara_core.adapters import zucker_engine
+                stopped=getattr(zucker_engine,"EngineStopped",None)
+                if stopped is not None and isinstance(exc,stopped):
+                    write(state.attempts,ref+".stopped",{"reason":"engine-drained"})
+                raise
+    except Exception:
+        if no_engine(state,ref):
+            resolve_pre_engine(state,record)
+        raise
+    record_verified(state,record,spec,location_id,candidate)
+    require(not lease.stop() and within_budget(state,ref,budget),"authorization or budget lost; candidate retained")
+    return finish(state,client,record)
+
+
+def run_once(client,state,execute):
+    """Discover from Core; resume own journal before requesting fresh work."""
+    for path in sorted(state.attempts.path.glob("*.json")):
+        record=read(state.attempts,path.name)
+        ref=record["ref"]["id"]
+        if (state.reservations.path/(ref+".released")).exists():
+            continue
+        if parked(state,ref):
+            retire_local(state,ref,consent=True)
+            continue
+        if no_engine(state,ref) and (state.reservations.path/(ref+".json")).exists():
+            resolve_pre_engine(state,record)
+            continue
+        if (state.attempts.path/(ref+".verified")).exists():
+            status=client.status(record["ref"])
+            if status["state"] in {"failed","cancelled","interrupted","superseded"}:
+                require(status["ref"]==record["ref"] and status["request_id"]==record["request_id"],
+                        "terminal assignment mismatch")
+                clean_workspace(state,record)
+                release(state,record,"stopped")
+                raise LocalError("attempt no longer publishable")
+            return finish(state,client,record)
+        if (state.attempts.path/(ref+".stopped")).exists():
+            status=client.status(record["ref"])
+            require(status["ref"]==record["ref"] and status["request_id"]==record["request_id"]
+                    and status["state"] in {"failed","cancelled","interrupted","superseded"},
+                    "stopped attempt awaits Core resolution")
+            clean_workspace(state,record)
+            release(state,record,"stopped")
+            continue
+        if (state.attempts.path/(ref+".started")).exists():
+            raise LocalError("interrupted execution; no verified candidate; Core must resolve")
+    assignments=client.discover()
+    if not assignments:
+        return None
+    record=state.attempt(assignments[0])
+    return execute_new(client,state,record,execute)
+
+
+def poll_delay(failures=0,rng=random.uniform):
+    return min(60,10*2**min(max(failures,0),3)*rng(.75,1.25)) if failures else rng(5,15)
+
+
+def main():
+    parser=argparse.ArgumentParser(description="Companion V2 H3.6 laboratorio")
+    parser.add_argument("--state",required=True,type=Path)
+    parser.add_argument("--credential-dir",type=Path)
+    parser.add_argument("--ca",type=Path)
+    parser.add_argument("--host")
+    parser.add_argument("--port",type=int)
+    parser.add_argument("--remote-lab",action="store_true")
+    sub=parser.add_subparsers(dest="command",required=True)
+    select=sub.add_parser("select")
+    select.add_argument("source",type=Path)
+    select.add_argument("kind",choices=["video","audio"])
+    reg=sub.add_parser("register")
+    reg.add_argument("selection_id")
+    dest=sub.add_parser("destination")
+    dest.add_argument("path",type=Path)
+    sub.add_parser("discover")
+    sub.add_parser("wait")
+    run=sub.add_parser("run-once")
+    run.add_argument("--renderer",required=True,type=Path)
+    run.add_argument("--engine",required=True,type=Path)
+    resume=sub.add_parser("recover")
+    resume.add_argument("attempt")
+    retire=sub.add_parser("retire-local")
+    retire.add_argument("binding")
+    retire.add_argument("attempt")
+    args=parser.parse_args()
+    if args.command=="retire-local":
+        require(sha_value(args.binding) and uuid4_value(args.attempt),"exact local binding/attempt required")
+        root=private(args.state)
+        with installation_lock(root):
+            scope=read(private(root.path/args.binding),"scope.json")
+            require(binding_id(scope)==args.binding,"binding identity mismatch")
+            require(sys.stdin.isatty(),"interactive consent required")
+            require(input("¿Retirar localmente este intento, conservar sus datos y renunciar a publicarlo? [s/N] ").strip().lower()=="s",
+                    "retirement denied")
+            retire_local(State(root.path,scope),args.attempt,consent=True)
+        print("Intento retirado localmente; sin cambio en Core ni publicación.")
+        return
+    require(all(v is not None for v in (args.credential_dir,args.ca,args.host,args.port)),"channel configuration required")
+    credential=private(args.credential_dir)
+    scope=load_scope(credential.path,credential.path/"device.crt")
+    state=State(args.state,scope)
+    if args.command=="select":
+        require(sys.stdin.isatty(),"interactive consent required")
+        require(input("¿Autorizar este original para el proyecto vinculado? [s/N] ").strip().lower()=="s",
+                "selection denied")
+        with installation_lock(state.install):
+            result=state.selection(str(uuid4()),args.source,args.kind,True)
+        print(result["selection_id"])
+        return
+    if args.command=="destination":
+        require(sys.stdin.isatty(),"interactive consent required")
+        require(input("¿Autorizar este destino local? [s/N] ").strip().lower()=="s","destination denied")
+        with installation_lock(state.install):
+            state.destination(args.path,True)
+        return
+    client=LifecycleClient(args.host,args.port,args.ca,credential.path/"device.crt",
+                           credential.path/"device.key",scope,remote_lab=args.remote_lab,timeout=5)
+    client.hello()
+    if args.command=="register":
+        with installation_lock(state.install):
+            print(canonical_json(state.register(client,args.selection_id)))
+    elif args.command in {"discover","wait"}:
+        failures=0
+        while True:
+            try:
+                assignments=client.discover()
+                failures=0
+            except ChannelRejected as exc:
+                if exc.status in {400,401,403,409} or args.command=="discover":
+                    raise
+                assignments=[]
+                failures+=1
+            except ChannelError:
+                if args.command=="discover":
+                    raise
+                assignments=[]
+                failures+=1
+            with installation_lock(state.install):
+                for assignment in assignments:
+                    record=state.attempt(assignment)
+                    print(record["ref"]["id"])
+            if assignments or args.command=="discover" or failures>=5:
+                break
+            time.sleep(poll_delay(failures))
+    elif args.command=="recover":
+        with installation_lock(state.install):
+            record=read(state.attempts,name(args.attempt)+".json")
+            finish(state,client,record)
+        print("Resultado local reconciliado.")
+    elif args.command=="run-once":
+        from montara_core.adapters.zucker_engine import ZuckerEngineAdapter
+        adapter=ZuckerEngineAdapter(args.renderer,args.engine)
+        if sys.platform in {"win32","darwin"}:
+            adapter.preflight_native()
+        with installation_lock(state.install):
+            result=run_once(client,state,adapter.execute)
+        print("Resultado local reconciliado." if result else "Sin trabajo asignado.")
+
+
+if __name__=="__main__":
+    try:
+        main()
+    except (ChannelError,LocalError,OSError,ValueError,KeyError,TypeError):
+        print("Operación detenida; comprobar estado y autorización. No repetir render automáticamente.",file=sys.stderr)
+        raise SystemExit(1)

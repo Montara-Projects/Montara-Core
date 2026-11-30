@@ -22,6 +22,8 @@ import zipfile
 
 RENDERER="1fb15f87eb8df9e1ac08123fb7a8e79ffad1c24d"
 ENGINE="9af275b18535005e36bd289a68ceb4a1d2f6c506"
+CORE="7176e73eab5e7b14fe590e24b3d5f973ca3a244a"
+CORE_TREE="b05a2c5e89ea7057bec1e8ed84e6d5b7589e70ec"
 MODULES=("companion_h3_2/local.py","companion_h3_2/native_fs.py",
          "companion_h3_3/client.py","companion_h3_3/pairing.py",
          "companion_h3_3/lifecycle.py")
@@ -123,7 +125,8 @@ def wheel_info(p):
                                  ("license" in n.lower() or "copying" in n.lower())]}
 
 def build(a):
-    phase("build_source"); checkout(a.source,a.commit)
+    phase("build_source"); require(a.commit==CORE,"integrated Core pin required"); checkout(a.source,a.commit)
+    require(command(["git","-C",a.source,"rev-parse","HEAD^{tree}"])==CORE_TREE,"integrated Core tree mismatch")
     phase("build_renderer"); checkout(a.renderer,RENDERER)
     phase("build_engine"); checkout(a.engine,ENGINE)
     phase("build_runtime"); runtime=target()
@@ -145,6 +148,12 @@ def build(a):
         wheels[canonical]=dict(info,file="wheels/"+p.name)
         members["wheels/"+p.name]=p
     require("montara-core" in wheels,"Core wheel missing")
+    # Compare every packaged Core file with the same clean runtime checkout.
+    expected={f.relative_to(a.source/"src").as_posix():sha(f) for f in (a.source/"src/montara_core").rglob("*") if f.is_file()}
+    with zipfile.ZipFile(members[wheels["montara-core"]["file"]]) as wheel:
+        names=[n for n in wheel.namelist() if n.startswith("montara_core/") and not n.endswith("/")]
+        require(len(names)==len(set(names)) and set(names)==set(expected),"Core wheel file set mismatch")
+        require(all(digest(wheel.read(n))==expected[n] for n in names),"Core wheel source bytes mismatch")
     if sys.platform=="win32":
         require(wheels.get("pywin32",{}).get("version")=="311","pywin32 pin")
     require(0<len(members)<MAX_FILES,"member limit")
@@ -153,6 +162,7 @@ def build(a):
     require(sum(v["bytes"] for v in records.values())<=MAX_BYTES,"package size")
     phase("build_tools")
     manifest={"format":1,"scope":"synthetic-laboratory-only","core_commit":a.commit,
+              "core_tree":CORE_TREE,"tooling":{n:sha(BOOT.with_name(n)) for n in ("package.py","launch.py","test_package.py","test_installed_lifecycle.py")},
               "renderer_commit":RENDERER,"engine_commit":ENGINE,"runtime":runtime,
               "tools":tools(),"wheels":wheels,"files":records,
               "build_run":a.build_run}
@@ -183,6 +193,7 @@ def verify(archive,expected):
         require(MANIFEST in names and z.getinfo(MANIFEST).file_size<=1024**2,"manifest size")
         m=json.loads(z.read(MANIFEST))
         require(m["format"]==1 and m["scope"]=="synthetic-laboratory-only" and
+                m["core_commit"]==CORE and m["core_tree"]==CORE_TREE and
                 m["renderer_commit"]==RENDERER and m["engine_commit"]==ENGINE and
                 m["runtime"]==target() and m["tools"]==tools(),"package target mismatch")
         require(set(names)==set(m["files"])|{MANIFEST},"manifest member set")

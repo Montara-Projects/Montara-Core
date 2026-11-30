@@ -105,7 +105,7 @@ class SQLiteJobStore(SQLiteDatabase):
                 ).fetchone():
                     raise TransitionError("recipe references obsolete original")
                 recipe = SQLiteMediaStore._recipe(latest)
-                SQLiteMediaStore._validated_recipe_locations(connection, recipe)
+                SQLiteMediaStore._validated_recipe_locations(connection, recipe, companion=companion,lifecycle=self._lifecycle_enabled)
                 snapshot = SQLiteMediaStore._snapshot_document(connection, recipe)
                 if self._pilot is not None or companion:
                     validate_pilot_snapshot(snapshot)

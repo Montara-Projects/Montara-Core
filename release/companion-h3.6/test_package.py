@@ -82,10 +82,24 @@ def test(source,commit,wheels,renderer,engine,output,build_run):
         print(action("verify",output,old),end="")
         assert {p.name:sha(p) for p in separate.iterdir()}==before
         print("TAMPER_WRONG_DIGEST_TRAVERSAL_EXISTING_SLOT_REFUSED=PASS")
-        print("PREVIOUS_SLOT_RESELECTED_STATE_UNCHANGED=PASS")
-        print("NO_PAIRING_NO_RENDER_NO_DATA_DELETION=PASS")
+        print("SAME_CODE_SLOT_RESELECTED_STATE_UNCHANGED=PASS; VERSION_DOWNGRADE_NOT_TESTED")
+        print("PACKAGE_SMOKE_NO_PAIRING_NO_RENDER_NO_DATA_DELETION=PASS")
+        # One installed gate, same verified slot; child test owns synthetic state.
+        gate=Path(__file__).with_name("test_installed_lifecycle.py").resolve()
+        print("INSTALLED_LIFECYCLE_GATE_START",flush=True)
+        subprocess.run([str(python_at(installed)),"-I","-B",str(gate),"--release",str(installed),"--source",str(source),"--renderer",str(renderer),"--engine",str(engine)],cwd=separate,check=True,timeout=600)
+        print(action("verify",output,old),end="")
+        if sys.platform=="darwin":
+            # Exact pending Engine tests, installed wheel only, no render.
+            print("MAC_NATIVE_ENGINE_GATE_START",flush=True)
+            subprocess.run([str(python_at(installed)),"-I","-B","-m","unittest","discover","-s",str(source/"tests"),"-p","test_native_engine.py","-v"],cwd=separate,check=True,timeout=180)
+            subprocess.run([str(python_at(installed)),"-I","-B","-m","unittest","discover","-s",str(source/"tests"),"-p","test_h3_av_oracle.py","-v"],cwd=separate,check=True,timeout=180)
+            print("MAC_NATIVE_ENGINE_AND_ORACLE_TESTS=PASS; RENDERS=0",flush=True)
+            print(action("verify",output,old),end="")
     # Digest sidecar is an inventory, not a signature.
     output.with_suffix(".sha256").write_text(old+"\n",encoding="ascii")
+    with zipfile.ZipFile(output) as z:
+        output.with_suffix(".manifest.json").write_bytes(z.read("manifest.json"))
 
 if __name__=="__main__":
     # -I drops script directory; workflow bootstraps this module explicitly.

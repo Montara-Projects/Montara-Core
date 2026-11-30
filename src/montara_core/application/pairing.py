@@ -24,7 +24,8 @@ def secret_hash(value):
 
 
 class PairingService:
-    def __init__(self,store,origin,environment):
+    def __init__(self,store,origin,environment,*,lifecycle=False):
+        self._lifecycle=lifecycle
         self._store=store
         self.origin=origin
         self.environment=environment
@@ -61,6 +62,8 @@ class PairingService:
                 validate_id(body["rotate_device_id"])
             return self._store.approve_pairing(actor,context,secret_hash(body["code"]),
                 fingerprint(body["fingerprint"]),body["project_id"],body["rotate_device_id"])
+        if self._lifecycle and operation in ("save-recipe","create-job","claim"):
+            return self._store.lifecycle_owner_request(actor,operation,body)
         if operation=="revoke" and set(body)=={"device_id","consent"}:
             if body["consent"] is not True:
                 raise ChannelDenied("consent required")

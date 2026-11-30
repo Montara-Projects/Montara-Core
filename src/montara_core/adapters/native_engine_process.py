@@ -43,32 +43,97 @@ def native_env(home, temp):
     return env
 
 
-def run_native(argv, *, cwd, env, log, timeout):
+class NativeStopped(RuntimeError):
+    """Stop observed; no live process remains in the supervised tree."""
+
+
+class NativeStopUnconfirmed(RuntimeError):
+    """Cannot establish termination; preserve workspace and reservation."""
+
+
+def check_stop(stop_requested):
+    if stop_requested is None:
+        return
+    try:
+        stopped = stop_requested()
+    except Exception as exc:
+        # A failed local authorization observer is not permission to continue.
+        raise NativeStopped("Stop observer failed") from exc
+    if stopped:
+        raise NativeStopped("Local stop requested")
+
+
+def _group_live(pgid):
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    # Dead children may remain as zombies until their parent/init reaps them.
+    # A zombie cannot write or create a child. Never signal unrelated PIDs.
+    rows = subprocess.check_output(["ps", "-axo", "pgid=,stat="],
+                                   text=True, timeout=2).splitlines()
+    for row in rows:
+        group, state = row.split()
+        if int(group) == pgid and not state.startswith("Z"):
+            return True
+    return False
+
+
+def _wait_group(pgid, seconds):
+    deadline = time.monotonic() + seconds
+    while _group_live(pgid):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(.05)
+    return True
+
+
+def run_native(argv, *, cwd, env, log, timeout, stop_requested=None, stderr=None):
+    """Supervise a trusted command. Callback must be local and nonblocking.
+
+    No network calls, retry, or claim/receipt logic here. Normal return and
+    NativeStopped require no live members of the owned job/group.
+    """
+    check_stop(stop_requested)
     if sys.platform == "win32":
-        return _windows_job(argv, cwd, env, log, timeout)
-    if sys.platform != "darwin":
+        return _windows_job(argv, cwd, env, log, timeout, stop_requested, stderr)
+    if sys.platform not in ("darwin", "linux"):
         raise OSError("Unsupported native platform")
-    with subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
-                          stdout=log, stderr=subprocess.STDOUT, start_new_session=True) as proc:
+    proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                            stdout=log, stderr=stderr if stderr is not None else subprocess.STDOUT,
+                            start_new_session=True)
+    try:
+        deadline = time.monotonic() + timeout
+        while True:
+            check_stop(stop_requested)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(argv, timeout)
+            try:
+                code = proc.wait(timeout=min(.2, remaining))
+                break
+            except subprocess.TimeoutExpired:
+                continue
+        if not _wait_group(proc.pid, 2):
+            raise OSError("Renderer left descendants in its process group")
+        check_stop(stop_requested)
+        return code
+    except BaseException:
         try:
-            code = proc.wait(timeout=timeout)
-        except BaseException:
+            # Only the group created by this invocation, not arbitrary PIDs.
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
             proc.wait(timeout=10)
-            raise
-        # An exited runner must not leave its group writing a candidate.
-        try:
-            os.killpg(proc.pid, 0)
-        except ProcessLookupError:
-            return code
-        os.killpg(proc.pid, signal.SIGKILL)
-        raise OSError("Renderer left descendants in its process group")
+            if not _wait_group(proc.pid, 10):
+                raise OSError("Renderer process group did not drain")
+        except Exception as exc:
+            raise NativeStopUnconfirmed("Cannot confirm process group stopped") from exc
+        raise
 
 
-def _windows_job(argv, cwd, env, log, timeout):
+def _windows_job(argv, cwd, env, log, timeout, stop_requested, stderr):
     """Create suspended, assign a non-breakaway Job Object, then resume.
 
     An explicit inherited-handle list carries only NUL and the private log.
@@ -149,11 +214,13 @@ def _windows_job(argv, cwd, env, log, timeout):
         check(set_job(job, 9, ct.byref(limits), ct.sizeof(limits)))
         with open(os.devnull, "rb") as null:
             # Duplicate descriptors so the original log stays non-inheritable.
-            input_fd, output_fd = os.dup(null.fileno()), os.dup(log.fileno())
+            fds = []
             try:
-                os.set_inheritable(input_fd, True)
-                os.set_inheritable(output_fd, True)
-                handles = (H * 2)(msvcrt.get_osfhandle(input_fd), msvcrt.get_osfhandle(output_fd))
+                for source in (null, log, stderr if stderr is not None else log):
+                    fd = os.dup(source.fileno())
+                    fds.append(fd)
+                    os.set_inheritable(fd, True)
+                handles = (H * 3)(*(msvcrt.get_osfhandle(fd) for fd in fds))
                 length = size_t()
                 init_attrs(None, 1, 0, ct.byref(length))
                 attrs = ct.create_string_buffer(length.value)
@@ -164,7 +231,8 @@ def _windows_job(argv, cwd, env, log, timeout):
                 startup.StartupInfo.cb = ct.sizeof(startup)
                 startup.StartupInfo.dwFlags = 0x100  # STARTF_USESTDHANDLES
                 startup.StartupInfo.hStdInput = handles[0]
-                startup.StartupInfo.hStdOutput = startup.StartupInfo.hStdError = handles[1]
+                startup.StartupInfo.hStdOutput = handles[1]
+                startup.StartupInfo.hStdError = handles[2]
                 startup.lpAttributeList = ct.cast(attrs, P)
                 cmd = ct.create_unicode_buffer(subprocess.list2cmdline([str(x) for x in argv]))
                 env_block = ct.create_unicode_buffer("\0".join(f"{a}={b}" for a,b in sorted(env.items(), key=lambda x:x[0].upper())) + "\0\0")
@@ -172,15 +240,23 @@ def _windows_job(argv, cwd, env, log, timeout):
                 check(create(str(argv[0]), cmd, None, None, True, 0x08080404,
                              env_block, str(cwd), ct.byref(startup), ct.byref(pi)))
             finally:
-                os.close(input_fd)
-                os.close(output_fd)
+                for fd in fds:
+                    os.close(fd)
         check(assign(job, pi.hProcess))
         assigned = True
+        check_stop(stop_requested)
         check(resume(pi.hThread) != 0xffffffff)
-        result = wait(pi.hProcess, min(0xfffffffe, max(1, int(timeout * 1000))))
-        if result == 258:
-            raise subprocess.TimeoutExpired(argv, timeout)
-        check(result == 0)
+        deadline = time.monotonic() + timeout
+        while True:
+            check_stop(stop_requested)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(argv, timeout)
+            result = wait(pi.hProcess, max(1, min(200, int(remaining * 1000))))
+            if result == 258:
+                continue
+            check(result == 0)
+            break
         code = D()
         check(exit_code(pi.hProcess, ct.byref(code)))
         # Process handle signal may precede the job accounting update.
@@ -188,30 +264,37 @@ def _windows_job(argv, cwd, env, log, timeout):
         accounting = Accounting()
         deadline = time.monotonic() + 2
         while True:
+            check_stop(stop_requested)
             check(query_job(job, 1, ct.byref(accounting), ct.sizeof(accounting), None))
             if not accounting.ActiveProcesses:
                 break
             if time.monotonic() >= deadline:
                 raise OSError("Renderer left active descendants")
             time.sleep(.025)
+        check_stop(stop_requested)
         return code.value
     except BaseException:
         if pi.hProcess:
-            if assigned:
-                check(terminate_job(job, 1))
-                # Termination of a job is asynchronous; wait for all members.
-                deadline = time.monotonic() + 10
-                accounting = Accounting()
-                while True:
+            try:
+                if assigned:
+                    # If already empty, no termination request is necessary.
+                    accounting = Accounting()
                     check(query_job(job, 1, ct.byref(accounting), ct.sizeof(accounting), None))
-                    if not accounting.ActiveProcesses:
-                        break
-                    if time.monotonic() >= deadline:
-                        raise OSError("Renderer job did not drain")
-                    time.sleep(.05)
-            else:
-                check(terminate(pi.hProcess, 1))
-            check(wait(pi.hProcess, 10000) == 0)
+                    if accounting.ActiveProcesses:
+                        check(terminate_job(job, 1))
+                    deadline = time.monotonic() + 10
+                    while True:
+                        check(query_job(job, 1, ct.byref(accounting), ct.sizeof(accounting), None))
+                        if not accounting.ActiveProcesses:
+                            break
+                        if time.monotonic() >= deadline:
+                            raise OSError("Renderer job did not drain")
+                        time.sleep(.05)
+                else:
+                    check(terminate(pi.hProcess, 1))
+                check(wait(pi.hProcess, 10000) == 0)
+            except Exception as exc:
+                raise NativeStopUnconfirmed("Cannot confirm Windows job stopped") from exc
         raise
     finally:
         if initialized:
