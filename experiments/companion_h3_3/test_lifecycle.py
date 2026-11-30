@@ -78,9 +78,9 @@ class Tests(unittest.TestCase):
         self.client.issue_receipt.return_value="b"*43
         self.renders=0
 
-    def execute(self,spec,*,should_stop):
+    def execute(self,spec,*,stop_requested):
         self.renders+=1
-        self.assertFalse(should_stop())
+        self.assertFalse(stop_requested())
         self.assertEqual(len(spec.inputs),2)
         engine=spec.workspace/"engine"
         mkdir(engine)
@@ -117,6 +117,7 @@ class Tests(unittest.TestCase):
             final=run_once(self.client,fresh,self.execute)
         self.assertEqual(self.renders,1)
         self.assertTrue(final.is_file())
+        self.assertFalse((fresh.work.path/self.ref["id"]).exists())
         self.assertEqual(self.client.commit.call_count,1)
         self.assertEqual(self.client.discover.call_count,1)
         self.assertTrue((fresh.reservations.path/(self.ref["id"]+".released")).exists())
@@ -177,9 +178,14 @@ class Tests(unittest.TestCase):
         self.assertFalse(lease.stop())
         now[0]=60
         self.assertTrue(lease.stop())
-        self.client.status.side_effect=ChannelRejected(403)
-        self.assertFalse(lease.refresh())
+        self.client.status.side_effect=None
+        self.assertFalse(lease.refresh()) # late positive cannot resurrect stopped lease
         self.assertTrue(lease.denied)
+        other=Lease(self.client,self.state.attempt(self.assignment),clock=lambda:now[0])
+        self.assertTrue(other.refresh())
+        self.client.status.side_effect=ChannelRejected(403)
+        self.assertFalse(other.refresh())
+        self.assertTrue(other.denied)
 
     def test_reserve_denied_and_other_scope_blocked(self):
         record=self.state.attempt(self.assignment)
