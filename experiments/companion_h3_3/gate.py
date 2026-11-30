@@ -188,25 +188,79 @@ def child(*args):
     return json.loads(result.stdout)
 
 
-def serve(root):
+def ready_file(root,value):
+    # Only a disposable private QA directory. Atomic marker, no secret.
+    temporary=root/"server-ready.tmp"
+    temporary.write_text(value,encoding="ascii")
+    temporary.replace(root/"server-ready")
+
+
+def serve(root, *, file_ready=False):
+    if file_ready:
+        ready_file(root,"core_open")
     phase="core_open"
     try:
         from montara_core.bootstrap.channel import create_channel_server
         core=core_open(root)
         phase="tls_bind"
+        if file_ready:
+            ready_file(root,phase)
         server=create_channel_server(core,root/"server/device.crt",root/"server/device.key",
                                      root/"ca.pem")
     except Exception as exc:
-        print("SERVER_START_FAILURE="+phase+":"+type(exc).__name__,flush=True)
+        message="SERVER_START_FAILURE="+phase+":"+type(exc).__name__
+        if file_ready:
+            ready_file(root,message)
+        else:
+            print(message,flush=True)
         return
-    print(server.server_port,flush=True)
+    if file_ready:
+        ready_file(root,str(server.server_port))
+    else:
+        print(server.server_port,flush=True)
     try:
         server.serve_forever()
     finally:
         server.server_close()
 
 
+def start_server_mac(root):
+    # macOS runner: both select and reader-thread pipe readiness timed out.
+    # Bypass pipe transport entirely and record bounded startup phases.
+    here=Path(__file__).resolve().parent
+    marker=root/"server-ready"
+    require(not marker.exists(),"stale readiness marker")
+    launch=[sys.executable,"-I","-u","-c",
+            "import pathlib,sys; root=pathlib.Path(sys.argv[1]); (root/'server-ready').write_text('interpreter',encoding='ascii'); sys.path[:0]=sys.argv[2:4]; import gate; gate.serve(root,file_ready=True)",
+            str(root),str(here),str(here.parent/"companion_h3_2")]
+    server=subprocess.Popen(launch,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
+                            start_new_session=True)
+    try:
+        deadline=time.monotonic()+35
+        phase="not_started"
+        while time.monotonic()<deadline:
+            if marker.exists():
+                value=marker.read_text(encoding="ascii").strip()
+                if value.isdecimal():
+                    port=int(value)
+                    require(0<port<65536 and server.poll() is None,"invalid server readiness")
+                    return server,port
+                if re.fullmatch(r"SERVER_START_FAILURE=(core_open|tls_bind):[A-Za-z_][A-Za-z0-9_]*",value):
+                    raise RuntimeError(value)
+                if value in {"interpreter","core_open","tls_bind"}:
+                    phase=value
+            if server.poll() is not None:
+                raise RuntimeError("server exited before readiness: "+phase)
+            time.sleep(.05)
+        raise RuntimeError("server startup timeout: "+phase)
+    except BaseException:
+        stop(server)
+        raise
+
+
 def start_server(root):
+    if sys.platform=="darwin":
+        return start_server_mac(root)
     server=subprocess.Popen(command("--serve",root),stdout=subprocess.PIPE,
                             stderr=subprocess.DEVNULL,text=True)
     try:
