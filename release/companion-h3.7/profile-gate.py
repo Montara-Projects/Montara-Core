@@ -36,7 +36,9 @@ def digest(b): return hashlib.sha256(b).hexdigest()
 def emit(key,val): print(key+"="+str(val),flush=True)
 
 def cmd(args,cwd,timeout=120):
-    return subprocess.check_output([str(x) for x in args],cwd=cwd,
+    executable=Path(args[0])
+    need(executable.is_absolute() and executable.is_file(),"absolute executable absent: "+executable.name)
+    return subprocess.check_output([str(x) for x in args],executable=str(executable),cwd=cwd,
         stderr=subprocess.STDOUT,timeout=timeout,text=True,encoding="utf-8",errors="replace").strip()
 
 def plain(p):
@@ -96,9 +98,11 @@ def prepare(root,source,renderer,engine,git):
     # Authentic NuGet layout may differ from the historical runner executable.
     # This is a separate candidate, not an automatic equivalence or guard change.
     emit("PYTHON_CANDIDATE_SHA256",base)
+    plain(git)
+    need(git.name.lower()=="git.exe" and git.is_file(),"runner Git executable absent")
+    emit("RUNNER_GIT_SHA256",sha(git)); emit("RUNNER_GIT_VERSION",cmd([git,"--version"],root))
     checkout(git,source,CORE,TREE); checkout(git,renderer,RENDERER); checkout(git,engine,ENGINE)
     emit("CORE_AND_EXTERNAL_CHECKOUTS","PASS")
-    emit("RUNNER_GIT_SHA256",sha(git)); emit("RUNNER_GIT_VERSION",cmd([git,"--version"],root))
     media=root/"media"; media.mkdir()
     need(sha(root/"ffmpeg-9.1.zip")==GYAN,"Gyan digest")
     with zipfile.ZipFile(root/"ffmpeg-9.1.zip") as z:
