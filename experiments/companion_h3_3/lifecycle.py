@@ -216,6 +216,7 @@ class Lease:
 def recover(client,state,record):
     """Same attempt only. Never invoke Engine; retry commit only after fresh status."""
     ref=record["ref"]
+    require(not parked(state,ref["id"]),"attempt retired locally")
     env=record["envelope"]
     pub=state.publication(env["max_candidate_bytes"])
     intent=pub.read_intent(ref["id"])
@@ -304,7 +305,7 @@ def reserve(state,record,budget):
 
 def release(state,record,reason):
     """Only after verified publication or confirmed local stop; keep referenced files."""
-    require(reason in {"published","stopped"},"invalid release")
+    require(reason in {"published","stopped","parked"},"invalid release")
     ref=record["ref"]["id"]
     read(state.reservations,ref+".json")
     write(state.reservations,ref+".released",{"reason":reason})
@@ -394,6 +395,84 @@ class Watch:
         return self.lease.stop()
 
 
+def parked(state,ref):
+    return (state.attempts.path/(name(ref)+".parked")).exists()
+
+
+def no_engine(state,ref):
+    """New journal only: lock excludes live staging; engine marker precedes adapter."""
+    try:
+        phase=read(state.attempts,ref+".pre-engine")
+    except FileNotFoundError:
+        return False
+    return phase=={"attempt":ref} and not (state.attempts.path/(ref+".engine-started")).exists()
+
+
+def safe_outcome(state,record):
+    ref=record["ref"]["id"]
+    if no_engine(state,ref):
+        return "pre-engine"
+    try:
+        stopped=read(state.attempts,ref+".stopped")
+    except FileNotFoundError:
+        stopped=None
+    if stopped in ({"reason":"engine-drained"},{"reason":"before-engine"}):
+        return "confirmed-stop"
+    try:
+        verified=read(state.attempts,ref+".verified")
+    except FileNotFoundError:
+        return None
+    validated_manifest(verified["manifest"],record["ref"])
+    started=read(state.attempts,ref+".started")
+    require(verified["location_id"]==started["location_id"],"local location changed")
+    return "verified-return"
+
+
+def retire_local(state,attempt,*,consent):
+    """Under installation lock: irrevocable local abandonment, not Core status.
+
+    No network, no remote claim/commit/read, no deletion. All retained bytes
+    already reduce filesystem free space; no future write obligation remains.
+    """
+    require(consent is True and uuid4_value(attempt),"explicit exact local consent required")
+    record=read(state.attempts,attempt+".json")
+    ref=validated_ref(record["ref"])
+    require(ref["id"]==attempt and record["envelope"]["scope"]==
+            {**state.scope,"job":ref["job_id"],"task":ref["task_id"],
+             "attempt":attempt,"generation":ref["generation"],"operation":"export"},
+            "attempt binding mismatch")
+    reservation=read(state.reservations,attempt+".json")
+    require(reservation["ref"]==ref,"reservation mismatch")
+    try:
+        released=read(state.reservations,attempt+".released")
+    except FileNotFoundError:
+        released=None
+    require(released is None or released=={"reason":"parked"},"reservation already settled")
+    outcome=safe_outcome(state,record)
+    require(outcome is not None,"local process outcome unknown")
+    write(state.attempts,attempt+".parked",{"ref":ref,"outcome":outcome,"future_bytes":0,
+                                          "retained_bytes":"accounted-in-volume-free"})
+    release(state,record,"parked")
+    return outcome
+
+
+def resolve_pre_engine(state,record):
+    """No child could have started. Clean only known exclusive partials.
+    If identity or cleanup is uncertain, retain bytes and retire the attempt.
+    A failure to persist the retirement keeps admission blocked.
+    """
+    ref=record["ref"]["id"]
+    require(no_engine(state,ref),"engine may have started")
+    if (state.attempts.path/(ref+".staged")).exists():
+        try:
+            clean_workspace(state,record)
+        except (OSError,LocalError,ValueError):
+            pass  # retained, never treat a foreign/missing path as ours
+    # This is local automatic resolution of a proven pre-engine failure,
+    # not a user claim that the device was revoked or Core cancelled.
+    retire_local(state,ref,consent=True)
+
+
 def staged_identity(state,ref):
     row=read(state.attempts,ref+".staged")
     workspace=private(state.work.path/ref)
@@ -408,7 +487,7 @@ def clean_workspace(state,record):
     """
     ref=record["ref"]["id"]
     require((state.attempts.path/(ref+".stopped")).exists() or
-            (state.attempts.path/(ref+".verified")).exists(),"local process outcome unknown")
+            (state.attempts.path/(ref+".verified")).exists() or no_engine(state,ref),"local process outcome unknown")
     row=read(state.attempts,ref+".staged")
     path=state.work.path/ref
     if not path.exists():
@@ -452,6 +531,7 @@ def prepare_verified(state,record):
 
 def finish(state,client,record):
     ref=record["ref"]["id"]
+    require(not parked(state,ref),"attempt retired locally")
     prepare_verified(state,record)
     result=recover(client,state,record)
     clean_workspace(state,record)
@@ -486,41 +566,43 @@ def execute_new(client,state,record,execute):
     """
     ref=record["ref"]["id"]
     env=record["envelope"]
-    require(not (state.attempts.path/(ref+".started")).exists(),"attempt already started")
+    require(not parked(state,ref) and not (state.attempts.path/(ref+".started")).exists(),
+            "attempt already started or retired")
     registry=state.registry(env["sources"])
     state.publication(env["max_candidate_bytes"])
     lease=Lease(client,record)
     require(lease.refresh(),"no current authorization")
     budget=budget_for(env)
+    write(state.attempts,ref+".pre-engine",{"attempt":ref})
     reserve(state,record,budget)
     location_id=str(uuid4())
     write(state.attempts,ref+".started",{"ref":record["ref"],"location_id":location_id})
     context=tuple(state.scope[k] for k in ("environment","owner","project","device"))
     # Check free headroom at each heartbeat as an additional fail-closed guard;
     # never promise a physical reservation or prevent unrelated apps writing.
-    with Watch(lease,check_resources=lambda:within_budget(state,ref,budget)) as watch:
-        spec,_=registry.stage(context,env["sources"],env["snapshot"],env["snapshot_sha256"],
-                              env["scope"],state.work.path)
-        write(state.attempts,ref+".staged",{"identity":list(Root(spec.workspace).identity)})
-        if watch.should_stop() or not within_budget(state,ref,budget):
-            write(state.attempts,ref+".stopped",{"reason":"before-engine"})
-            clean_workspace(state,record)
-            release(state,record,"stopped")
-            raise LocalError("authorization lost before execution")
-        # EngineStopped is only emitted after process tree has drained.
-        # Any other exception (including unconfirmed stop) preserves reservation.
-        try:
-            candidate=execute(spec,stop_requested=watch.should_stop)
-        except Exception as exc:
-            from montara_core.adapters import zucker_engine
-            stopped=getattr(zucker_engine,"EngineStopped",None)
-            if stopped is not None and isinstance(exc,stopped):
-                # Process drained is not authority to delete a candidate. Retain
-                # until Core confirms terminal state; no automatic re-execution.
-                write(state.attempts,ref+".stopped",{"reason":"engine-drained"})
-            raise
-        # A completed verified candidate may be retained after loss of network,
-        # but must never publish before fresh status and receipt.
+    try:
+        with Watch(lease,check_resources=lambda:within_budget(state,ref,budget)) as watch:
+            def created(workspace):
+                write(state.attempts,ref+".staged",{"identity":list(workspace.identity)})
+            spec,_=registry.stage(context,env["sources"],env["snapshot"],env["snapshot_sha256"],
+                                  env["scope"],state.work.path,on_created=created)
+            if watch.should_stop() or not within_budget(state,ref,budget):
+                raise LocalError("authorization lost before execution")
+            # Durable boundary immediately before adapter invocation. A crash
+            # after this marker is ambiguous unless confirmed stop/return exists.
+            write(state.attempts,ref+".engine-started",{"attempt":ref})
+            try:
+                candidate=execute(spec,stop_requested=watch.should_stop)
+            except Exception as exc:
+                from montara_core.adapters import zucker_engine
+                stopped=getattr(zucker_engine,"EngineStopped",None)
+                if stopped is not None and isinstance(exc,stopped):
+                    write(state.attempts,ref+".stopped",{"reason":"engine-drained"})
+                raise
+    except Exception:
+        if no_engine(state,ref):
+            resolve_pre_engine(state,record)
+        raise
     record_verified(state,record,spec,location_id,candidate)
     require(not lease.stop() and within_budget(state,ref,budget),"authorization or budget lost; candidate retained")
     return finish(state,client,record)
@@ -532,6 +614,12 @@ def run_once(client,state,execute):
         record=read(state.attempts,path.name)
         ref=record["ref"]["id"]
         if (state.reservations.path/(ref+".released")).exists():
+            continue
+        if parked(state,ref):
+            retire_local(state,ref,consent=True)
+            continue
+        if no_engine(state,ref) and (state.reservations.path/(ref+".json")).exists():
+            resolve_pre_engine(state,record)
             continue
         if (state.attempts.path/(ref+".verified")).exists():
             status=client.status(record["ref"])
@@ -566,10 +654,10 @@ def poll_delay(failures=0,rng=random.uniform):
 def main():
     parser=argparse.ArgumentParser(description="Companion V2 H3.6 laboratorio")
     parser.add_argument("--state",required=True,type=Path)
-    parser.add_argument("--credential-dir",required=True,type=Path)
-    parser.add_argument("--ca",required=True,type=Path)
-    parser.add_argument("--host",required=True)
-    parser.add_argument("--port",required=True,type=int)
+    parser.add_argument("--credential-dir",type=Path)
+    parser.add_argument("--ca",type=Path)
+    parser.add_argument("--host")
+    parser.add_argument("--port",type=int)
     parser.add_argument("--remote-lab",action="store_true")
     sub=parser.add_subparsers(dest="command",required=True)
     select=sub.add_parser("select")
@@ -586,7 +674,23 @@ def main():
     run.add_argument("--engine",required=True,type=Path)
     resume=sub.add_parser("recover")
     resume.add_argument("attempt")
+    retire=sub.add_parser("retire-local")
+    retire.add_argument("binding")
+    retire.add_argument("attempt")
     args=parser.parse_args()
+    if args.command=="retire-local":
+        require(sha_value(args.binding) and uuid4_value(args.attempt),"exact local binding/attempt required")
+        root=private(args.state)
+        with installation_lock(root):
+            scope=read(private(root.path/args.binding),"scope.json")
+            require(binding_id(scope)==args.binding,"binding identity mismatch")
+            require(sys.stdin.isatty(),"interactive consent required")
+            require(input("¿Retirar localmente este intento, conservar sus datos y renunciar a publicarlo? [s/N] ").strip().lower()=="s",
+                    "retirement denied")
+            retire_local(State(root.path,scope),args.attempt,consent=True)
+        print("Intento retirado localmente; sin cambio en Core ni publicación.")
+        return
+    require(all(v is not None for v in (args.credential_dir,args.ca,args.host,args.port)),"channel configuration required")
     credential=private(args.credential_dir)
     scope=load_scope(credential.path,credential.path/"device.crt")
     state=State(args.state,scope)

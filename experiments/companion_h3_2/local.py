@@ -206,7 +206,7 @@ class Registry:
                 "revision already bound to other bytes")
         self.bindings[key] = binding
 
-    def stage(self, context, sources, snapshot, snapshot_sha256, scope, workspace_root):
+    def stage(self, context, sources, snapshot, snapshot_sha256, scope, workspace_root, *, on_created=None):
         """Snapshot is Core supplied; no path is accepted from it."""
         require(snapshot_digest(snapshot) == snapshot_sha256
                 and snapshot["stage_semantics"] == stage_semantics(), "snapshot or pin mismatch")
@@ -230,9 +230,12 @@ class Registry:
         # Exclusive attempt directory. Never reuse or delete an existing workspace.
         with root.open() as fd:
             mkdir_at(fd, attempt)
+            workspace = root.path / attempt
+            work = Root(workspace)
+            # Record the exclusive directory identity before copying any bytes.
+            if on_created is not None:
+                on_created(work)
             sync_dir(fd)
-        workspace = root.path / attempt
-        work = Root(workspace)
         inputs = []
         with work.open() as dst:
             for source in sources:
