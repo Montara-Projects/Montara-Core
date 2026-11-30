@@ -33,9 +33,16 @@ REPARSE=0x400
 SEAL="installed.json"
 MANIFEST="manifest.json"
 
+class PackageRefused(RuntimeError): pass
+
+PHASE="initial"
+def phase(value):
+    global PHASE
+    PHASE=value
+
 def require(ok,reason):
     if not ok:
-        raise RuntimeError(reason)
+        raise PackageRefused(reason)
 
 def sha(path):
     with path.open("rb") as f:
@@ -116,16 +123,18 @@ def wheel_info(p):
                                  ("license" in n.lower() or "copying" in n.lower())]}
 
 def build(a):
-    checkout(a.source,a.commit)
-    checkout(a.renderer,RENDERER)
-    checkout(a.engine,ENGINE)
-    runtime=target()
+    phase("build_source"); checkout(a.source,a.commit)
+    phase("build_renderer"); checkout(a.renderer,RENDERER)
+    phase("build_engine"); checkout(a.engine,ENGINE)
+    phase("build_runtime"); runtime=target()
+    phase("build_payload")
     members={}
     for n in MODULES:
         p=a.source/"experiments"/n
         plain(p)
         members["app/"+n]=p
     members["app/launch.py"]=BOOT.with_name("launch.py")
+    phase("build_wheels")
     wheels={}
     for p in sorted(a.wheels.iterdir()):
         require(p.is_file() and p.suffix==".whl","wheelhouse must contain only wheels")
@@ -142,10 +151,12 @@ def build(a):
     records={n:{"bytes":p.stat().st_size,"sha256":sha(p)} for n,p in members.items()}
     for n in records: filename(n)
     require(sum(v["bytes"] for v in records.values())<=MAX_BYTES,"package size")
+    phase("build_tools")
     manifest={"format":1,"scope":"synthetic-laboratory-only","core_commit":a.commit,
               "renderer_commit":RENDERER,"engine_commit":ENGINE,"runtime":runtime,
               "tools":tools(),"wheels":wheels,"files":records,
               "build_run":a.build_run}
+    phase("build_archive")
     # ZIP metadata deterministic for same input files/manifest; no claim wheel reproducibility.
     with zipfile.ZipFile(a.output,"x",compression=zipfile.ZIP_DEFLATED,compresslevel=6) as z:
         for n in sorted(members):
@@ -158,6 +169,7 @@ def build(a):
     print("PACKAGE_BUILT_NO_STATE_NO_CREDENTIALS=PASS")
 
 def verify(archive,expected):
+    phase("verify_archive")
     require(HEX.fullmatch(expected) and sha(archive)==expected,"archive digest mismatch")
     with zipfile.ZipFile(archive) as z:
         entries=z.infolist()
@@ -199,16 +211,16 @@ def native_module(archive,expected):
     return n
 
 def private(path,native,create=False):
+    if native:
+        import ctypes
+        require(ctypes.windll.kernel32.GetDriveTypeW(str(path.anchor))==3,"local fixed drive required")
     if create:
         plain(path.parent)
         if native: native.make_private(path)
         else: path.mkdir(mode=0o700)
     plain(path)
     require(path.is_dir(),"private directory required")
-    if native:
-        import ctypes
-        require(ctypes.windll.kernel32.GetDriveTypeW(str(path.anchor))==3,"local fixed drive required")
-        native.verify_private(path)
+    if native: native.verify_private(path)
     else:
         s=path.lstat()
         require(s.st_uid==os.getuid() and stat.S_IMODE(s.st_mode)==0o700,"private code root required")
@@ -248,12 +260,15 @@ def python_at(release):
 
 def install(a):
     m=verify(a.archive,a.sha256)
+    phase("install_checkouts")
     checkout(a.renderer,m["renderer_commit"])
     checkout(a.engine,m["engine_commit"])
+    phase("install_custody")
     native=native_module(a.archive,m['files']['app/companion_h3_2/native_fs.py']['sha256'])
     root=private(a.root,native,create=not a.root.exists())
     # No current pointer, no activation, no deletion of partial or old release.
     release=private(root/a.sha256,native,create=True)
+    phase("install_extract")
     with zipfile.ZipFile(a.archive) as z:
         for name in sorted(set(m["files"])|{MANIFEST}):
             dest=release/name
@@ -264,16 +279,20 @@ def install(a):
     for n,v in m["files"].items():
         require(sha(release/n)==v["sha256"],"extracted digest mismatch")
     # Final path from the start. Never relocate a venv.
+    phase("install_venv")
     venv.EnvBuilder(with_pip=True,symlinks=False).create(release/"venv")
     py=python_at(release)
     wheel_paths=[release/w["file"] for w in m["wheels"].values()]
+    phase("install_wheels")
     command([py,"-I","-B","-m","pip","install","--no-index","--no-deps","--no-compile","--no-cache-dir",*wheel_paths])
     command([py,"-I","-B","-m","pip","check"])
     for n,v in m["files"].items():
         require(sha(release/n)==v["sha256"],"package payload changed")
+    phase("install_entrypoints")
     # Admission invokes only import/help, never pairing, discovery or render.
     for entry in ("pairing","lifecycle"):
         command([py,"-I","-B",release/"app/launch.py",entry,"--help"],cwd=root)
+    phase("install_seal")
     sealed=inventory(release,native,normalize=True)
     record={"format":1,"archive_sha256":a.sha256,"manifest_sha256":sha(release/MANIFEST),
             "files":sealed}
@@ -343,6 +362,9 @@ def main():
 
 if __name__=="__main__":
     try: main()
-    except (OSError,ValueError,RuntimeError,KeyError,TypeError,subprocess.SubprocessError,zipfile.BadZipFile):
-        print("PACKAGE_OPERATION_REFUSED; preserve evidence; no retry or deletion",file=sys.stderr)
+    except PackageRefused as exc:
+        print("PACKAGE_OPERATION_REFUSED phase="+PHASE+" reason="+str(exc),file=sys.stderr)
+        raise SystemExit(1)
+    except (OSError,ValueError,RuntimeError,KeyError,TypeError,subprocess.SubprocessError,zipfile.BadZipFile) as exc:
+        print("PACKAGE_OPERATION_REFUSED phase="+PHASE+" class="+type(exc).__name__+"; preserve evidence; no retry or deletion",file=sys.stderr)
         raise SystemExit(1)
