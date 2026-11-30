@@ -20,10 +20,11 @@ from uuid import uuid4
 
 from client import LifecycleClient,ChannelError,ResponseLost
 from pairing import PairingClient,persist_scope,load_scope
-from lifecycle import State,installation_lock,run_once,private,read
+from lifecycle import State,Lease,installation_lock,run_once,private,read
 from local import Root,exclusive,require
 from montara_core.domain.execution import canonical_json,stage_semantics
-from montara_core.adapters.native_engine_process import run_native
+from montara_core.adapters.native_engine_process import run_native,NativeStopped
+from montara_core.adapters.zucker_engine import EngineStopped
 
 PAYLOAD=b"synthetic transition marker; not an MP4"
 
@@ -50,13 +51,39 @@ def child_mode(args):
         print("DESTINATION=PASS",flush=True)
         return
     if command=="idle":
+        before=dict(client.traffic)
+        start=time.monotonic()
         require(not client.discover(),"unexpected assignment")
-        print("IDLE=PASS",flush=True)
+        print(json.dumps({"idle":"PASS","requests":client.traffic["requests_sent"]-before["requests_sent"],
+             "metadata_tx":client.traffic["metadata_tx"]-before["metadata_tx"],
+             "metadata_rx":client.traffic["metadata_rx"]-before["metadata_rx"],
+             "latency_ms":round((time.monotonic()-start)*1000,3)}),flush=True)
         return
     def execute(spec,*,stop_requested):
-        require(command=="disconnect","unexpected repeat execution")
+        require(command in {"disconnect","cancel"},"unexpected repeat execution")
         engine=spec.workspace/"engine"
         engine.mkdir(mode=0o700)
+        if command=="cancel":
+            ready=engine/"descendant-ready"
+            def observe():
+                deadline=time.monotonic()+10
+                while time.monotonic()<deadline:
+                    if ready.exists():
+                        print("CHILD_TREE=READY",flush=True)
+                        return
+                    time.sleep(.025)
+            observer=threading.Thread(target=observe,daemon=True)
+            observer.start()
+            descendant="from pathlib import Path; import time; Path('descendant-ready').write_bytes(b'1'); time.sleep(8); Path('late-write').write_bytes(b'1')"
+            parent="import subprocess,sys,time; subprocess.Popen([sys.executable,'-I','-c',"+repr(descendant)+"]); time.sleep(30)"
+            try:
+                with (engine/"child.log").open("xb") as log:
+                    run_native([sys.executable,"-I","-c",parent],cwd=engine,env=dict(os.environ),
+                               log=log,timeout=35,stop_requested=stop_requested)
+            except NativeStopped:
+                require(ready.exists() and not (engine/"late-write").exists(),"stop evidence absent")
+                raise EngineStopped("synthetic tree drained") from None
+            raise RuntimeError("cancelled tree returned normally")
         # One cheap supervised process writes a marker, never media. This is
         # deliberately NOT proof of Engine audiovisual quality.
         with (engine/"child.log").open("xb") as log:
@@ -89,7 +116,17 @@ def child_mode(args):
         client.commit=lost
     try:
         with installation_lock(state.install):
-            final=run_once(client,state,execute)
+            if command=="cancel":
+                # Accelerate only the heartbeat schedule in the fixture; the
+                # real Core status, stop callback and native process are intact.
+                with patch.object(Lease,"due",lambda _:True):
+                    final=run_once(client,state,execute)
+            else:
+                final=run_once(client,state,execute)
+    except EngineStopped:
+        require(command=="cancel","unexpected stop")
+        print("STOP_CONFIRMED=PASS",flush=True)
+        return
     except ResponseLost:
         require(command=="ack","unexpected lost response")
         print("ACK_LOST=PASS",flush=True)
@@ -97,6 +134,10 @@ def child_mode(args):
     except ChannelError:
         require(command=="disconnect","unexpected network error")
         print("DISCONNECTED=PASS",flush=True)
+        return
+    if command=="settle-stop":
+        require(final is None and not list(state.work.path.iterdir()),"terminal workspace retained")
+        print("STOP_RECONCILED=PASS",flush=True)
         return
     require(command=="recover" and final is not None and final.read_bytes()==PAYLOAD,
             "unexpected local result")
@@ -160,7 +201,9 @@ def test_gate():
                     kind=done.stderr.splitlines()[-1].split(":",1)[0] if done.stderr else "child failure"
                     raise RuntimeError("device "+mode+" failed: "+kind[:100])
                 return done.stdout.strip()
-            require(call("idle")=="IDLE=PASS","idle discovery")
+            idle=json.loads(call("idle"))
+            require(idle["idle"]=="PASS" and idle["requests"]==1,"idle discovery")
+            print("IDLE_HTTP="+json.dumps(idle),flush=True)
             ids=[]
             for filename,kind,data in (("camera.mp4","video",b"synthetic original video"),
                                        ("master.wav","audio",b"synthetic original audio")):
@@ -208,6 +251,27 @@ def test_gate():
             require(not list(export.glob("*.mp4")),"publication before receipt")
             require(call("recover")=="RECOVERED=PASS","restart receipt recovery")
             require(len(list(export.glob("*.mp4")))==1,"publication count")
+            # A second cheap job supplies new evidence: actual stop while the
+            # lifecycle observes a terminal Core state. No AV render or output.
+            job2=self.browser_post("create-job",{"project_id":self.project_a,"key":"h36-stop",
+                "recipe_id":recipe["id"],"consent":True})
+            ref2=self.browser_post("claim",{"job_id":job2["id"],"consent":True})
+            self.browser_post("assign",{"device_id":scope["device"],"ref":ref2,
+                "request_id":"owner-stop","consent":True})
+            stopped=subprocess.Popen(command("cancel"),stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,
+                                     stderr=subprocess.PIPE,text=True)
+            try:
+                require(safe_line(stopped)=="CHILD_TREE=READY","child tree not started")
+                # Trusted operator fixture acts under the actual owner ID.
+                self.core.jobs.cancel(self.owner_a,ref2["job_id"],ref2["generation"],ref2["id"])
+                out,_=stopped.communicate(timeout=20)
+                require(stopped.returncode==0 and out.strip()=="STOP_CONFIRMED=PASS","native stop failed")
+            finally:
+                if stopped.poll() is None:
+                    stopped.kill()
+                    stopped.wait(timeout=5)
+            require(call("settle-stop")=="STOP_RECONCILED=PASS","terminal cleanup failed")
+            require(len(list(export.glob("*.mp4")))==1,"cancelled output published")
             require((sources/"camera.mp4").read_bytes()==b"synthetic original video" and
                     (sources/"master.wav").read_bytes()==b"synthetic original audio","original changed")
             with sqlite3.connect(self.config.sqlite_path) as db:
@@ -217,7 +281,7 @@ def test_gate():
                 require(db.execute("SELECT count(*) FROM media_locations").fetchone()==(0,),"Core media location")
                 require(db.execute("SELECT count(*) FROM artifact_publications").fetchone()==(0,),"Core artifact")
             require(not list(base.rglob("settings.json")),"seeded settings")
-            print("H36_GATE=PASS; CHEAP_EXECUTIONS=1; AV_RENDERS=0; RESTART_EXECUTIONS=0; RECEIPTS=1; LOCAL_EXPORTS=1; ROOTLESS_CORE=PASS",flush=True)
+            print("H36_GATE=PASS; CHEAP_EXECUTIONS=1; STOPPED_CHEAP_TREES=1; AV_RENDERS=0; RESTART_EXECUTIONS=0; RECEIPTS=1; LOCAL_EXPORTS=1; ROOTLESS_CORE=PASS",flush=True)
     # Explicit test instance, do not rerun inherited authority tests.
     result=unittest.TextTestRunner(verbosity=2).run(unittest.TestSuite([Gate("runTest")]))
     if not result.wasSuccessful():

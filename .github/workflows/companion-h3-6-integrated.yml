@@ -26,6 +26,8 @@ jobs:
           mkdir -p "$RUNNER_TEMP/h36-install/app/companion_h3_2" "$RUNNER_TEMP/h36-install/app/companion_h3_3"
           cp experiments/companion_h3_2/{local,native_fs}.py "$RUNNER_TEMP/h36-install/app/companion_h3_2/"
           cp experiments/companion_h3_3/{client,pairing,lifecycle}.py "$RUNNER_TEMP/h36-install/app/companion_h3_3/"
+          cp release/companion-h3.6/launch.py "$RUNNER_TEMP/h36-install/app/launch.py"
+          "$py" -I -B "$RUNNER_TEMP/h36-install/app/launch.py" lifecycle --help >/dev/null
           echo "H36_APP_DIRS=$RUNNER_TEMP/h36-install/app/companion_h3_3:$RUNNER_TEMP/h36-install/app/companion_h3_2" >> "$GITHUB_ENV"
           echo "H36_PY=$py" >> "$GITHUB_ENV"
           echo 'INSTALL_LAYOUT_LINUX=PASS; NATIVE_PACKAGE=NOT_RUN'
