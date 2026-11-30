@@ -305,7 +305,7 @@ def run_device(*args,payload=None):
     if result.returncode:
         safe=result.stderr.splitlines()[-1:] or ["child failure"]
         for line in result.stderr.splitlines():
-            match=re.search(r\'File "[^"]*[/\\\\](h3_5_gate|gate|client|pairing|local)\\.py", line ([0-9]+)\',line)
+            match=re.search(r'File "[^"]*[/\\](h3_5_gate|gate|client|pairing|local)\.py", line ([0-9]+)',line)
             if match:
                 print("CHILD_FRAME="+match[1]+":"+match[2],flush=True)
         print("CHILD_FAILURE="+safe[0].split(":",1)[0][:100],flush=True)
