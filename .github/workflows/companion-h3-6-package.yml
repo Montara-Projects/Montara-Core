@@ -40,12 +40,22 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.12.12'
+          python-version: '3.12.10'
       - name: Native media tools (same prerequisite as H3.4)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (!(Get-Command ffmpeg -ErrorAction SilentlyContinue) -or !(Get-Command ffprobe -ErrorAction SilentlyContinue)) {
+            choco install ffmpeg --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            "$env:ChocolateyInstall/bin" >> $env:GITHUB_PATH
+          }
+      - name: Native media tools (same prerequisite as H3.4)
+        if: runner.os == 'macOS'
         shell: bash
         run: |
-          command -v ffmpeg
-          command -v ffprobe
+          if ! command -v ffmpeg || ! command -v ffprobe; then brew install ffmpeg; fi
+          if brew list --versions ffmpeg-full >/dev/null 2>&1; then echo "$(brew --prefix ffmpeg-full)/bin" >> "$GITHUB_PATH"; fi
       - name: Resolve wheelhouse on runner, no installation on user machines
         shell: bash
         run: |
