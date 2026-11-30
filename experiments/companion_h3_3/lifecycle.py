@@ -459,6 +459,27 @@ def finish(state,client,record):
     return result
 
 
+def record_verified(state,record,spec,location_id,candidate=None):
+    """Only called after Engine return or confirmed stop after manifest seal."""
+    ref=record["ref"]["id"]
+    engine=spec.workspace/"engine"
+    if os.name=="nt":
+        from native_fs import own_new
+        for path in (engine,engine/"candidate-manifest.json",engine/"candidate.mp4"):
+            own_new(path)
+    manifest=read(private(engine),"candidate-manifest.json")
+    validated_manifest(manifest,record["ref"])
+    require((manifest["snapshot_sha256"],manifest["recipe_revision_id"])==
+            (spec.snapshot_sha256,spec.recipe_revision_id),"manifest snapshot changed")
+    if candidate is not None:
+        require((candidate.sha256,candidate.size_bytes)==
+                (manifest["candidate"]["sha256"],manifest["candidate"]["size_bytes"]),
+                "candidate mismatch")
+    state.publication(record["envelope"]["max_candidate_bytes"])._candidate(spec.workspace,manifest["candidate"])
+    write(state.attempts,ref+".verified",{"manifest":manifest,"location_id":location_id})
+    prepare_verified(state,record)
+
+
 def execute_new(client,state,record,execute):
     """Only the coordinated Engine adapter supervises children.
     The caller holds installation_lock. A durable start marker prevents automatic
@@ -498,22 +519,15 @@ def execute_new(client,state,record,execute):
                 # Process drained is not authority to delete a candidate. Retain
                 # until Core confirms terminal state; no automatic re-execution.
                 write(state.attempts,ref+".stopped",{"reason":"engine-drained"})
+                engine=spec.workspace/"engine"
+                if (engine/"candidate-manifest.json").exists() and (engine/"candidate.mp4").exists():
+                    # Engine may observe stop after sealing the verified manifest.
+                    # Preserve its exact candidate and intent; no publication now.
+                    record_verified(state,record,spec,location_id)
             raise
         # A completed verified candidate may be retained after loss of network,
         # but must never publish before fresh status and receipt.
-    if os.name=="nt":
-        from native_fs import own_new
-        own_new(spec.workspace/"engine")
-        own_new(spec.workspace/"engine/candidate-manifest.json")
-        own_new(spec.workspace/"engine/candidate.mp4")
-    manifest=read(private(spec.workspace/"engine"),"candidate-manifest.json")
-    validated_manifest(manifest,record["ref"])
-    require((candidate.sha256,candidate.size_bytes)==
-            (manifest["candidate"]["sha256"],manifest["candidate"]["size_bytes"]),
-            "candidate mismatch")
-    write(state.attempts,ref+".verified",{"manifest":manifest,"location_id":location_id})
-    # Persist exact local candidate and intent BEFORE any commit.
-    prepare_verified(state,record)
+    record_verified(state,record,spec,location_id,candidate)
     require(not lease.stop() and within_budget(state,ref,budget),"authorization or budget lost; candidate retained")
     return finish(state,client,record)
 
