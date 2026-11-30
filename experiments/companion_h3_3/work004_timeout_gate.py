@@ -81,14 +81,20 @@ def gate():
             require(all(a[k] != b[k] for k in ("owner", "project", "device")), "independent links")
             previous = private_bytes(ea / "previous.mp4", b"existing unrelated export")
 
+            recipes = {}
+
             def assign(scope, ids, cookie, context, label):
                 def post(op, body):
                     return self.browser_post(op, body, cookie=cookie, context=context)
-                recipe = post("save-recipe", {"project_id": scope["project"], "expected_revision": None,
-                    "master": ids[1], "shots": [{"representation_id": ids[0], "start_ms": 0, "end_ms": 1000}],
-                    "consent": True})
-                job = post("create-job", {"project_id": scope["project"], "key": label,
-                    "recipe_id": recipe["id"], "consent": True})
+                project = scope["project"]
+                if project not in recipes:
+                    # Reuse the same immutable recipe for subsequent attempts.
+                    # Never create a second initial revision for an existing project.
+                    recipes[project] = post("save-recipe", {"project_id": project, "expected_revision": None,
+                        "master": ids[1], "shots": [{"representation_id": ids[0], "start_ms": 0, "end_ms": 1000}],
+                        "consent": True})["id"]
+                job = post("create-job", {"project_id": project, "key": label,
+                    "recipe_id": recipes[project], "consent": True})
                 ref = post("claim", {"job_id": job["id"], "consent": True})
                 post("assign", {"device_id": scope["device"], "ref": ref,
                     "request_id": label, "consent": True})
@@ -133,6 +139,8 @@ def gate():
             with installation_lock(sa.install), self.assertRaises(engine.EngineTimeoutDrained) as stopped:
                 run_once(ca, sa, timeout_execute("A"))
             self.assertIsInstance(stopped.exception, engine.EngineStopped)
+            self.assertIsInstance(stopped.exception.__cause__, native.NativeTimeoutDrained)
+            self.assertEqual(stopped.exception.__cause__.timeout, 3)
             self.assertEqual(read(sa.attempts, ref + ".stopped"), {"reason": "engine-timeout-drained"})
             work = sa.work.path / ref / "engine"
             self.assertEqual((work / "descendant-ready").read_bytes(), b"ready")
