@@ -1,0 +1,63 @@
+name: H3.7 private Windows dependency profile (no package)
+on:
+  push:
+    branches: [efrain-002/h3-7-profile-gate]
+    paths:
+      - 'release/companion-h3.7/activate.json'
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: h37-efrain-profile
+  cancel-in-progress: false
+jobs:
+  profile:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    env:
+      GIT_CONFIG_COUNT: '1'
+      GIT_CONFIG_KEY_0: core.autocrlf
+      GIT_CONFIG_VALUE_0: 'false'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Require explicit technical handoff and exact gate files
+        shell: pwsh
+        run: |
+          $a=Get-Content -Raw -LiteralPath 'release/companion-h3.7/activate.json' | ConvertFrom-Json
+          if ($a.core -ne '8acd735d5699cdbfa1917437bb158bbec8bae2f5' -or
+              $a.eugenia -notmatch '^https://github.com/Montara-Projects/MONTARA-BRAIN/issues/60#issuecomment-[0-9]+$' -or
+              $a.compi -notmatch '^https://github.com/Montara-Projects/MONTARA-BRAIN/issues/60#issuecomment-[0-9]+$' -or
+              $a.eugenia -eq $a.compi) { throw 'Missing coordinated handoff' }
+          foreach ($n in @('profile-gate.py','profile-gate.ps1')) {
+            $p="release/companion-h3.7/$n"
+            if ((Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash.ToLowerInvariant() -ne $a.files.$n) { throw 'Gate hash mismatch' }
+          }
+          Write-Output ("EUGENIA_ACK=" + $a.eugenia)
+          Write-Output ("COMPI_ACK=" + $a.compi)
+          git rev-parse HEAD
+          git rev-parse HEAD^{tree}
+      - uses: actions/checkout@v4
+        with:
+          ref: 8acd735d5699cdbfa1917437bb158bbec8bae2f5
+          path: profile-source
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Montara-Projects/Montara
+          ref: 1fb15f87eb8df9e1ac08123fb7a8e79ffad1c24d
+          path: profile-renderer
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: amehcgracia-byte/zucker_videos
+          ref: 9af275b18535005e36bd289a68ceb4a1d2f6c506
+          path: profile-engine
+          persist-credentials: false
+      - name: Verify providers, install dependencies privately, preflight from exact source
+        shell: pwsh
+        env:
+          H37_ARTIFACT_TOKEN: ${{ github.token }}
+        run: |
+          & './release/companion-h3.7/profile-gate.ps1' -Source (Resolve-Path 'profile-source').Path -Renderer (Resolve-Path 'profile-renderer').Path -Engine (Resolve-Path 'profile-engine').Path
