@@ -49,7 +49,7 @@ def encoded(obj):
 
 def target():
     require(sys.platform in ("win32","darwin"),"native OS required")
-    require(sys.version_info[:3]==(3,12,12),"Python 3.12.12 required")
+    require(sys.version_info[:3]==(3,12,10),"Python 3.12.10 required")
     return {"platform":sys.platform,"machine":platform.machine().lower(),
             "python":platform.python_version(),"python_sha256":sha(Path(sys._base_executable).resolve())}
 
@@ -182,13 +182,14 @@ def verify(archive,expected):
                 require(hashlib.file_digest(f,"sha256").hexdigest()==v["sha256"],"member digest")
     return m
 
-def native_module(archive):
+def native_module(archive,expected):
     # Authenticated archive has already been checked. Reuse Compi's real ACL helper.
     if os.name!="nt":
         return None
     require(importlib.metadata.version("pywin32")=="311","bootstrap pywin32 311 required")
     with zipfile.ZipFile(archive) as z:
         raw=z.read("app/companion_h3_2/native_fs.py")
+    require(digest(raw)==expected,"native helper digest mismatch")
     n=types.ModuleType("package_native_fs")
     exec(compile(raw,"verified-native-fs","exec"),n.__dict__)
     return n
@@ -227,6 +228,8 @@ def inventory(root,native,normalize=False):
                 require(s.st_uid==os.getuid() and not s.st_mode&0o077,"installed permissions")
             count+=1
             require(count<=MAX_FILES,"installed entry limit")
+            if p.is_dir():
+                result[rel]={"directory":True}
             if p.is_file():
                 total+=s.st_size
                 require(total<=MAX_BYTES,"installed size limit")
@@ -240,7 +243,7 @@ def install(a):
     m=verify(a.archive,a.sha256)
     checkout(a.renderer,m["renderer_commit"])
     checkout(a.engine,m["engine_commit"])
-    native=native_module(a.archive)
+    native=native_module(a.archive,m['files']['app/companion_h3_2/native_fs.py']['sha256'])
     root=private(a.root,native,create=not a.root.exists())
     # No current pointer, no activation, no deletion of partial or old release.
     release=private(root/a.sha256,native,create=True)
@@ -276,7 +279,7 @@ def install(a):
 
 def verify_installed(a):
     m=verify(a.archive,a.sha256)
-    native=native_module(a.archive)
+    native=native_module(a.archive,m['files']['app/companion_h3_2/native_fs.py']['sha256'])
     root=private(a.root,native)
     release=private(root/a.sha256,native)
     p=plain(release/SEAL)
