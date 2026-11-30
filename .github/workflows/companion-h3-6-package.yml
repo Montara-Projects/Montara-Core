@@ -16,6 +16,10 @@ jobs:
         os: [windows-2022, macos-15]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
+    env:
+      GIT_CONFIG_COUNT: '1'
+      GIT_CONFIG_KEY_0: core.autocrlf
+      GIT_CONFIG_VALUE_0: 'false'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -61,7 +65,11 @@ jobs:
         run: |
           python -m pip install setuptools==75.8.2 wheel==0.45.1
           mkdir -p "$RUNNER_TEMP/package-wheels" "$RUNNER_TEMP/package-out"
-          python -m pip wheel --no-build-isolation --no-deps --wheel-dir "$RUNNER_TEMP/package-wheels" ./client-source
+          # Build only in a disposable copy of tracked bytes, never in the checked source.
+          git -C client-source archive --format=zip --output="$RUNNER_TEMP/client-build.zip" HEAD
+          python -I -B -c 'import sys,zipfile; from pathlib import Path; zipfile.ZipFile(sys.argv[1]).extractall(Path(sys.argv[2]))' "$RUNNER_TEMP/client-build.zip" "$RUNNER_TEMP/client-build"
+          python -m pip wheel --no-build-isolation --no-deps --wheel-dir "$RUNNER_TEMP/package-wheels" "$RUNNER_TEMP/client-build"
+          python -I -B -c 'import subprocess; print("SOURCE_DIRTY_COUNT="+str(len(subprocess.check_output(["git","-C","client-source","status","--porcelain","--untracked-files=all"],text=True).splitlines())))'
           python -m pip download --only-binary=:all: --dest "$RUNNER_TEMP/package-wheels" -r renderer/tests/requirements-core-fixture.txt
           if [ "$RUNNER_OS" = Windows ]; then
             python -m pip download --only-binary=:all: --dest "$RUNNER_TEMP/package-wheels" pywin32==311
