@@ -80,8 +80,8 @@ def make_private(path):
     for sid in (current_sid(),win32security.ConvertStringSidToSid("S-1-5-18")):
         acl.AddAccessAllowedAceEx(win32security.ACL_REVISION,flags,0x1F01FF,sid)
     win32security.SetNamedSecurityInfo(str(path),win32security.SE_FILE_OBJECT,
-        win32security.DACL_SECURITY_INFORMATION|win32security.PROTECTED_DACL_SECURITY_INFORMATION,
-        None,None,acl,None)
+        win32security.OWNER_SECURITY_INFORMATION|win32security.DACL_SECURITY_INFORMATION|win32security.PROTECTED_DACL_SECURITY_INFORMATION,
+        current_sid(),None,acl,None)
     return verify_private(path)
 
 
@@ -150,6 +150,8 @@ def open_file(directory,filename,*,write=False):
         handle.Close()
         raise
     with os.fdopen(fd,"wb" if write else "rb") as stream:
+        if write:
+            own_new(path)
         verify_private(path)
         yield stream
     directory.check()
@@ -178,3 +180,11 @@ def unlink(directory,filename):
 def file_identity(stream):
     info=win32file.GetFileInformationByHandle(msvcrt.get_osfhandle(stream.fileno()))
     return (info[4], (info[8]<<32)|info[9])
+
+
+def own_new(path):
+    """Assign owner to current SID for a newly created fixture entry only."""
+    path=no_reparse(path)
+    win32security.SetNamedSecurityInfo(str(path),win32security.SE_FILE_OBJECT,
+        win32security.OWNER_SECURITY_INFORMATION,current_sid(),None,None,None)
+    return verify_private(path)

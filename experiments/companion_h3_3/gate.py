@@ -110,6 +110,11 @@ def execute_local(root,port,jm,engine):
     print("H3_3_RENDER_FINISHED=1",file=sys.stderr,flush=True)
     oracle=verify_candidate(media,spec,candidate)
     manifest=json.loads((spec.workspace/"engine/candidate-manifest.json").read_text())
+    if os.name == "nt":
+        # Newly created engine outputs in the private attempt inherit the DACL.
+        from native_fs import own_new
+        own_new(spec.workspace/"engine")
+        own_new(candidate.path)
     require(candidate.size_bytes<=envelope["max_candidate_bytes"],"candidate limit")
     pub=Publication(root/"exports")
     location=str(uuid4())
@@ -283,12 +288,17 @@ def main(jm,engine,root):
     foreign=make_ca(operator,"foreign-ca")
     # Test PKI helpers from Archi. Private key files remain in their own roots.
     make_cert(core_root/"server","device",ca,server=True)
+    if os.name == "nt":
+        from native_fs import own_new
+        own_new(core_root/"server/device.key")
     creds={}
     for label,signer in (("active",ca),("rotated",ca),("other",ca),("unregistered",ca),
                          ("foreign",foreign),("expired",ca)):
         folder=local_root/label
         setup_private(folder)
         creds[label]=make_cert(folder,"device",signer,expired=(label=="expired"))
+        if os.name == "nt":
+            own_new(folder/"device.key")
     for folder in (core_root,local_root):
         (folder/"ca.pem").write_bytes(ca[2].read_bytes())
     (local_root/"foreign-ca.pem").write_bytes(foreign[2].read_bytes())
@@ -298,6 +308,10 @@ def main(jm,engine,root):
     other_project=core.projects.create_project(other,"foreign").id
     bank=core_root/"catalog"/project
     media=load_fixture(jm,bank)
+    if os.name == "nt":
+        own_new(bank)
+        for path in bank.iterdir():
+            own_new(path)
     files={}
     reps={}
     for filename,kind in (("camera-a.mp4","video"),("camera-b.mp4","video"),("master.wav","audio")):

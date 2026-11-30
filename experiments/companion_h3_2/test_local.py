@@ -10,6 +10,13 @@ import subprocess
 from local import link_at
 
 
+def fixture_write(path, data):
+    path.write_bytes(data)
+    if os.name == "nt":
+        from native_fs import own_new
+        own_new(path)
+
+
 def private_dir(path):
     if os.name == "nt":
         from native_fs import make_private
@@ -32,7 +39,7 @@ class LocalTests(unittest.TestCase):
             private_dir(d)
         self.data = b"A" * 65536 + b"middle" + b"Z" * 65536
         self.source_path = self.originals / "camera.mp4"
-        self.source_path.write_bytes(self.data)
+        fixture_write(self.source_path,self.data)
         self.source = {"representation_id": "rep", "revision": 1, "role": "original",
                        "sha256": hashlib.sha256(self.data).hexdigest(), "size_bytes": len(self.data)}
         self.context = ("v2", "owner", "project", "device")
@@ -65,7 +72,7 @@ class LocalTests(unittest.TestCase):
 
     def test_symlink_replacement(self):
         other = self.originals / "other.mp4"
-        other.write_bytes(self.data)
+        fixture_write(other,self.data)
         self.source_path.unlink()
         if os.name == "nt":
             # A junction needs no symlink privilege; reject a reparse root.
@@ -111,7 +118,7 @@ class LocalTests(unittest.TestCase):
         root = spec.workspace/"engine"
         private_dir(root)
         path = root/"candidate.mp4"
-        path.write_bytes(b"NOT MP4 fixture")
+        fixture_write(path,b"NOT MP4 fixture")
         manifest = {"attempt_id":"attempt","job_id":"job","task_id":"task","generation":1,
                     "candidate":{"sha256":hashlib.sha256(path.read_bytes()).hexdigest(),
                                  "size_bytes":path.stat().st_size}}
@@ -144,7 +151,7 @@ class LocalTests(unittest.TestCase):
         with self.assertRaisesRegex(LocalError,"receipt"):
             pub.reconcile(attempt="attempt",workspace=workspace,receipt={},verify_receipt=self.verify)
         target=self.exports/"location.mp4"
-        target.write_bytes(b"other")
+        fixture_write(target,b"other")
         with self.assertRaisesRegex(LocalError,"collision"):
             pub.reconcile(attempt="attempt",workspace=workspace,receipt=receipt,verify_receipt=self.verify)
         self.assertEqual(target.read_bytes(),b"other")
