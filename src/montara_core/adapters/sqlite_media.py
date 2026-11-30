@@ -164,8 +164,9 @@ class SQLiteMediaStore(SQLiteDatabase):
                               tuple(Shot(**shot) for shot in json.loads(row[5])),
                               OutputProfile(**json.loads(row[6])))
 
-    @staticmethod
-    def _require_nominal_location(db, representation, kind):
+    def _require_nominal_location(self,db, representation, kind):
+        if self._lifecycle_enabled and db.execute("SELECT 1 FROM lifecycle_originals WHERE representation_id=?",(representation,)).fetchone():
+            return
         locations = db.execute(
             "SELECT locator FROM media_locations WHERE representation_id=?", (representation,)
         ).fetchall()
@@ -173,7 +174,7 @@ class SQLiteMediaStore(SQLiteDatabase):
             raise InvalidValue("H2 requires MP4/MOV camera and WAV master locations")
 
     @staticmethod
-    def _validated_recipe_locations(db, recipe):
+    def _validated_recipe_locations(db, recipe, *, companion=False, lifecycle=False):
         """Validate stored snapshot without changing it or selecting newer revisions."""
         validate_recipe(recipe.master_representation_id, recipe.shots, recipe.profile)
         expected = {s.representation_id: "video" for s in recipe.shots}
@@ -188,11 +189,19 @@ class SQLiteMediaStore(SQLiteDatabase):
             "WHERE i.recipe_id=? AND a.project_id=? ORDER BY r.id,l.id",
             (recipe.id, recipe.project_id),
         ).fetchall()
-        if ({row[0] for row in rows} != set(expected)
+        declared=set()
+        if lifecycle:
+            for rep,kind in db.execute("SELECT r.id,a.kind FROM recipe_inputs i JOIN lifecycle_originals l "
+                    "ON l.representation_id=i.representation_id JOIN representations r ON r.id=l.representation_id "
+                    "JOIN assets a ON a.id=r.asset_id WHERE i.recipe_id=? AND a.project_id=?",(recipe.id,recipe.project_id)):
+                if not companion or expected.get(rep)!=kind:
+                    raise InvalidValue("device original requires companion execution")
+                declared.add(rep)
+        if ({row[0] for row in rows}|declared != set(expected)
                 or any(expected.get(row[0]) != row[4] for row in rows)):
             raise StorageError("missing authorized recipe inputs")
         compatible = [row[:4] for row in rows if supports_export_location(row[4], row[3])]
-        if {row[0] for row in compatible} != set(expected):
+        if {row[0] for row in compatible}|declared != set(expected):
             raise InvalidValue("H2 requires MP4/MOV camera and WAV master locations")
         return compatible
 

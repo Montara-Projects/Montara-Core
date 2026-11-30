@@ -1,7 +1,7 @@
 """Trusted operator and authenticated device protocol. No HTTP actor/clock claims."""
 import time
 from montara_core.domain.channel import (CAPABILITIES, ChannelDenied, MAX_CREDENTIAL_SECONDS,
-    fingerprint, validate_binding, negotiate)
+    fingerprint, validate_binding, negotiate, LIFECYCLE)
 from montara_core.domain.companion import CAPABILITY, PROTOCOL
 from montara_core.domain.jobs import AttemptRef, validate_key
 from montara_core.domain.projects import validate_id, InvalidValue
@@ -17,9 +17,10 @@ FIELDS = {
 
 
 class ChannelService:
-    def __init__(self,store,*,pairing=None):
+    def __init__(self,store,*,pairing=None,lifecycle=False):
         self._store=store
         self._pairing=pairing
+        self._lifecycle=lifecycle
 
     @staticmethod
     def _expiry(expires_at, consent):
@@ -55,14 +56,44 @@ class ChannelService:
         # The fingerprint comes ONLY from a TLS-verified socket in the HTTP adapter.
         if self._pairing is not None and operation in ("pair-start","pair-confirm"):
             return self._pairing.device_request(certificate_sha256,operation,body)
-        if operation not in FIELDS or not isinstance(body,dict) or set(body)!=FIELDS[operation]|{"nonce"}:
+        extensions={
+            "discover":{"protocol","capabilities"},
+            "status":{"protocol","capabilities","ref"},
+            "register-original":{"protocol","capabilities","selection_id","kind","role","sha256","size_bytes","consent"},
+        }
+        fields=FIELDS.get(operation)
+        if self._lifecycle and operation in extensions:
+            fields=extensions[operation]
+        if fields is None or not isinstance(body,dict):
             raise InvalidValue("invalid request schema")
-        validate_id(body["nonce"])
-        peer=self._store.consume_channel_nonce(fingerprint(certificate_sha256),body["nonce"])
+        timed="issued_at" in body
+        if set(body)!=fields|{"nonce"}|({"issued_at"} if timed else set()):
+            raise InvalidValue("invalid request schema")
         if operation=="hello":
-            caps=negotiate(body["protocol_min"],body["protocol_max"],body["capabilities"])
+            caps=negotiate(body["protocol_min"],body["protocol_max"],body["capabilities"],lifecycle=self._lifecycle)
+        else:
+            caps=negotiate(body["protocol"],body["protocol"],body["capabilities"],lifecycle=self._lifecycle)
+        if (timed and LIFECYCLE not in caps) or (operation in extensions and (not timed or LIFECYCLE not in caps)):
+            raise ChannelDenied("lifecycle capability required")
+        validate_id(body["nonce"])
+        cert=fingerprint(certificate_sha256)
+        peer=(self._store.consume_lifecycle_nonce(cert,body["nonce"],body["issued_at"]) if timed
+              else self._store.consume_channel_nonce(cert,body["nonce"]))
+        if operation=="hello":
             return {"protocol":PROTOCOL,"capabilities":caps,"scope":peer.scope()}
-        caps=negotiate(body["protocol"],body["protocol"],body["capabilities"])
+        if operation in extensions:
+            if operation=="register-original":
+                if not {"relink.sha256.v1",LIFECYCLE}.issubset(caps):
+                    raise ChannelDenied("capability missing")
+                return self._store.register_lifecycle_original(peer,body)
+            if not {CAPABILITY,"relink.sha256.v1",LIFECYCLE}.issubset(caps):
+                raise ChannelDenied("capability missing")
+            if operation=="discover":
+                return self._store.discover_lifecycle(peer)
+            ref=body["ref"]
+            if not isinstance(ref,dict) or set(ref)!={"job_id","id","generation","task_id"} or ref["task_id"] is None:
+                raise InvalidValue("invalid attempt reference")
+            return self._store.status_lifecycle(peer,AttemptRef(**ref))
         required={"receipt.v1"} if operation in ("issue-receipt","read-receipt") else {CAPABILITY,"relink.sha256.v1"}
         if not required.issubset(caps):
             raise ChannelDenied("capability missing")

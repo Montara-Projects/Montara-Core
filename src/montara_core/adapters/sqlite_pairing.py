@@ -8,8 +8,9 @@ from montara_core.domain.channel import ChannelDenied, ChannelReplay
 
 
 class SQLitePairingStore(SQLiteDatabase):
-    @staticmethod
-    def _pending(db,code_hash):
+    def _pending(self,db,code_hash):
+        if self._lifecycle_enabled:
+            self._advance_lifecycle_clock(db)
         fields=("fingerprint","expires","owner_id","session_hash","project_id","device_id",
                 "previous_fingerprint","confirmation_hash","confirm_nonce","start_nonce")
         row=db.execute("SELECT "+",".join(fields)+" FROM pairing_requests WHERE code_hash=?",(code_hash,)).fetchone()
@@ -22,8 +23,9 @@ class SQLitePairingStore(SQLiteDatabase):
         if db.execute("SELECT 1 FROM channel_credentials WHERE fingerprint=?",(cert,)).fetchone():
             raise ChannelDenied("certificate already registered")
 
-    @staticmethod
-    def _nonce_unused(db,cert,nonce):
+    def _nonce_unused(self,db,cert,nonce):
+        if self._lifecycle_enabled and db.execute("SELECT 1 FROM pairing_nonce_history WHERE fingerprint=? AND nonce=?",(cert,nonce)).fetchone():
+            raise ChannelReplay("pairing nonce consumed")
         if db.execute("SELECT 1 FROM pairing_requests WHERE fingerprint=? AND (start_nonce=? OR confirm_nonce=?)",
                       (cert,nonce,nonce)).fetchone():
             raise ChannelReplay("pairing nonce consumed")
@@ -34,6 +36,11 @@ class SQLitePairingStore(SQLiteDatabase):
             self._new_certificate(db,cert)
             self._nonce_unused(db,cert,nonce)
             now=int(time.time())
+            if self._lifecycle_enabled:
+                now=self._advance_lifecycle_clock(db)
+                self._collect_pairing(db,now)
+                if db.execute("SELECT count(*) FROM pairing_nonce_history WHERE fingerprint=?",(cert,)).fetchone()[0]>=PAIR_CAPACITY:
+                    raise ChannelDenied("certificate pairing capacity")
             if (db.execute("SELECT count(*) FROM pairing_requests").fetchone()[0]>=PAIR_CAPACITY
                 or db.execute("SELECT 1 FROM pairing_requests WHERE fingerprint=? AND expires>? AND confirm_nonce IS NULL",
                               (cert,now)).fetchone()):
@@ -42,6 +49,16 @@ class SQLitePairingStore(SQLiteDatabase):
             db.execute("INSERT INTO pairing_requests(code_hash,fingerprint,start_nonce,expires) VALUES (?,?,?,?)",
                        (secret_hash(code),cert,nonce,now+PAIR_TTL))
             return {"code":code,"fingerprint":cert,"expires_at":now+PAIR_TTL}
+
+    @staticmethod
+    def _collect_pairing(db,now):
+        # Keep replay tombstones for unregistered certs. For enrolled/retired
+        # fingerprints, _new_certificate permanently forbids another start.
+        db.execute("INSERT OR IGNORE INTO pairing_nonce_history "
+                   "SELECT fingerprint,start_nonce FROM pairing_requests r "
+                   "WHERE r.expires<=? AND NOT EXISTS(SELECT 1 FROM channel_credentials c WHERE c.fingerprint=r.fingerprint)",(now,))
+        db.execute("DELETE FROM pairing_requests WHERE expires<=? OR confirm_nonce IS NOT NULL",(now,))
+        db.execute("DELETE FROM pairing_nonce_history WHERE fingerprint IN (SELECT fingerprint FROM channel_credentials)")
 
     def preview_pairing(self,actor,session_hash,code_hash):
         with self._connection() as db:

@@ -1,6 +1,7 @@
 """H2 private export adapter. Core retains authorization, fencing and publication."""
 from __future__ import annotations
 
+from contextvars import ContextVar
 from fractions import Fraction
 import hashlib
 import json
@@ -12,7 +13,9 @@ import subprocess
 import sys
 import tempfile
 import wave
-from montara_core.adapters.native_engine_process import native_env, plain_path, run_native
+from montara_core.adapters.native_engine_process import (
+    NativeStopped, NativeStopUnconfirmed, check_stop, native_env, plain_path, run_native,
+)
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -27,9 +30,64 @@ class EngineExecutionError(RuntimeError):
     """The attempt did not yield a usable private candidate."""
 
 
+class EngineStopped(EngineExecutionError):
+    """Local stop observed and owned audiovisual processes stopped."""
+
+
+class EngineStopUnconfirmed(EngineExecutionError):
+    """Do not release workspace/reservation until termination is established."""
+
+
+# Optional local lifecycle observer. Scoped to one synchronous execute, not
+# global authorization, not a change to the portable ExecutionSpec.
+_stop_scope = ContextVar("engine_stop_scope", default=None)
+
+
+def _observe_stop():
+    scope = _stop_scope.get()
+    if scope is not None:
+        check_stop(scope[0])
+
+
+def _media_capture(argv, *, timeout, text=False, cwd=None, env=None):
+    scope = _stop_scope.get()
+    if scope is None:
+        return subprocess.run(argv, capture_output=True, text=text, timeout=timeout,
+                              cwd=cwd, env=env, check=True)
+    stop, workspace = scope
+    check_stop(stop)
+    # Private files avoid pipe deadlock while supervising descendants. No
+    # media output is generated here. Keep stdout/stderr separate for probes.
+    executable = shutil.which(argv[0])
+    if not executable:
+        raise EngineExecutionError("Media executable unavailable")
+    command = [str(Path(executable).resolve()), *argv[1:]]
+    scratch = workspace / "engine"
+    with tempfile.TemporaryFile(dir=scratch) as out, tempfile.TemporaryFile(dir=scratch) as err:
+        code = run_native(command, cwd=cwd or scratch, env=env or dict(os.environ),
+                          log=out, stderr=err, timeout=timeout, stop_requested=stop)
+        out.seek(0)
+        err.seek(0)
+        stdout, stderr = out.read(), err.read()
+    check_stop(stop)
+    if text:
+        stdout, stderr = stdout.decode("utf-8"), stderr.decode("utf-8")
+    if code:
+        raise subprocess.CalledProcessError(code, command, stdout, stderr)
+    return subprocess.CompletedProcess(command, code, stdout, stderr)
+
+
 def _digest(path):
     with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+        if _stop_scope.get() is None:
+            return hashlib.file_digest(stream, "sha256").hexdigest()
+        digest = hashlib.sha256()
+        while True:
+            _observe_stop()
+            block = stream.read(1024 * 1024)
+            if not block:
+                return digest.hexdigest()
+            digest.update(block)
 
 
 def _checked_checkout(root, expected):
@@ -102,8 +160,8 @@ def _tool(name):
 
 
 def _probe(path, *args):
-    result = subprocess.run([_tool("ffprobe"), "-v", "error", *args, "-of", "json", str(path)],
-                            capture_output=True, text=True, timeout=180, check=True)
+    result = _media_capture([_tool("ffprobe"), "-v", "error", *args, "-of", "json", str(path)],
+                            text=True, timeout=180)
     if result.stderr.strip():
         raise EngineExecutionError("Source probe reported decode errors")
     return json.loads(result.stdout)
@@ -130,6 +188,7 @@ def _check_master(path, duration_ms):
             raise EngineExecutionError("Master does not cover recipe samples")
         remaining = required
         while remaining:
+            _observe_stop()
             n = min(remaining, 65536)
             data = master.readframes(n)
             if len(data) != n * stride:
@@ -166,6 +225,8 @@ def _check_camera(path, end_ms):
         raise EngineExecutionError("Camera decoded frames do not cover recipe interval")
     previous = None
     for index, frame in enumerate(frames[:required]):
+        if index % 1024 == 0:
+            _observe_stop()
         timestamp = Fraction(frame["best_effort_timestamp"]) * timebase
         if ((previous is not None and timestamp <= previous)
                 or abs(timestamp - Fraction(index, 30)) > min(timebase / 2, Fraction(1, 120))):
@@ -251,10 +312,22 @@ class ZuckerEngineAdapter:
         except (OSError, subprocess.SubprocessError, ValueError, KeyError, IndexError) as exc:
             raise EngineExecutionError('Native preflight failed') from exc
 
-    def execute(self, spec: ExecutionSpec) -> EngineCandidate:
+    def execute(self, spec: ExecutionSpec, *, stop_requested=None) -> EngineCandidate:
         # The canonical class is supplied by H2.1; no duplicate domain type.
         from montara_core.domain.execution import EngineCandidate
-        return EngineCandidate(**self._render(spec))
+        token = _stop_scope.set((stop_requested, spec.workspace) if stop_requested is not None else None)
+        try:
+            _observe_stop()
+            # Once verification has finished, return the sealed candidate
+            # even if stop arrives at the return boundary. The caller must
+            # persist it and revalidate authority before any commit.
+            return EngineCandidate(**self._render(spec))
+        except NativeStopped as exc:
+            raise EngineStopped("Local audiovisual execution stopped") from exc
+        except NativeStopUnconfirmed as exc:
+            raise EngineStopUnconfirmed("Audiovisual stop not confirmed") from exc
+        finally:
+            _stop_scope.reset(token)
 
     def _render(self, spec):
         try:
@@ -275,6 +348,7 @@ class ZuckerEngineAdapter:
             raise EngineExecutionError("Execution snapshot fingerprint mismatch")
         _checked_checkout(self.renderer_root, RENDERER_REVISION)
         _checked_checkout(self.engine_root, ENGINE_REVISION)
+        _observe_stop()
         workspace = spec.workspace
         if (not workspace.is_absolute() or workspace.is_symlink()
                 or not workspace.is_dir() or workspace.resolve() != workspace
@@ -344,11 +418,11 @@ class ZuckerEngineAdapter:
             env = native_env(home, temp)
         # Refuse probing one toolchain and rendering with another: legacy
         # resolution also searches fixed locations before PATH.
-        actual_tools = json.loads(subprocess.check_output(
+        actual_tools = json.loads(_media_capture(
             [sys.executable, "-I", "-B", "-c",
              "import json,sys; sys.path.insert(0,sys.argv[1]); "
              "from core.ffmpeg import tool_status; print(json.dumps(tool_status()))",
-             str(self.engine_root)], cwd=root, env=env, timeout=15))
+             str(self.engine_root)], cwd=root, env=env, timeout=15).stdout)
         for name in ("ffmpeg", "ffprobe"):
             selected = _tool(name) if native else shutil.which(name, path=env["PATH"])
             if (not selected or not actual_tools.get(name + "_path")
@@ -356,6 +430,7 @@ class ZuckerEngineAdapter:
                 raise EngineExecutionError("Engine and adapter media tools differ")
         try:
             with (root / "render.log").open("xb") as log:
+                _observe_stop()
                 if native:
                     bootstrap = ("import runpy,sys; engine,runner,request=sys.argv[1:]; "
                                  "sys.path[:0]=[engine,str(__import__('pathlib').Path(runner).parent)]; "
@@ -363,7 +438,15 @@ class ZuckerEngineAdapter:
                     try:
                         code = run_native([sys.executable, '-I', '-B', '-X', 'utf8', '-c', bootstrap,
                                            str(self.engine_root), str(layout / 'local_video.py'), str(manifest)],
-                                          cwd=root, env=env, log=log, timeout=self.timeout)
+                                          cwd=root, env=env, log=log, timeout=self.timeout,
+                                          stop_requested=_stop_scope.get()[0] if _stop_scope.get() else None)
+                    except subprocess.TimeoutExpired:
+                        raise EngineExecutionError("Engine timeout") from None
+                elif _stop_scope.get() is not None:
+                    try:
+                        code = run_native([sys.executable, str(layout / "local_video.py"), str(manifest)],
+                                          cwd=root, env=env, log=log, timeout=self.timeout,
+                                          stop_requested=_stop_scope.get()[0])
                     except subprocess.TimeoutExpired:
                         raise EngineExecutionError("Engine timeout") from None
                 else:
@@ -379,9 +462,10 @@ class ZuckerEngineAdapter:
             if (code or output.is_symlink() or not output.is_file() or not output.stat().st_size
                     or (native and not plain_path(output))):
                 raise EngineExecutionError("Engine failed; private diagnostic retained")
-            probe = json.loads(subprocess.check_output(
+            _observe_stop()
+            probe = json.loads(_media_capture(
                 [_tool("ffprobe"), "-v", "error", "-count_frames", "-show_streams", "-show_format", "-of", "json", str(output)],
-                timeout=60))
+                timeout=60).stdout)
             video = [s for s in probe["streams"] if s["codec_type"] == "video"]
             audio = [s for s in probe["streams"] if s["codec_type"] == "audio"]
             if (len(video) != 1 or len(audio) != 1 or video[0]["codec_name"] != "h264"
@@ -394,15 +478,16 @@ class ZuckerEngineAdapter:
                     or abs(float(probe["format"]["duration"]) - duration_ms / 1000) > 1 / 30):
                 raise EngineExecutionError("Candidate profile or duration mismatch")
             _verify_manifest(root, recipe, sources, master)
-            subprocess.run([_tool("ffmpeg"), "-nostdin", "-v", "error", "-xerror", "-i", str(output),
-                            "-map", "0:v:0", "-map", "0:a:0", "-f", "null", "-"],
-                           check=True, capture_output=True, timeout=180)
+            _media_capture([_tool("ffmpeg"), "-nostdin", "-v", "error", "-xerror", "-i", str(output),
+                            "-map", "0:v:0", "-map", "0:a:0", "-f", "null", "-"], timeout=180)
             for item in inputs.values():
                 _verify_staged_input(item)
             candidate = {"path": output, "sha256": _digest(output), "size_bytes": output.stat().st_size,
                          "engine_version": ENGINE_VERSION, "engine_revision": ENGINE_REVISION}
             # Record the actual pinned execution semantics beside the private
             # verified candidate. Core owns publication and future snapshot schema.
+            # No audiovisual process is live here and all byte checks passed.
+            # Seal the candidate for reconciliation, not publication.
             with (root / "candidate-manifest.json").open("x", encoding="utf-8") as stream:
                 json.dump({"schema": 2, "recipe_revision_id": spec.recipe_revision_id,
                            "job_id": spec.job_id, "task_id": spec.task_id,

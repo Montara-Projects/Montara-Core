@@ -1,0 +1,36 @@
+name: H3.6 joint installed-layout lifecycle gate (no AV)
+on:
+  push:
+    branches: ['compi-001/h3-6-integrated']
+permissions:
+  contents: read
+jobs:
+  lifecycle:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12.12'
+      - name: Install exact Core wheel and client layout into disposable user root
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip wheel --no-deps --wheel-dir "$RUNNER_TEMP/wheels" .
+          python -m venv "$RUNNER_TEMP/h36-install/venv"
+          py="$RUNNER_TEMP/h36-install/venv/bin/python"
+          "$py" -m pip install "$RUNNER_TEMP"/wheels/*.whl 'PyJWT[crypto]==2.15.1'
+          mkdir -p "$RUNNER_TEMP/h36-install/app/companion_h3_2" "$RUNNER_TEMP/h36-install/app/companion_h3_3"
+          cp experiments/companion_h3_2/{local,native_fs}.py "$RUNNER_TEMP/h36-install/app/companion_h3_2/"
+          cp experiments/companion_h3_3/{client,pairing,lifecycle}.py "$RUNNER_TEMP/h36-install/app/companion_h3_3/"
+          echo "H36_APP_DIRS=$RUNNER_TEMP/h36-install/app/companion_h3_3:$RUNNER_TEMP/h36-install/app/companion_h3_2" >> "$GITHUB_ENV"
+          echo "H36_PY=$py" >> "$GITHUB_ENV"
+          echo 'INSTALL_LAYOUT_LINUX=PASS; NATIVE_PACKAGE=NOT_RUN'
+      - name: Installed layout discovery and recovery, real mTLS, cheap process only
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP"
+          "$H36_PY" -I -B -c 'import os,runpy,sys;sys.path[:0]=os.environ["H36_APP_DIRS"].split(os.pathsep)+[sys.argv.pop(1)];runpy.run_path(sys.argv.pop(1),run_name="__main__")' "$GITHUB_WORKSPACE/tests" "$GITHUB_WORKSPACE/experiments/companion_h3_3/h3_6_gate.py"
