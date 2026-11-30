@@ -195,8 +195,21 @@ def file_identity(stream):
 
 
 def own_new(path):
-    """Assign owner to current SID for a newly created fixture entry only."""
+    """Normalize only a freshly generated fixture entry under a verified private parent.
+
+    Python's 0700 mkdir on Windows can set an explicit administrator ACE.
+    Never admit that ACE or normalize arbitrary selected originals.
+    """
     path=no_reparse(path)
+    verify_private(path.parent)
+    info=path.lstat()
+    if not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
+        raise OSError("unexpected generated fixture entry")
+    acl=win32security.ACL()
+    flags=(win32con.OBJECT_INHERIT_ACE|win32con.CONTAINER_INHERIT_ACE) if stat.S_ISDIR(info.st_mode) else 0
+    for sid in (current_sid(),win32security.ConvertStringSidToSid("S-1-5-18")):
+        acl.AddAccessAllowedAceEx(win32security.ACL_REVISION,flags,0x1F01FF,sid)
     win32security.SetNamedSecurityInfo(str(path),win32security.SE_FILE_OBJECT,
-        win32security.OWNER_SECURITY_INFORMATION,current_sid(),None,None,None)
+        win32security.OWNER_SECURITY_INFORMATION|win32security.DACL_SECURITY_INFORMATION|win32security.PROTECTED_DACL_SECURITY_INFORMATION,
+        current_sid(),None,acl,None)
     return verify_private(path)

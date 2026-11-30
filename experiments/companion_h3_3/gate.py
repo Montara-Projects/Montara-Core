@@ -189,10 +189,16 @@ def child(*args):
 
 
 def serve(root):
-    from montara_core.bootstrap.channel import create_channel_server
-    core=core_open(root)
-    server=create_channel_server(core,root/"server/device.crt",root/"server/device.key",
-                                 root/"ca.pem")
+    phase="core_open"
+    try:
+        from montara_core.bootstrap.channel import create_channel_server
+        core=core_open(root)
+        phase="tls_bind"
+        server=create_channel_server(core,root/"server/device.crt",root/"server/device.key",
+                                     root/"ca.pem")
+    except Exception as exc:
+        print("SERVER_START_FAILURE="+phase+":"+type(exc).__name__,flush=True)
+        return
     print(server.server_port,flush=True)
     try:
         server.serve_forever()
@@ -204,24 +210,23 @@ def start_server(root):
     server=subprocess.Popen(command("--serve",root),stdout=subprocess.PIPE,
                             stderr=subprocess.DEVNULL,text=True)
     try:
-        if os.name == "nt":
-            # select() cannot wait on an anonymous process pipe on Windows.
-            ready=queue.Queue(maxsize=1)
-            reader=threading.Thread(target=lambda:ready.put(server.stdout.readline()),daemon=True)
-            reader.start()
-            try:
-                line=ready.get(timeout=15)
-            except queue.Empty:
-                raise RuntimeError("server startup timeout") from None
-        else:
-            require(bool(select.select([server.stdout],[],[],15)[0]),"server startup timeout")
-            line=server.stdout.readline()
-        port=int(line.strip())
+        # Anonymous process pipes are not selectable on every platform.
+        # Bounded reader thread, explicit readiness, sanitized startup diagnosis.
+        ready=queue.Queue(maxsize=1)
+        reader=threading.Thread(target=lambda:ready.put(server.stdout.readline()),daemon=True)
+        reader.start()
+        try:
+            line=ready.get(timeout=35).strip()
+        except queue.Empty:
+            raise RuntimeError("server startup timeout") from None
+        if re.fullmatch(r"SERVER_START_FAILURE=(core_open|tls_bind):[A-Za-z_][A-Za-z0-9_]*",line):
+            raise RuntimeError(line)
+        require(line.isdecimal(),"server exited before readiness")
+        port=int(line)
         require(0<port<65536,"invalid server port")
         return server,port
     except BaseException:
-        server.terminate()
-        server.wait(timeout=10)
+        stop(server)
         raise
 
 
