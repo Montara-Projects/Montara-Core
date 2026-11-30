@@ -18,6 +18,7 @@ import multiprocessing
 import ssl
 import os
 import queue
+import re
 import select
 import socket
 import socketserver
@@ -33,9 +34,11 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import ExtendedKeyUsageOID
 
 from client import ChannelClient,ChannelError,ALL_CAPS,READ_CAPS,EXPORT_CAPS
+import gate
 from pairing import PairingClient,persist_scope,load_scope
 from local import Root,regular,hash_stream,require,Publication
-import gate
+require(Path(gate.__file__).resolve()==Path(__file__).resolve().with_name("gate.py"),
+        "wrong authenticated gate module")
 from test_companion_channel import make_ca,make_cert,name
 from test_oidc_http import TestIdP
 from montara_core.adapters.oidc import OIDCProvider
@@ -301,6 +304,10 @@ def run_device(*args,payload=None):
             print(line,flush=True)
     if result.returncode:
         safe=result.stderr.splitlines()[-1:] or ["child failure"]
+        for line in result.stderr.splitlines():
+            match=re.search(r\'File "[^"]*[/\\\\](h3_5_gate|gate|client|pairing|local)\\.py", line ([0-9]+)\',line)
+            if match:
+                print("CHILD_FRAME="+match[1]+":"+match[2],flush=True)
         print("CHILD_FAILURE="+safe[0].split(":",1)[0][:100],flush=True)
         raise RuntimeError("remote device process failed")
     return json.loads(result.stdout)

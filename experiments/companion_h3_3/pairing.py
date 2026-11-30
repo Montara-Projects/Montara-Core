@@ -17,7 +17,9 @@ import stat
 
 from client import (TLSMetadataTransport, ChannelClient, ChannelError, check,
                     exact_dict, sha_value, validate_scope, private_key, READ_CAPS)
-sys.path.insert(0,str(Path(__file__).resolve().parent.parent/"companion_h3_2"))
+_LOCAL_DIR=str(Path(__file__).resolve().parent.parent/"companion_h3_2")
+if _LOCAL_DIR not in sys.path:
+    sys.path.insert(1,_LOCAL_DIR)
 from local import Root, exclusive, regular, link_at, sync_dir, unlink_at
 from uuid import uuid4
 
