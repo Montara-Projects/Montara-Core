@@ -61,7 +61,7 @@ jobs:
         run: |
           python -m pip install setuptools==75.8.2 wheel==0.45.1
           mkdir -p "$RUNNER_TEMP/package-wheels" "$RUNNER_TEMP/package-out"
-          python -m pip wheel --no-build-isolation --no-deps --wheel-dir "$RUNNER_TEMP/package-wheels" client-source
+          python -m pip wheel --no-build-isolation --no-deps --wheel-dir "$RUNNER_TEMP/package-wheels" ./client-source
           python -m pip download --only-binary=:all: --dest "$RUNNER_TEMP/package-wheels" -r renderer/tests/requirements-core-fixture.txt
           if [ "$RUNNER_OS" = Windows ]; then
             python -m pip download --only-binary=:all: --dest "$RUNNER_TEMP/package-wheels" pywin32==311
