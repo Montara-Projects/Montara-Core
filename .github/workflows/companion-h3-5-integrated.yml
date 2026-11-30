@@ -1,0 +1,58 @@
+name: H3.5 private network authenticated AV gate
+on:
+  push:
+    branches: ['compi-001/h3-5-integrated']
+permissions:
+  contents: read
+jobs:
+  remote:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Montara-Projects/Montara
+          ref: 1fb15f87eb8df9e1ac08123fb7a8e79ffad1c24d
+          path: upstream-jm
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: amehcgracia-byte/zucker_videos
+          ref: 9af275b18535005e36bd289a68ceb4a1d2f6c506
+          path: upstream-engine
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install isolated pinned component runtime
+        shell: bash
+        run: |
+          if ! command -v ffmpeg || ! command -v ffprobe; then
+            sudo -n apt-get update
+            sudo -n apt-get install -y ffmpeg
+          fi
+          python -m pip install -r upstream-jm/tests/requirements-core-fixture.txt 'PyJWT[crypto]==2.15.1'
+          python -m pip wheel --no-deps --wheel-dir "$RUNNER_TEMP/wheels" .
+          python -m pip install --no-deps "$RUNNER_TEMP"/wheels/*.whl
+      - name: No AV preflight
+        shell: bash
+        run: |
+          node --check experiments/companion_h3_3/owner_pairing.js
+          cd "$RUNNER_TEMP"
+          python -I -m unittest discover -s "$GITHUB_WORKSPACE/experiments/companion_h3_3" -p 'test_*.py' -v
+          python -I -m unittest discover -s "$GITHUB_WORKSPACE/tests" -p test_companion_pairing.py -v
+      - name: Two isolated network namespaces and one AV gate
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP"
+          bash "$GITHUB_WORKSPACE/experiments/companion_h3_3/h3_5_lab.sh" "$(command -v python)" -I -c 'import runpy,sys;sys.path[:0]=sys.argv[1:4];del sys.argv[1:4];runpy.run_path(sys.argv.pop(1),run_name="__main__")' "$GITHUB_WORKSPACE/experiments/companion_h3_3" "$GITHUB_WORKSPACE/experiments/companion_h3_2" "$GITHUB_WORKSPACE/tests" "$GITHUB_WORKSPACE/experiments/companion_h3_3/h3_5_gate.py" "$GITHUB_WORKSPACE/upstream-jm" "$GITHUB_WORKSPACE/upstream-engine" "$RUNNER_TEMP/h35-result"
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: h3-5-remote-sanitized-report
+          path: ${{ runner.temp }}/h35-result/quality-report.json
+          retention-days: 7
+          if-no-files-found: error

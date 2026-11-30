@@ -29,15 +29,21 @@ class SQLiteChannelStore(SQLiteDatabase):
         return row[0]
 
     def enroll_channel(self, actor, project, device_id, origin, environment, fingerprint, expires):
+        if self._pairing_scope is not None:
+            raise ChannelDenied("pairing required")
         with self._connection() as db:
             db.execute("BEGIN IMMEDIATE")
-            if not db.execute("SELECT 1 FROM projects WHERE id=? AND owner_id=?",(project,actor)).fetchone():
-                raise ChannelDenied("project denied")
-            if db.execute("SELECT 1 FROM channel_devices WHERE id=?",(device_id,)).fetchone() or db.execute(
-                    "SELECT 1 FROM channel_credentials WHERE fingerprint=?",(fingerprint,)).fetchone():
-                raise ChannelDenied("credential or device already registered")
-            db.execute("INSERT INTO channel_devices VALUES (?,?,?,?,?,0)",(device_id,actor,project,origin,environment))
-            db.execute("INSERT INTO channel_credentials VALUES (?,?,?,0)",(fingerprint,device_id,expires))
+            self._enroll(db,actor,project,device_id,origin,environment,fingerprint,expires)
+
+    @staticmethod
+    def _enroll(db, actor, project, device_id, origin, environment, fingerprint, expires):
+        if not db.execute("SELECT 1 FROM projects WHERE id=? AND owner_id=?",(project,actor)).fetchone():
+            raise ChannelDenied("project denied")
+        if db.execute("SELECT 1 FROM channel_devices WHERE id=?",(device_id,)).fetchone() or db.execute(
+                "SELECT 1 FROM channel_credentials WHERE fingerprint=?",(fingerprint,)).fetchone():
+            raise ChannelDenied("credential or device already registered")
+        db.execute("INSERT INTO channel_devices VALUES (?,?,?,?,?,0)",(device_id,actor,project,origin,environment))
+        db.execute("INSERT INTO channel_credentials VALUES (?,?,?,0)",(fingerprint,device_id,expires))
 
     @staticmethod
     def _retire(db, device_id):
@@ -46,13 +52,18 @@ class SQLiteChannelStore(SQLiteDatabase):
                    "(SELECT attempt_id FROM channel_assignments WHERE device_id=?)",(device_id,))
 
     def rotate_channel(self, actor, device_id, fingerprint, expires):
+        if self._pairing_scope is not None:
+            raise ChannelDenied("pairing required")
         with self._connection() as db:
             db.execute("BEGIN IMMEDIATE")
-            self._device(db,actor,device_id)
-            if db.execute("SELECT 1 FROM channel_credentials WHERE fingerprint=?",(fingerprint,)).fetchone():
-                raise ChannelDenied("credential already registered")
-            self._retire(db,device_id)
-            db.execute("INSERT INTO channel_credentials VALUES (?,?,?,0)",(fingerprint,device_id,expires))
+            self._rotate(db,actor,device_id,fingerprint,expires)
+
+    def _rotate(self, db, actor, device_id, fingerprint, expires):
+        self._device(db,actor,device_id)
+        if db.execute("SELECT 1 FROM channel_credentials WHERE fingerprint=?",(fingerprint,)).fetchone():
+            raise ChannelDenied("credential already registered")
+        self._retire(db,device_id)
+        db.execute("INSERT INTO channel_credentials VALUES (?,?,?,0)",(fingerprint,device_id,expires))
 
     def revoke_channel(self, actor, device_id):
         with self._connection() as db:

@@ -43,6 +43,10 @@ def fingerprint(value):
 def validate_binding(actor, project, device_id, origin, environment):
     for value in (actor,project,device_id):
         validate_id(value)
+    validate_origin_environment(origin,environment)
+
+
+def validate_origin_environment(origin, environment):
     validate_key(environment)
     if not isinstance(origin,str) or len(origin)>256:
         raise InvalidValue("invalid origin")
