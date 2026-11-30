@@ -1,0 +1,37 @@
+name: WORK-004 joint focal gate (no AV)
+on:
+  push:
+    branches: ['compi-002/work004-joint']
+permissions:
+  contents: read
+jobs:
+  focused:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12.12'
+      - name: Verify exact candidate and donor blobs
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD^)" = "07c596b4948b5248a83b28814e1178a625cede9c"
+          test "$(git rev-parse HEAD^1^{tree})" = "b529cf5e5b6e3b630fff3f7104250a0cb0e4b516"
+          test "$(git rev-parse HEAD:experiments/companion_h3_3/lifecycle.py)" = "c26b2356442fd9597be0119597da6599587707b7"
+          test "$(git rev-parse HEAD:experiments/companion_h3_3/work004_timeout_gate.py)" = "4b994e723a41022fee292b641c30bf45f65c72df"
+          test "$(git rev-parse HEAD:src/montara_core/adapters/native_engine_process.py)" = "b33ec4e0b850c851868019ec76c91489935926b4"
+          test "$(git rev-parse HEAD:src/montara_core/adapters/zucker_engine.py)" = "c4337afc9e17a5cdf68d504502a82d07888b9bfb"
+          echo "EXACT_DONORS=PASS"
+      - name: Install exact Core in disposable test interpreter
+        shell: bash
+        run: |
+          python -m pip install . 'PyJWT[crypto]==2.15.1'
+      - name: Only real WORK-004 two-link gate
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP"
+          python -I -B -c 'import runpy,sys;sys.path[:0]=sys.argv[1:4];del sys.argv[1:4];runpy.run_path(sys.argv.pop(1),run_name="__main__")' "$GITHUB_WORKSPACE/experiments/companion_h3_3" "$GITHUB_WORKSPACE/experiments/companion_h3_2" "$GITHUB_WORKSPACE/tests" "$GITHUB_WORKSPACE/experiments/companion_h3_3/work004_timeout_gate.py"
