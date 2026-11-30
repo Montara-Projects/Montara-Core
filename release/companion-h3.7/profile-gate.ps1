@@ -99,6 +99,9 @@ foreach ($key in @('PYTHONHOME','PYTHONPATH','PYTHONUSERBASE','GIT_DIR','GIT_WOR
 $env:GIT_CONFIG_NOSYSTEM='1'; $env:GIT_CONFIG_GLOBAL='NUL'; $env:GIT_OPTIONAL_LOCKS='0'
 $env:GIT_CONFIG_COUNT='1'; $env:GIT_CONFIG_KEY_0='core.autocrlf'; $env:GIT_CONFIG_VALUE_0='false'
 $env:PIP_CONFIG_FILE='NUL'; $env:PIP_DISABLE_PIP_VERSION_CHECK='1'
-& $py -I -B (Join-Path $PSScriptRoot 'profile-gate.py') $root $Source $Renderer $Engine $git
+[string[]]$gateArgs = @('-I','-B',(Join-Path $PSScriptRoot 'profile-gate.py'),'prepare',$root,$Source,$Renderer,$Engine,$git)
+if ($gateArgs.Count -ne 9 -or @($gateArgs | Where-Object { [string]::IsNullOrWhiteSpace($_) }).Count -ne 0) { throw 'Invalid gate argument vector' }
+Write-Output 'GATE_LAUNCH=prepare; argc=6'
+& $py @gateArgs
 Need-Exit 'PROFILE_GATE'
 Write-Output 'PROFILE_GATE_RUNNER_COMPLETE'
