@@ -6,6 +6,7 @@ from uuid import uuid4
 from montara_core.adapters.sqlite_db import SQLiteDatabase
 from montara_core.domain.channel import ChannelDenied, ChannelReplay, MAX_NONCES, NONCE_WINDOW, fingerprint
 from montara_core.domain.jobs import AttemptRef, TransitionError, JobState
+from montara_core.adapters.sqlite_jobs import SQLiteJobStore
 from montara_core.domain.projects import InvalidValue, validate_id
 from montara_core.domain.pilot import MAX_FILE_BYTES, MAX_INPUT_BYTES, validate_pilot_recipe
 from montara_core.domain.execution import Shot
@@ -140,5 +141,16 @@ class SQLiteLifecycleStore(SQLiteDatabase):
             return asdict(MediaService(self).save_recipe(actor,body["project_id"],body["expected_revision"],body["master"],shots))
         if operation=="create-job":
             return asdict(CompanionService(self).create_job(actor,body["project_id"],body["key"],body["recipe_id"]))
+        validate_id(body["job_id"])
         ref=CompanionService(self).claim(actor,body["job_id"])
+        if ref is None:
+            # An ACK lost after claim is not permission to start a new attempt.
+            with self._connection() as db:
+                db.execute("BEGIN")
+                job=SQLiteJobStore._read(db,body["job_id"],actor)
+                if job.state==JobState.RUNNING and db.execute(
+                    "SELECT 1 FROM companion_tasks WHERE task_id=?",(job.task_id,)).fetchone():
+                    ref=AttemptRef(job.id,job.attempt_id,job.generation,job.task_id)
+                    if SQLiteJobStore._exact_attempt(db,job,ref)!="running":
+                        raise TransitionError("inconsistent attempt")
         return asdict(ref) if ref is not None else None

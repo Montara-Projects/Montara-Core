@@ -8,8 +8,9 @@ from montara_core.domain.channel import ChannelDenied, ChannelReplay
 
 
 class SQLitePairingStore(SQLiteDatabase):
-    @staticmethod
-    def _pending(db,code_hash):
+    def _pending(self,db,code_hash):
+        if self._lifecycle_enabled:
+            self._advance_lifecycle_clock(db)
         fields=("fingerprint","expires","owner_id","session_hash","project_id","device_id",
                 "previous_fingerprint","confirmation_hash","confirm_nonce","start_nonce")
         row=db.execute("SELECT "+",".join(fields)+" FROM pairing_requests WHERE code_hash=?",(code_hash,)).fetchone()
@@ -36,6 +37,7 @@ class SQLitePairingStore(SQLiteDatabase):
             self._nonce_unused(db,cert,nonce)
             now=int(time.time())
             if self._lifecycle_enabled:
+                now=self._advance_lifecycle_clock(db)
                 self._collect_pairing(db,now)
                 if db.execute("SELECT count(*) FROM pairing_nonce_history WHERE fingerprint=?",(cert,)).fetchone()[0]>=PAIR_CAPACITY:
                     raise ChannelDenied("certificate pairing capacity")

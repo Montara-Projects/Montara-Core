@@ -46,9 +46,14 @@ class SQLiteChannelStore(SQLiteDatabase):
         db.execute("INSERT INTO channel_devices VALUES (?,?,?,?,?,0)",(device_id,actor,project,origin,environment))
         db.execute("INSERT INTO channel_credentials VALUES (?,?,?,0)",(fingerprint,device_id,expires))
 
-    @staticmethod
-    def _retire(db, device_id):
+    def _retire(self,db, device_id):
         db.execute("UPDATE channel_credentials SET revoked=1 WHERE device_id=?",(device_id,))
+        if self._lifecycle_enabled:
+            # Fingerprints remain permanently retired in registry; replay rows
+            # for these credentials can no longer authorize any request.
+            for table in ("channel_nonces","lifecycle_nonces"):
+                db.execute("DELETE FROM "+table+" WHERE fingerprint IN "
+                           "(SELECT fingerprint FROM channel_credentials WHERE device_id=? AND revoked=1)",(device_id,))
         db.execute("DELETE FROM companion_grants WHERE attempt_id IN "
                    "(SELECT attempt_id FROM channel_assignments WHERE device_id=?)",(device_id,))
 

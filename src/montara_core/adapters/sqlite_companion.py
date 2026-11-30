@@ -107,9 +107,6 @@ class SQLiteCompanionStore(SQLiteDatabase):
             if operation == "execute":
                 if job.state != JobState.RUNNING:
                     raise TransitionError("execution no longer authorized")
-                validate_pilot_snapshot(document)
-                if document["stage_semantics"]["id"] != PROFILE:
-                    raise TransitionError("unsupported snapshot profile")
                 envelope = self._seal_delivery(db,job,document,ref,scope,request_id,row)
             elif operation == "receipt":
                 if job.state != JobState.SUCCEEDED or row is None or row[2] is None:
