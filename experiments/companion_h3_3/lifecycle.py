@@ -399,7 +399,7 @@ def run_once(client,state,execute):
 
 
 def poll_delay(failures=0,rng=random.uniform):
-    return min(60,10*2**min(max(failures,0),3))*rng(.75,1.25) if failures else rng(5,15)
+    return min(60,10*2**min(max(failures,0),3)*rng(.75,1.25)) if failures else rng(5,15)
 
 
 def main():

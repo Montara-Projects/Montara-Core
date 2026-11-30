@@ -318,6 +318,9 @@ class LifecycleClient(ChannelClient):
         if operation!="hello":
             check(LIFECYCLE in self.negotiated,"lifecycle not negotiated")
             caps=list(payload.get("capabilities",[]))
+            if operation in {"discover","status","register-original"}:
+                caps=list(EXPORT_CAPS if operation!="register-original" else ("relink.sha256.v1",))
+            check(set(caps).issubset(self.negotiated),"operation capability not negotiated")
             if LIFECYCLE not in caps:
                 caps.append(LIFECYCLE)
             payload={**payload,"capabilities":caps,"issued_at":int(time.time()),"protocol":1}

@@ -212,7 +212,7 @@ class Tests(unittest.TestCase):
             self.assertIn(LIFECYCLE,client.negotiated)
         with patch.object(TLSMetadataTransport,"_exchange",return_value={"assignments":[self.assignment]}) as x:
             self.assertEqual(client.discover(),[self.assignment])
-            self.assertEqual(x.call_args.args[1]["capabilities"],[LIFECYCLE])
+            self.assertEqual(set(x.call_args.args[1]["capabilities"]),{"export.stage-engineering-v0","relink.sha256.v1",LIFECYCLE})
         with patch.object(TLSMetadataTransport,"_exchange",return_value={"assignments":[self.assignment,self.assignment]}):
             with self.assertRaises(ChannelError):
                 client.discover()
