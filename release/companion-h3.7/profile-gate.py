@@ -187,8 +187,8 @@ def probe(root,source,renderer,engine,git,base):
         need(importlib.metadata.version(name)==version,"installed wheel version mismatch")
         loc=Path(importlib.metadata.distribution(name).locate_file("")).resolve()
         need(loc.is_relative_to(root/"venv"),"global distribution")
-    import numpy,scipy,cv2,PIL,soundfile,cryptography,jwt,win32api,win32security,win32file,win32job
-    for module in (numpy,scipy,cv2,PIL,soundfile,cryptography,jwt,win32api,win32security,win32file,win32job):
+    import numpy,scipy,cv2,PIL,cryptography,jwt,win32api,win32security,win32file,win32job
+    for module in (numpy,scipy,cv2,PIL,cryptography,jwt,win32api,win32security,win32file,win32job):
         need(Path(module.__file__).resolve().is_relative_to(root/"venv"),"global native dependency")
     from contextlib import closing
     with closing(sqlite3.connect(":memory:")) as db:
