@@ -214,6 +214,7 @@ def recover(client,state,record):
             (env["scope"],record["request_id"],record["envelope_sha256"]),"intent mismatch")
     workspace=state.work.path/ref["id"]
     status=client.status(ref)
+    require(status["ref"]==ref and status["request_id"]==record["request_id"],"status identity mismatch")
     if status["state"]=="running":
         require(same_running(record,status),"assignment changed")
         pub._candidate(workspace,intent["manifest"]["candidate"])
@@ -418,6 +419,7 @@ def main():
     dest=sub.add_parser("destination")
     dest.add_argument("path",type=Path)
     sub.add_parser("discover")
+    sub.add_parser("wait")
     run=sub.add_parser("run-once")
     run.add_argument("--renderer",required=True,type=Path)
     run.add_argument("--engine",required=True,type=Path)
@@ -440,14 +442,33 @@ def main():
         state.destination(args.path,True)
         return
     client=LifecycleClient(args.host,args.port,args.ca,credential.path/"device.crt",
-                           credential.path/"device.key",scope,remote_lab=args.remote_lab)
+                           credential.path/"device.key",scope,remote_lab=args.remote_lab,timeout=5)
     client.hello()
     if args.command=="register":
         print(canonical_json(state.register(client,args.selection_id)))
-    elif args.command=="discover":
-        for assignment in client.discover():
-            record=state.attempt(assignment)
-            print(record["ref"]["id"])
+    elif args.command in {"discover","wait"}:
+        failures=0
+        while True:
+            try:
+                assignments=client.discover()
+                failures=0
+            except ChannelRejected as exc:
+                if exc.status in {400,401,403,409} or args.command=="discover":
+                    raise
+                assignments=[]
+                failures+=1
+            except ChannelError:
+                if args.command=="discover":
+                    raise
+                assignments=[]
+                failures+=1
+            with installation_lock(state.install):
+                for assignment in assignments:
+                    record=state.attempt(assignment)
+                    print(record["ref"]["id"])
+            if assignments or args.command=="discover" or failures>=5:
+                break
+            time.sleep(poll_delay(failures))
     elif args.command=="recover":
         with installation_lock(state.install):
             record=read(state.attempts,name(args.attempt)+".json")
