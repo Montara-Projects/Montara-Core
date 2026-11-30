@@ -14,7 +14,8 @@ import sys
 import tempfile
 import wave
 from montara_core.adapters.native_engine_process import (
-    NativeStopped, NativeStopUnconfirmed, check_stop, native_env, plain_path, run_native,
+    NativeStopped, NativeStopUnconfirmed, NativeTimeoutDrained,
+    check_stop, native_env, plain_path, run_native,
 )
 from typing import TYPE_CHECKING
 
@@ -34,6 +35,10 @@ class EngineStopped(EngineExecutionError):
     """Local stop observed and owned audiovisual processes stopped."""
 
 
+class EngineTimeoutDrained(EngineStopped):
+    """Renderer deadline expired; owned processes confirmed stopped."""
+
+
 class EngineStopUnconfirmed(EngineExecutionError):
     """Do not release workspace/reservation until termination is established."""
 
@@ -47,6 +52,17 @@ def _observe_stop():
     scope = _stop_scope.get()
     if scope is not None:
         check_stop(scope[0])
+
+
+def _run_renderer_supervised(argv, *, cwd, env, log, timeout, stop_requested=None):
+    """Translate only the supervised renderer deadline into a drained outcome."""
+    try:
+        return run_native(argv, cwd=cwd, env=env, log=log, timeout=timeout,
+                          stop_requested=stop_requested)
+    except NativeTimeoutDrained as exc:
+        raise EngineTimeoutDrained("Engine timeout; renderer drained") from exc
+    except subprocess.TimeoutExpired:
+        raise EngineExecutionError("Engine timeout") from None
 
 
 def _media_capture(argv, *, timeout, text=False, cwd=None, env=None):
@@ -435,20 +451,16 @@ class ZuckerEngineAdapter:
                     bootstrap = ("import runpy,sys; engine,runner,request=sys.argv[1:]; "
                                  "sys.path[:0]=[engine,str(__import__('pathlib').Path(runner).parent)]; "
                                  "sys.argv=[runner,request]; runpy.run_path(runner,run_name='__main__')")
-                    try:
-                        code = run_native([sys.executable, '-I', '-B', '-X', 'utf8', '-c', bootstrap,
-                                           str(self.engine_root), str(layout / 'local_video.py'), str(manifest)],
-                                          cwd=root, env=env, log=log, timeout=self.timeout,
-                                          stop_requested=_stop_scope.get()[0] if _stop_scope.get() else None)
-                    except subprocess.TimeoutExpired:
-                        raise EngineExecutionError("Engine timeout") from None
+                    code = _run_renderer_supervised(
+                        [sys.executable, '-I', '-B', '-X', 'utf8', '-c', bootstrap,
+                         str(self.engine_root), str(layout / 'local_video.py'), str(manifest)],
+                        cwd=root, env=env, log=log, timeout=self.timeout,
+                        stop_requested=_stop_scope.get()[0] if _stop_scope.get() else None)
                 elif _stop_scope.get() is not None:
-                    try:
-                        code = run_native([sys.executable, str(layout / "local_video.py"), str(manifest)],
-                                          cwd=root, env=env, log=log, timeout=self.timeout,
-                                          stop_requested=_stop_scope.get()[0])
-                    except subprocess.TimeoutExpired:
-                        raise EngineExecutionError("Engine timeout") from None
+                    code = _run_renderer_supervised(
+                        [sys.executable, str(layout / "local_video.py"), str(manifest)],
+                        cwd=root, env=env, log=log, timeout=self.timeout,
+                        stop_requested=_stop_scope.get()[0])
                 else:
                     process = subprocess.Popen([sys.executable, str(layout / "local_video.py"),
                         str(manifest)], cwd=root, env=env, stdout=log, stderr=subprocess.STDOUT,

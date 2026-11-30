@@ -47,6 +47,10 @@ class NativeStopped(RuntimeError):
     """Stop observed; no live process remains in the supervised tree."""
 
 
+class NativeTimeoutDrained(subprocess.TimeoutExpired):
+    """Supervised command deadline expired and its owned tree is drained."""
+
+
 class NativeStopUnconfirmed(RuntimeError):
     """Cannot establish termination; preserve workspace and reservation."""
 
@@ -92,7 +96,8 @@ def run_native(argv, *, cwd, env, log, timeout, stop_requested=None, stderr=None
     """Supervise a trusted command. Callback must be local and nonblocking.
 
     No network calls, retry, or claim/receipt logic here. Normal return and
-    NativeStopped require no live members of the owned job/group.
+    NativeStopped and NativeTimeoutDrained require no live members of the
+    owned job/group. Other TimeoutExpired exceptions do not prove this.
     """
     check_stop(stop_requested)
     if sys.platform == "win32":
@@ -102,12 +107,14 @@ def run_native(argv, *, cwd, env, log, timeout, stop_requested=None, stderr=None
     proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                             stdout=log, stderr=stderr if stderr is not None else subprocess.STDOUT,
                             start_new_session=True)
+    deadline_expired = False
     try:
         deadline = time.monotonic() + timeout
         while True:
             check_stop(stop_requested)
             remaining = deadline - time.monotonic()
             if remaining <= 0:
+                deadline_expired = True
                 raise subprocess.TimeoutExpired(argv, timeout)
             try:
                 code = proc.wait(timeout=min(.2, remaining))
@@ -130,6 +137,9 @@ def run_native(argv, *, cwd, env, log, timeout, stop_requested=None, stderr=None
                 raise OSError("Renderer process group did not drain")
         except Exception as exc:
             raise NativeStopUnconfirmed("Cannot confirm process group stopped") from exc
+        if deadline_expired:
+            # Do not expose private argv in the public exception chain.
+            raise NativeTimeoutDrained("supervised command", timeout) from None
         raise
 
 
@@ -208,6 +218,7 @@ def _windows_job(argv, cwd, env, log, timeout, stop_requested, stderr):
     assigned = False
     attrs = None
     initialized = False
+    deadline_expired = False
     try:
         limits = Extended()
         limits.BasicLimitInformation.LimitFlags = 0x2000  # KILL_ON_JOB_CLOSE
@@ -251,6 +262,7 @@ def _windows_job(argv, cwd, env, log, timeout, stop_requested, stderr):
             check_stop(stop_requested)
             remaining = deadline - time.monotonic()
             if remaining <= 0:
+                deadline_expired = True
                 raise subprocess.TimeoutExpired(argv, timeout)
             result = wait(pi.hProcess, max(1, min(200, int(remaining * 1000))))
             if result == 258:
@@ -295,6 +307,8 @@ def _windows_job(argv, cwd, env, log, timeout, stop_requested, stderr):
                 check(wait(pi.hProcess, 10000) == 0)
             except Exception as exc:
                 raise NativeStopUnconfirmed("Cannot confirm Windows job stopped") from exc
+            if assigned and deadline_expired:
+                raise NativeTimeoutDrained("supervised command", timeout) from None
         raise
     finally:
         if initialized:

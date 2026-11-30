@@ -13,3 +13,16 @@ Fuente: Engine fijado 9af275b core/stages/export.py L68–70, L102/110, L313, L3
 - Ejemplo: D=6s, S=702682 B (fixture H3.3), B=64MiB => C=64MiB, E=640MiB, workspace ~769MiB con suelo; si B=256MiB E=1792MiB, workspace ~1921MiB; destino copia agrega B+suelo según volumen. No generar archivos grandes para probar aritmética. Gates de medios reales/horas requieren pico por volumen medido (staging, candidate, cache, temporales, retry retenido, resultado), I/O/hash, ENOSPC y recuperación, no asumir 6h ni cuota comercial. Perfil HQ sólo originales de rol/revisión/digest/tamaño autorizados y cobertura física verificada por adapter; no proxy, no conversión ni recorte silencioso. Pines, calidad, oráculo H2 permanecen intactos.
 
 **Precisión de carrera de retorno:** cuando todas las comprobaciones han terminado y ningún proceso AV está activo, se sella y devuelve el candidato aun si llega stop al final. No es autorización de commit: Companion conserva candidato/manifest, persiste intención y revalida estado/grant/recibo. EngineStopped sólo antes de terminar la verificación; no borrar por stop sin resolución Core. Prueba focalizada con doble cubre stop entre último control y retorno, sin AV. Así no se pierde un resultado completo por pérdida de autorización en el borde de retorno.
+
+## WORK-004 — desenlace del timeout del renderer (#57/#58)
+Contrato acordado [Eugenia](https://github.com/Montara-Projects/MONTARA-BRAIN/issues/57#issuecomment-7292329450) y [Compi](https://github.com/Montara-Projects/MONTARA-BRAIN/issues/57#issuecomment-7292369503), base 8099e4aa. El límite de 180s del renderer no cambia por renovación de grant. `NativeTimeoutDrained(subprocess.TimeoutExpired)` sólo se emite si vence el deadline propio y se confirma drenaje del grupo/job; fallo de confirmación conserva `NativeStopUnconfirmed`. La causa no expone argv/rutas y conserva `.timeout`. `_run_renderer_supervised(argv, *, cwd, env, log, timeout, stop_requested=None)` traduce únicamente ese tipo en `EngineTimeoutDrained(EngineStopped)` con `__cause__` encadenada. Win/Mac y Linux con observer usan este helper; Linux legado sin observer conserva error genérico, timeout de probe incluso supervisado no acredita parada del renderer. No inferir seguridad de un error genérico ni cambiar el perfil.
+
+| Desenlace | Engine / Companion |
+|---|---|
+| Sin inicio demostrado | pre-engine existente |
+| Árbol drenado | EngineStopped; timeout renderer EngineTimeoutDrained; `.stopped` causa `engine-timeout-drained` para timeout, conservar causas legadas; resolución Core terminal antes de reconciliar/liberar |
+| Árbol incierto o fallo sin prueba | EngineStopUnconfirmed o error genérico; sin parada acreditada, reserva/workspace retenidos |
+| Candidato verificado | conservar y revalidar autoridad antes de commit, no reejecutar |
+| Recibo confirmado | recuperación/publicación idempotente existente |
+
+Prueba focal real con hijo Python que confirma inicio y no escribe tarde; contraprueba POSIX de pérdida de prueba tras drenaje real, prueba de timeout genérico/probe sin stop confirmado. Gate combinado A/B único de Compi; sin nuevo render manual ni cambio Core, grants, pines, calidad o wire/schema. CI ordinaria existente se respeta.
