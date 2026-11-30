@@ -186,6 +186,7 @@ def create_authenticated_server(port, origin, core, auth, *, pilot=False):
                     current = auth.session(self._cookie(SESSION))
                     if current != session:
                         raise SessionChanged()
+                    auth.allow_mutation(actor)
                     operation = path.removeprefix("/api/companion/")
                     return self._json(200,pairing.browser_request(session,operation,self._mutation_body))
                 # No H2 media, path, artifact or job mutations on this surface.
