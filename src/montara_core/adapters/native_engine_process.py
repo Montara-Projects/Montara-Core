@@ -1,0 +1,216 @@
+"""Native supervision for the pinned renderer, not a renderer or a sandbox."""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import signal
+import stat
+import subprocess
+import sys
+import time
+
+
+def plain_path(path):
+    """Reject symlinks and Windows reparse points, including ancestors."""
+    path = Path(path)
+    if not path.is_absolute():
+        return False
+    for part in (path, *path.parents):
+        info = part.lstat()
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+            return False
+    return True
+
+
+def native_env(home, temp):
+    """Only trusted runtime PATH and OS essentials; no V1 user state."""
+    env = {"PATH": os.environ.get("PATH", ""), "HOME": str(home),
+           "XDG_CONFIG_HOME": str(home / ".config"), "XDG_CACHE_HOME": str(home / ".cache"),
+           "TMPDIR": str(temp), "TMP": str(temp), "TEMP": str(temp),
+           "PYTHONDONTWRITEBYTECODE": "1", "PYTHONUTF8": "1",
+           "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1",
+           "ZUCKER_NO_PROBE_STORE": "1", "LANG": "C.UTF-8"}
+    if sys.platform == "win32":
+        for name in ("SystemRoot", "WINDIR", "ComSpec", "PATHEXT"):
+            if name in os.environ:
+                env[name] = os.environ[name]
+        if not env.get("SystemRoot"):
+            raise OSError("Windows runtime requires SystemRoot")
+        for name, path in (("USERPROFILE", home), ("APPDATA", home / "Roaming"),
+                           ("LOCALAPPDATA", home / "Local")):
+            path.mkdir(exist_ok=True)
+            env[name] = str(path)
+    return env
+
+
+def run_native(argv, *, cwd, env, log, timeout):
+    if sys.platform == "win32":
+        return _windows_job(argv, cwd, env, log, timeout)
+    if sys.platform != "darwin":
+        raise OSError("Unsupported native platform")
+    with subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                          stdout=log, stderr=subprocess.STDOUT, start_new_session=True) as proc:
+        try:
+            code = proc.wait(timeout=timeout)
+        except BaseException:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.wait(timeout=10)
+            raise
+        # An exited runner must not leave its group writing a candidate.
+        try:
+            os.killpg(proc.pid, 0)
+        except ProcessLookupError:
+            return code
+        os.killpg(proc.pid, signal.SIGKILL)
+        raise OSError("Renderer left descendants in its process group")
+
+
+def _windows_job(argv, cwd, env, log, timeout):
+    """Create suspended, assign a non-breakaway Job Object, then resume.
+
+    An explicit inherited-handle list carries only NUL and the private log.
+    No race with the venv redirector or early FFmpeg child. Fail closed if
+    the host's enclosing job prevents nested assignment.
+    """
+    import ctypes as ct
+    from ctypes import wintypes as w
+    import msvcrt
+
+    k = ct.WinDLL("kernel32", use_last_error=True)
+    size_t = ct.c_size_t
+    class Basic(ct.Structure):
+        _fields_ = [("PerProcessUserTimeLimit", ct.c_int64), ("PerJobUserTimeLimit", ct.c_int64),
+                    ("LimitFlags", w.DWORD), ("MinimumWorkingSetSize", size_t),
+                    ("MaximumWorkingSetSize", size_t), ("ActiveProcessLimit", w.DWORD),
+                    ("Affinity", size_t), ("PriorityClass", w.DWORD), ("SchedulingClass", w.DWORD)]
+    class Io(ct.Structure):
+        _fields_ = [(name, ct.c_uint64) for name in
+                    ("ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
+                     "ReadTransferCount", "WriteTransferCount", "OtherTransferCount")]
+    class Extended(ct.Structure):
+        _fields_ = [("BasicLimitInformation", Basic), ("IoInfo", Io),
+                    ("ProcessMemoryLimit", size_t), ("JobMemoryLimit", size_t),
+                    ("PeakProcessMemoryUsed", size_t), ("PeakJobMemoryUsed", size_t)]
+    class Accounting(ct.Structure):
+        _fields_ = [(name, ct.c_int64) for name in ("TotalUserTime", "TotalKernelTime",
+                    "ThisPeriodTotalUserTime", "ThisPeriodTotalKernelTime")] + [
+                    (name, w.DWORD) for name in ("TotalPageFaultCount", "TotalProcesses",
+                                                "ActiveProcesses", "TotalTerminatedProcesses")]
+    class Startup(ct.Structure):
+        _fields_ = [("cb", w.DWORD), ("lpReserved", w.LPWSTR), ("lpDesktop", w.LPWSTR),
+                    ("lpTitle", w.LPWSTR)] + [(name, w.DWORD) for name in
+                    ("dwX", "dwY", "dwXSize", "dwYSize", "dwXCountChars", "dwYCountChars",
+                     "dwFillAttribute", "dwFlags")] + [("wShowWindow", w.WORD),
+                    ("cbReserved2", w.WORD), ("lpReserved2", ct.POINTER(ct.c_byte)),
+                    ("hStdInput", w.HANDLE), ("hStdOutput", w.HANDLE), ("hStdError", w.HANDLE)]
+    class StartupEx(ct.Structure):
+        _fields_ = [("StartupInfo", Startup), ("lpAttributeList", ct.c_void_p)]
+    class ProcessInfo(ct.Structure):
+        _fields_ = [("hProcess", w.HANDLE), ("hThread", w.HANDLE),
+                    ("dwProcessId", w.DWORD), ("dwThreadId", w.DWORD)]
+
+    def bind(name, result, args):
+        f = getattr(k, name)
+        f.restype, f.argtypes = result, args
+        return f
+    H, D, B, P = w.HANDLE, w.DWORD, w.BOOL, ct.c_void_p
+    create_job = bind("CreateJobObjectW", H, [P, w.LPCWSTR])
+    set_job = bind("SetInformationJobObject", B, [H, D, P, D])
+    query_job = bind("QueryInformationJobObject", B, [H, D, P, D, P])
+    assign = bind("AssignProcessToJobObject", B, [H, H])
+    terminate_job = bind("TerminateJobObject", B, [H, D])
+    close = bind("CloseHandle", B, [H])
+    terminate = bind("TerminateProcess", B, [H, D])
+    wait = bind("WaitForSingleObject", D, [H, D])
+    resume = bind("ResumeThread", D, [H])
+    exit_code = bind("GetExitCodeProcess", B, [H, ct.POINTER(D)])
+    init_attrs = bind("InitializeProcThreadAttributeList", B, [P, D, D, ct.POINTER(size_t)])
+    update_attrs = bind("UpdateProcThreadAttribute", B, [P, D, size_t, P, size_t, P, P])
+    delete_attrs = bind("DeleteProcThreadAttributeList", None, [P])
+    create = bind("CreateProcessW", B, [w.LPCWSTR, w.LPWSTR, P, P, B, D, P,
+                    w.LPCWSTR, ct.POINTER(StartupEx), ct.POINTER(ProcessInfo)])
+
+    def check(ok):
+        if not ok:
+            raise ct.WinError(ct.get_last_error())
+
+    job = create_job(None, None)
+    check(job)
+    pi = ProcessInfo()
+    assigned = False
+    attrs = None
+    initialized = False
+    try:
+        limits = Extended()
+        limits.BasicLimitInformation.LimitFlags = 0x2000  # KILL_ON_JOB_CLOSE
+        check(set_job(job, 9, ct.byref(limits), ct.sizeof(limits)))
+        with open(os.devnull, "rb") as null:
+            # Duplicate descriptors so the original log stays non-inheritable.
+            input_fd, output_fd = os.dup(null.fileno()), os.dup(log.fileno())
+            try:
+                os.set_inheritable(input_fd, True)
+                os.set_inheritable(output_fd, True)
+                handles = (H * 2)(msvcrt.get_osfhandle(input_fd), msvcrt.get_osfhandle(output_fd))
+                length = size_t()
+                init_attrs(None, 1, 0, ct.byref(length))
+                attrs = ct.create_string_buffer(length.value)
+                check(init_attrs(attrs, 1, 0, ct.byref(length)))
+                initialized = True
+                check(update_attrs(attrs, 0, 0x20002, ct.byref(handles), ct.sizeof(handles), None, None))
+                startup = StartupEx()
+                startup.StartupInfo.cb = ct.sizeof(startup)
+                startup.StartupInfo.dwFlags = 0x100  # STARTF_USESTDHANDLES
+                startup.StartupInfo.hStdInput = handles[0]
+                startup.StartupInfo.hStdOutput = startup.StartupInfo.hStdError = handles[1]
+                startup.lpAttributeList = ct.cast(attrs, P)
+                cmd = ct.create_unicode_buffer(subprocess.list2cmdline([str(x) for x in argv]))
+                env_block = ct.create_unicode_buffer("\0".join(f"{a}={b}" for a,b in sorted(env.items(), key=lambda x:x[0].upper())) + "\0\0")
+                # SUSPENDED | UNICODE_ENVIRONMENT | NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT
+                check(create(str(argv[0]), cmd, None, None, True, 0x08080404,
+                             env_block, str(cwd), ct.byref(startup), ct.byref(pi)))
+            finally:
+                os.close(input_fd)
+                os.close(output_fd)
+        check(assign(job, pi.hProcess))
+        assigned = True
+        check(resume(pi.hThread) != 0xffffffff)
+        result = wait(pi.hProcess, min(0xfffffffe, max(1, int(timeout * 1000))))
+        if result == 258:
+            raise subprocess.TimeoutExpired(argv, timeout)
+        check(result == 0)
+        code = D()
+        check(exit_code(pi.hProcess, ct.byref(code)))
+        accounting = Accounting()
+        check(query_job(job, 1, ct.byref(accounting), ct.sizeof(accounting), None))
+        if accounting.ActiveProcesses:
+            raise OSError("Renderer left active descendants")
+        return code.value
+    except BaseException:
+        if pi.hProcess:
+            if assigned:
+                check(terminate_job(job, 1))
+                # Termination of a job is asynchronous; wait for all members.
+                deadline = time.monotonic() + 10
+                accounting = Accounting()
+                while True:
+                    check(query_job(job, 1, ct.byref(accounting), ct.sizeof(accounting), None))
+                    if not accounting.ActiveProcesses:
+                        break
+                    if time.monotonic() >= deadline:
+                        raise OSError("Renderer job did not drain")
+                    time.sleep(.05)
+            else:
+                check(terminate(pi.hProcess, 1))
+            check(wait(pi.hProcess, 10000) == 0)
+        raise
+    finally:
+        if initialized:
+            delete_attrs(attrs)
+        if pi.hThread:
+            close(pi.hThread)
+        if pi.hProcess:
+            close(pi.hProcess)
+        close(job)

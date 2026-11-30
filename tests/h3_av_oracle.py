@@ -6,7 +6,10 @@ from fractions import Fraction
 import importlib.util
 import json
 from pathlib import Path
-import resource
+try:
+    import resource
+except ImportError:  # Windows has no resource module
+    resource = None
 import sys
 from time import perf_counter
 from unittest.mock import patch
@@ -110,9 +113,15 @@ def execute_measured(adapter, spec):
                "export_phases_sec": {k: v for k, v in perf["phases"].items() if type(v) in (int, float)},
                "segment_workers": perf["segment_workers"],
                "stream_copy_count": perf["stream_copy_count"],
-               "self_maxrss_kib_since_process_start": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
-               "reaped_child_maxrss_kib_since_process_start": resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss,
-               "scope": "serial Linux gate; RSS high-water, not concurrent aggregate or per-stage peak"}
+               "scope": "serial QA gate; RSS high-water, not concurrent aggregate or per-stage peak"}
+    if resource is not None:
+        divisor = 1024 if sys.platform == "darwin" else 1
+        metrics.update(self_maxrss_kib_since_process_start=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / divisor,
+                       reaped_child_maxrss_kib_since_process_start=resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / divisor,
+                       rss_status="MEASURED")
+    else:
+        metrics.update(self_maxrss_kib_since_process_start=None, reaped_child_maxrss_kib_since_process_start=None,
+                       rss_status="NOT MEASURED")
     return candidate, metrics
 
 
