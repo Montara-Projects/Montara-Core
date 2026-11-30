@@ -51,12 +51,13 @@ $sDir=Join-Path $root 'from-7z'
 [void][IO.Directory]::CreateDirectory($sDir)
 # Only members named by the authenticated release, no general extraction.
 $prefix='ffmpeg-9.1-essentials_build/'
+Add-Type -AssemblyName System.IO.Compression.FileSystem
 $z=[IO.Compression.ZipFile]::OpenRead($zipPath)
 try {
     if ($z.Entries.Count -gt 30000) { throw 'ZIP member count' }
     $all=@($z.Entries | ForEach-Object {$_.FullName})
     if (@($all | Sort-Object -Unique).Count -ne $all.Count) { throw 'Duplicate ZIP path' }
-    $members=@($prefix+'bin/ffmpeg.exe',$prefix+'bin/ffprobe.exe')
+    $members=@(($prefix+'bin/ffmpeg.exe'),($prefix+'bin/ffprobe.exe'))
     $licenses=@($all | Where-Object { $_ -cmatch '^ffmpeg-9\.1-essentials_build/(LICENSE|LICENSE\.txt|COPYING|COPYING\.txt)$' })
     if ($licenses.Count -lt 1 -or $licenses.Count -gt 4) { throw 'Release license member absent/ambiguous' }
     $members+= $licenses
