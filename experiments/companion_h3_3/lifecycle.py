@@ -7,6 +7,7 @@ import argparse
 from contextlib import contextmanager
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import random
@@ -221,6 +222,8 @@ def recover(client,state,record):
     require((intent["scope"],intent["request_id"],intent["envelope_sha256"])==
             (env["scope"],record["request_id"],record["envelope_sha256"]),"intent mismatch")
     workspace=state.work.path/ref["id"]
+    reservation=read(state.reservations,ref["id"]+".json")
+    require(within_budget(state,ref["id"],reservation["bytes"]),"insufficient recovery headroom")
     status=client.status(ref)
     require(status["ref"]==ref and status["request_id"]==record["request_id"],"status identity mismatch")
     if status["state"]=="running":
@@ -307,10 +310,44 @@ def release(state,record,reason):
     write(state.reservations,ref+".released",{"reason":reason})
 
 
+MIB=1024*1024
+FREE_FLOOR=128*MIB
+
+
 def budget_for(envelope):
-    # Conservative laboratory admission only; no claim of upper bound on
-    # renderer scratch space. Replace with coordinated profile estimate.
-    return sum(s["size_bytes"] for s in envelope["sources"])+4*envelope["max_candidate_bytes"]+512*1024*1024
+    """Eugenia #54 policy, not a measured physical upper bound."""
+    inputs=envelope["sources"]
+    require(len({x["representation_id"] for x in inputs})==len(inputs),"duplicate inputs")
+    staged=sum(s["size_bytes"] for s in inputs)
+    seconds=sum(s["end_ms"]-s["start_ms"] for s in envelope["snapshot"]["shots"])/1000
+    candidate=max(envelope["max_candidate_bytes"],math.ceil((seconds+20.2)*18_192_000/8))
+    scratch=max(512*MIB,6*candidate+256*MIB)
+    return staged+scratch+FREE_FLOOR
+
+
+def within_budget(state,ref,budget):
+    # Runs on heartbeat thread, never the encoder supervisor callback.
+    if shutil.disk_usage(state.work.path).free<FREE_FLOOR:
+        return False
+    path=state.work.path/ref
+    if not path.exists():
+        return True
+    total=0
+    count=0
+    for parent,dirs,files in os.walk(path,followlinks=False):
+        for entry in dirs+files:
+            count+=1
+            if count>8192:
+                return False
+            try:
+                info=(Path(parent)/entry).lstat()
+            except FileNotFoundError:
+                continue # concurrent engine temp rename
+            if stat.S_ISREG(info.st_mode):
+                total+=info.st_size
+            if total>budget-FREE_FLOOR:
+                return False
+    return True
 
 
 class Watch:
@@ -324,6 +361,11 @@ class Watch:
     def __enter__(self):
         def loop():
             while not self.done.wait(1):
+                try:
+                    if not self.check_resources():
+                        self.lease.denied=True
+                except OSError:
+                    self.lease.denied=True
                 if self.should_stop():
                     return
                 if self.lease.due():
@@ -347,8 +389,6 @@ class Watch:
         require(not self.thread.is_alive(),"authorization heartbeat did not stop")
 
     def should_stop(self):
-        if not self.check_resources():
-            self.lease.denied=True
         return self.lease.stop()
 
 
@@ -436,11 +476,11 @@ def execute_new(client,state,record,execute):
     context=tuple(state.scope[k] for k in ("environment","owner","project","device"))
     # Check free headroom at each heartbeat as an additional fail-closed guard;
     # never promise a physical reservation or prevent unrelated apps writing.
-    with Watch(lease,check_resources=lambda:shutil.disk_usage(state.work.path).free>=128*1024*1024) as watch:
+    with Watch(lease,check_resources=lambda:within_budget(state,ref,budget)) as watch:
         spec,_=registry.stage(context,env["sources"],env["snapshot"],env["snapshot_sha256"],
                               env["scope"],state.work.path)
         write(state.attempts,ref+".staged",{"identity":list(Root(spec.workspace).identity)})
-        if watch.should_stop():
+        if watch.should_stop() or not within_budget(state,ref,budget):
             write(state.attempts,ref+".stopped",{"reason":"before-engine"})
             clean_workspace(state,record)
             release(state,record,"stopped")
@@ -450,8 +490,8 @@ def execute_new(client,state,record,execute):
         try:
             candidate=execute(spec,stop_requested=watch.should_stop)
         except Exception as exc:
-            from montara_core.application import ports
-            stopped=getattr(ports,"EngineStopped",None)
+            from montara_core.adapters import zucker_engine
+            stopped=getattr(zucker_engine,"EngineStopped",None)
             if stopped is not None and isinstance(exc,stopped):
                 write(state.attempts,ref+".stopped",{"reason":"engine-drained"})
                 clean_workspace(state,record)
@@ -472,7 +512,7 @@ def execute_new(client,state,record,execute):
     write(state.attempts,ref+".verified",{"manifest":manifest,"location_id":location_id})
     # Persist exact local candidate and intent BEFORE any commit.
     prepare_verified(state,record)
-    require(not lease.stop(),"authorization lost; candidate retained")
+    require(not lease.stop() and within_budget(state,ref,budget),"authorization or budget lost; candidate retained")
     return finish(state,client,record)
 
 
@@ -540,19 +580,22 @@ def main():
         require(sys.stdin.isatty(),"interactive consent required")
         require(input("¿Autorizar este original para el proyecto vinculado? [s/N] ").strip().lower()=="s",
                 "selection denied")
-        result=state.selection(str(uuid4()),args.source,args.kind,True)
+        with installation_lock(state.install):
+            result=state.selection(str(uuid4()),args.source,args.kind,True)
         print(result["selection_id"])
         return
     if args.command=="destination":
         require(sys.stdin.isatty(),"interactive consent required")
         require(input("¿Autorizar este destino local? [s/N] ").strip().lower()=="s","destination denied")
-        state.destination(args.path,True)
+        with installation_lock(state.install):
+            state.destination(args.path,True)
         return
     client=LifecycleClient(args.host,args.port,args.ca,credential.path/"device.crt",
                            credential.path/"device.key",scope,remote_lab=args.remote_lab,timeout=5)
     client.hello()
     if args.command=="register":
-        print(canonical_json(state.register(client,args.selection_id)))
+        with installation_lock(state.install):
+            print(canonical_json(state.register(client,args.selection_id)))
     elif args.command in {"discover","wait"}:
         failures=0
         while True:

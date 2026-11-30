@@ -11,7 +11,7 @@ from unittest.mock import patch,MagicMock
 from uuid import uuid4
 
 from lifecycle import (State,Lease,recover,run_once,execute_new,installation_lock,
-                       poll_delay,reserve,release,read,write)
+                       poll_delay,reserve,release,read,write,budget_for,within_budget)
 from local import Root,exclusive,LocalError,Publication
 from client import LifecycleClient,ChannelError,ChannelRejected,LIFECYCLE,ALL_CAPS
 from montara_core.domain.execution import (OutputProfile,Shot,snapshot_document,snapshot_digest,
@@ -198,6 +198,12 @@ class Tests(unittest.TestCase):
             reserve(other,{**record,"ref":{**self.ref,"id":uid()}},1)
         release(self.state,record,"stopped")
         self.assertTrue((self.state.reservations.path/(self.ref["id"]+".released")).exists())
+
+    def test_budget_policy_and_floor(self):
+        budget=budget_for(self.env)
+        self.assertGreaterEqual(budget,512*1024*1024+128*1024*1024)
+        with patch("lifecycle.shutil.disk_usage",return_value=type("D",(),{"free":0})()):
+            self.assertFalse(within_budget(self.state,self.ref["id"],budget))
 
     def test_idle_jitter(self):
         self.assertEqual(poll_delay(0,lambda a,b:a),5)
