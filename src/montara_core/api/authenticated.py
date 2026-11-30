@@ -17,7 +17,8 @@ from montara_core.api.http import HealthHandler
 from montara_core.application.identity import AuthError
 from montara_core.application.ports import StorageError
 from montara_core.domain.execution import Shot
-from montara_core.domain.jobs import JobNotFound, TransitionError
+from montara_core.domain.jobs import AttemptRef, JobNotFound, TransitionError
+from montara_core.domain.channel import ChannelDenied
 from montara_core.domain.media import MediaNotFound
 from montara_core.domain.projects import InvalidValue, ProjectNotFound, UnknownAccount
 
@@ -47,6 +48,9 @@ def _unique(pairs):
 
 def create_authenticated_server(port, origin, core, auth, *, pilot=False):
     host = urlsplit(origin).netloc
+    pairing = core.pairing
+    if pairing is not None and (pilot or origin != pairing.origin):
+        raise StorageError("pairing requires isolated browser origin")
 
     class Handler(HealthHandler):
         def setup(self):
@@ -176,6 +180,17 @@ def create_authenticated_server(port, origin, core, auth, *, pilot=False):
                 return self._redirect("/" if pilot else "/auth/login", ((SESSION, "", 0), (LOGIN, "", 0)))
             if method == "GET" and path == "/api/me":
                 return self._json(200, {"account_id": actor, "session_context": session.context})
+            if pairing is not None:
+                if method == "POST" and path.startswith("/api/companion/"):
+                    # Recheck after reading the body, including session expiry.
+                    current = auth.session(self._cookie(SESSION))
+                    if current != session:
+                        raise SessionChanged()
+                    operation = path.removeprefix("/api/companion/")
+                    return self._json(200,pairing.browser_request(session,operation,self._mutation_body))
+                # No H2 media, path, artifact or job mutations on this surface.
+                if path != "/api/projects":
+                    return self._json(404, {"error": "not_found"})
             if path == "/api/projects":
                 if method == "GET":
                     return self._json(200, [asdict(p) for p in core.projects.list_projects(actor)])
@@ -250,6 +265,8 @@ def create_authenticated_server(port, origin, core, auth, *, pilot=False):
                 self._json(401, {"error": "authentication_required"})
             except (ProjectNotFound, MediaNotFound, JobNotFound, UnknownAccount):
                 self._json(404, {"error": "not_found"})
+            except ChannelDenied:
+                self._json(403, {"error": "authority_denied"})
             except TransitionError:
                 self._json(409, {"error": "conflict"})
             except (InvalidValue, ValueError, TypeError, KeyError, RecursionError):

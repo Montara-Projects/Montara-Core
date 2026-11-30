@@ -1,5 +1,6 @@
 """Isolated loopback mTLS composition. Never a public pilot endpoint."""
 import ssl
+from urllib.parse import urlsplit
 from http.server import HTTPServer
 from montara_core.api.channel import channel_handler
 from montara_core.application.ports import StorageError
@@ -20,7 +21,18 @@ class ChannelServer(HTTPServer):
         pass
 
 
-def create_channel_server(core,certfile,keyfile,cafile,port=0):
+def create_channel_server(core,certfile,keyfile,cafile,port=0,*,authority=None):
+    if authority is not None:
+        try:
+            if (core.pairing is None or not isinstance(authority,str) or len(authority)>256
+                or any(ord(c)<33 or ord(c)>126 for c in authority)):
+                raise ValueError()
+            parsed=urlsplit("https://"+authority)
+            if (parsed.netloc!=authority or not parsed.hostname or parsed.port is None
+                or parsed.username is not None or parsed.password is not None or parsed.port==0):
+                raise ValueError()
+        except ValueError:
+            raise StorageError("invalid isolated channel authority") from None
     if core.channel is None:
         raise StorageError("channel not enabled")
     context=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -30,5 +42,5 @@ def create_channel_server(core,certfile,keyfile,cafile,port=0):
     context.load_verify_locations(cafile=cafile)
     server=ChannelServer(("127.0.0.1",port),None)
     server.tls=context
-    server.RequestHandlerClass=channel_handler(core.channel,"127.0.0.1:"+str(server.server_port))
+    server.RequestHandlerClass=channel_handler(core.channel,authority or "127.0.0.1:"+str(server.server_port))
     return server
