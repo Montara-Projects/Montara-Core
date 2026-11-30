@@ -214,9 +214,38 @@ _PAIRING_DDL = (
 )
 _SCHEMA_8 = _SCHEMA_7 + _PAIRING_DDL
 
+_LIFECYCLE_DDL = (
+    """CREATE TABLE lifecycle_originals (
+        location_id TEXT PRIMARY KEY NOT NULL,
+        representation_id TEXT NOT NULL UNIQUE REFERENCES representations(id),
+        device_id TEXT NOT NULL REFERENCES channel_devices(id),
+        selection_id TEXT NOT NULL,
+        UNIQUE(device_id,selection_id)
+    )""",
+    """CREATE TABLE lifecycle_nonces (
+        fingerprint TEXT NOT NULL REFERENCES channel_credentials(fingerprint),
+        nonce TEXT NOT NULL,
+        issued_at INTEGER NOT NULL,
+        PRIMARY KEY(fingerprint,nonce)
+    )""",
+    """CREATE TABLE lifecycle_clock (
+        singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+        high_water INTEGER NOT NULL
+    )""",
+    """CREATE TABLE pairing_nonce_history (
+        fingerprint TEXT NOT NULL,
+        nonce TEXT NOT NULL,
+        PRIMARY KEY(fingerprint,nonce)
+    )""",
+)
+_SCHEMA_9 = _SCHEMA_8 + _LIFECYCLE_DDL
+
 
 class SQLiteDatabase:
-    def __init__(self, path: Path, *, enable_companion=False, enable_channel=False, pairing_scope=None) -> None:
+    def __init__(self, path: Path, *, enable_companion=False, enable_channel=False, pairing_scope=None, enable_lifecycle=False) -> None:
+        if enable_lifecycle and pairing_scope is None:
+            raise StorageError("lifecycle requires pairing")
+        self._lifecycle_enabled = enable_lifecycle
         if pairing_scope is not None and not enable_channel:
             raise StorageError("pairing requires channel")
         self._pairing_scope = pairing_scope
@@ -353,9 +382,22 @@ class SQLiteDatabase:
                     connection.execute("SELECT origin,environment FROM pairing_scope WHERE singleton=1").fetchone()
                     != self._pairing_scope):
                     raise StorageError("incompatible pairing scope")
-            elif (version not in (SCHEMA_VERSION,6,7)
+                if self._lifecycle_enabled:
+                    for statement in _LIFECYCLE_DDL:
+                        connection.execute(statement)
+                    connection.execute("INSERT INTO lifecycle_clock VALUES (1,0)")
+                    connection.execute("PRAGMA user_version = 9")
+                    version = 9
+            if version == 9 and self._lifecycle_enabled:
+                self._validate_schema(connection, _SCHEMA_9)
+                if (connection.execute("PRAGMA foreign_key_check").fetchone() or
+                    connection.execute("SELECT origin,environment FROM pairing_scope WHERE singleton=1").fetchone()
+                    != self._pairing_scope):
+                    raise StorageError("incompatible lifecycle scope")
+            elif (version not in (SCHEMA_VERSION,6,7,8)
                   or (version == 6 and not self._companion_enabled)
-                  or (version == 7 and not self._channel_enabled)):
+                  or (version == 7 and not self._channel_enabled)
+                  or (version == 8 and self._pairing_scope is None)):
                 raise StorageError("unsupported database schema version")
 
     @staticmethod
