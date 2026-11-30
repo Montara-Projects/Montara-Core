@@ -190,9 +190,36 @@ _CHANNEL_DDL = (
 )
 _SCHEMA_7 = _SCHEMA_6 + _CHANNEL_DDL
 
+_PAIRING_DDL = (
+    """CREATE TABLE pairing_scope (
+        singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+        origin TEXT NOT NULL,
+        environment TEXT NOT NULL
+    )""",
+    """CREATE TABLE pairing_requests (
+        code_hash TEXT PRIMARY KEY NOT NULL CHECK(length(code_hash)=64),
+        fingerprint TEXT NOT NULL CHECK(length(fingerprint)=64),
+        start_nonce TEXT NOT NULL,
+        expires INTEGER NOT NULL,
+        owner_id TEXT REFERENCES accounts(id),
+        session_hash TEXT,
+        project_id TEXT REFERENCES projects(id),
+        device_id TEXT,
+        previous_fingerprint TEXT REFERENCES channel_credentials(fingerprint),
+        confirmation_hash TEXT,
+        confirm_nonce TEXT,
+        UNIQUE(fingerprint,start_nonce),
+        UNIQUE(fingerprint,confirm_nonce)
+    )""",
+)
+_SCHEMA_8 = _SCHEMA_7 + _PAIRING_DDL
+
 
 class SQLiteDatabase:
-    def __init__(self, path: Path, *, enable_companion=False, enable_channel=False) -> None:
+    def __init__(self, path: Path, *, enable_companion=False, enable_channel=False, pairing_scope=None) -> None:
+        if pairing_scope is not None and not enable_channel:
+            raise StorageError("pairing requires channel")
+        self._pairing_scope = pairing_scope
         if enable_channel and not enable_companion:
             raise StorageError("channel requires companion")
         self._companion_enabled = enable_companion
@@ -311,7 +338,24 @@ class SQLiteDatabase:
                 self._validate_schema(connection, _SCHEMA_7)
                 if connection.execute("PRAGMA foreign_key_check").fetchone():
                     raise StorageError("invalid channel foreign keys")
-            elif version not in (SCHEMA_VERSION, 6) or (version == 6 and not self._companion_enabled):
+                if self._pairing_scope is not None:
+                    # Operator-enrolled H3.3 credentials are not OIDC consent.
+                    if connection.execute("SELECT 1 FROM channel_devices LIMIT 1").fetchone():
+                        raise StorageError("refusing adoption of unpaired devices")
+                    for statement in _PAIRING_DDL:
+                        connection.execute(statement)
+                    connection.execute("INSERT INTO pairing_scope VALUES (1,?,?)",self._pairing_scope)
+                    connection.execute("PRAGMA user_version = 8")
+                    version = 8
+            if version == 8 and self._pairing_scope is not None:
+                self._validate_schema(connection, _SCHEMA_8)
+                if (connection.execute("PRAGMA foreign_key_check").fetchone() or
+                    connection.execute("SELECT origin,environment FROM pairing_scope WHERE singleton=1").fetchone()
+                    != self._pairing_scope):
+                    raise StorageError("incompatible pairing scope")
+            elif (version not in (SCHEMA_VERSION,6,7)
+                  or (version == 6 and not self._companion_enabled)
+                  or (version == 7 and not self._channel_enabled)):
                 raise StorageError("unsupported database schema version")
 
     @staticmethod
