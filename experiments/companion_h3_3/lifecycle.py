@@ -408,15 +408,20 @@ def no_engine(state,ref):
     return phase=={"attempt":ref} and not (state.attempts.path/(ref+".engine-started")).exists()
 
 
+def confirmed_stop(state,ref):
+    try:
+        stopped=read(state.attempts,ref+".stopped")
+    except FileNotFoundError:
+        return False
+    return stopped in ({"reason":"engine-drained"},{"reason":"before-engine"},
+                       {"reason":"engine-timeout-drained"})
+
+
 def safe_outcome(state,record):
     ref=record["ref"]["id"]
     if no_engine(state,ref):
         return "pre-engine"
-    try:
-        stopped=read(state.attempts,ref+".stopped")
-    except FileNotFoundError:
-        stopped=None
-    if stopped in ({"reason":"engine-drained"},{"reason":"before-engine"}):
+    if confirmed_stop(state,ref):
         return "confirmed-stop"
     try:
         verified=read(state.attempts,ref+".verified")
@@ -486,8 +491,8 @@ def clean_workspace(state,record):
     A failed or unconfirmed cleanup retains reservation.
     """
     ref=record["ref"]["id"]
-    require((state.attempts.path/(ref+".stopped")).exists() or
-            (state.attempts.path/(ref+".verified")).exists() or no_engine(state,ref),"local process outcome unknown")
+    require((state.attempts.path/(ref+".verified")).exists() or
+            no_engine(state,ref) or confirmed_stop(state,ref),"local process outcome unknown")
     row=read(state.attempts,ref+".staged")
     path=state.work.path/ref
     if not path.exists():
@@ -595,8 +600,13 @@ def execute_new(client,state,record,execute):
                 candidate=execute(spec,stop_requested=watch.should_stop)
             except Exception as exc:
                 from montara_core.adapters import zucker_engine
-                stopped=getattr(zucker_engine,"EngineStopped",None)
-                if stopped is not None and isinstance(exc,stopped):
+                # Optional type: compatible with Engine releases predating
+                # WORK-004. Never infer drainage from TimeoutExpired or text.
+                timeout_drained=getattr(zucker_engine,"EngineTimeoutDrained",())
+                stopped=getattr(zucker_engine,"EngineStopped",())
+                if isinstance(exc,timeout_drained):
+                    write(state.attempts,ref+".stopped",{"reason":"engine-timeout-drained"})
+                elif isinstance(exc,stopped):
                     write(state.attempts,ref+".stopped",{"reason":"engine-drained"})
                 raise
     except Exception:
@@ -631,6 +641,7 @@ def run_once(client,state,execute):
                 raise LocalError("attempt no longer publishable")
             return finish(state,client,record)
         if (state.attempts.path/(ref+".stopped")).exists():
+            require(confirmed_stop(state,ref),"unrecognized local stop outcome")
             status=client.status(record["ref"])
             require(status["ref"]==record["ref"] and status["request_id"]==record["request_id"]
                     and status["state"] in {"failed","cancelled","interrupted","superseded"},

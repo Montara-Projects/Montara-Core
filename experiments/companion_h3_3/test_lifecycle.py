@@ -355,6 +355,122 @@ class Tests(unittest.TestCase):
         self.assertTrue((fresh.work.path/ref).is_dir())
         self.assertEqual(self.renders,0)
 
+    def test_work004_timeout_drained_reconcile_requires_terminal_identity(self):
+        from montara_core.adapters import zucker_engine
+        # Independently test the consumer on the preceding Engine version.
+        class TimeoutDrained(zucker_engine.EngineStopped):
+            pass
+        def expire(*args,**kwargs):
+            raise TimeoutDrained("confirmed renderer timeout")
+        with patch.object(zucker_engine,"EngineTimeoutDrained",TimeoutDrained,create=True):
+            with installation_lock(self.state.install), self.assertRaises(TimeoutDrained):
+                run_once(self.client,self.state,expire)
+        ref=self.ref["id"]
+        fresh=State(self.root/"state",self.scope)
+        self.assertEqual(read(fresh.attempts,ref+".stopped"),{"reason":"engine-timeout-drained"})
+        self.assertTrue((fresh.work.path/ref).is_dir())
+        with installation_lock(fresh.install):
+            with self.assertRaises(LocalError):
+                run_once(self.client,fresh,self.execute)
+            with self.assertRaises(LocalError):
+                self.other_reserve()
+            self.client.status.return_value={**self.assignment,"state":"cancelled",
+                                             "request_id":"other","envelope":None}
+            with self.assertRaises(LocalError):
+                run_once(self.client,fresh,self.execute)
+            with self.assertRaises(LocalError):
+                self.other_reserve()
+            self.client.status.return_value={**self.assignment,"state":"cancelled","envelope":None}
+            self.client.discover.return_value=[]
+            self.assertIsNone(run_once(self.client,fresh,self.execute))
+            self.other_reserve()
+        self.assertEqual(read(fresh.reservations,ref+".released"),{"reason":"stopped"})
+        self.assertFalse((fresh.work.path/ref).exists())
+        self.assertEqual(self.renders,0)
+        self.assertFalse(list((self.root/"export").glob("*.mp4")))
+        self.assertEqual(self.source.read_bytes(),b"fake camera")
+        self.assertEqual(self.master.read_bytes(),b"fake audio")
+        self.client.commit.assert_not_called()
+
+    def test_work004_timeout_drained_retire_preserves_bytes(self):
+        from montara_core.adapters import zucker_engine
+        class TimeoutDrained(zucker_engine.EngineStopped):
+            pass
+        def expire(spec,**kwargs):
+            file(spec.workspace,"retained",b"unpublished scratch")
+            raise TimeoutDrained("confirmed renderer timeout")
+        with patch.object(zucker_engine,"EngineTimeoutDrained",TimeoutDrained,create=True):
+            with installation_lock(self.state.install), self.assertRaises(TimeoutDrained):
+                run_once(self.client,self.state,expire)
+        ref=self.ref["id"]
+        fresh=State(self.root/"state",self.scope)
+        self.client.reset_mock()
+        with installation_lock(fresh.install):
+            with self.assertRaises(LocalError):
+                retire_local(fresh,ref,consent=False)
+            self.assertEqual(retire_local(fresh,ref,consent=True),"confirmed-stop")
+            self.assertEqual(retire_local(fresh,ref,consent=True),"confirmed-stop")
+            self.other_reserve()
+            with self.assertRaises(LocalError):
+                finish(fresh,self.client,read(fresh.attempts,ref+".json"))
+        self.assertTrue(parked(fresh,ref))
+        self.assertEqual(read(fresh.attempts,ref+".stopped"),{"reason":"engine-timeout-drained"})
+        self.assertEqual((fresh.work.path/ref/"retained").read_bytes(),b"unpublished scratch")
+        self.assertEqual(self.client.mock_calls,[])
+        self.assertEqual(self.renders,0)
+
+    def test_work004_uncertain_and_generic_timeout_never_prove_stop(self):
+        from montara_core.adapters import zucker_engine
+        from subprocess import TimeoutExpired
+        for error in (zucker_engine.EngineStopUnconfirmed("uncertain"),
+                      zucker_engine.EngineExecutionError("Engine timeout"),
+                      TimeoutExpired(["synthetic"],1)):
+            with self.subTest(error=type(error).__name__):
+                # Each exception uses a fresh installation and attempt.
+                case=Tests()
+                case.setUp()
+                try:
+                    def expire(*args,**kwargs):
+                        raise error
+                    with installation_lock(case.state.install), self.assertRaises(type(error)):
+                        run_once(case.client,case.state,expire)
+                    ref=case.ref["id"]
+                    fresh=State(case.root/"state",case.scope)
+                    case.client.status.return_value={**case.assignment,"state":"cancelled","envelope":None}
+                    with installation_lock(fresh.install):
+                        with self.assertRaises(LocalError):
+                            run_once(case.client,fresh,case.execute)
+                        with self.assertRaises(LocalError):
+                            retire_local(fresh,ref,consent=True)
+                        with self.assertRaises(LocalError):
+                            case.other_reserve()
+                    self.assertFalse((fresh.attempts.path/(ref+".stopped")).exists())
+                    self.assertFalse((fresh.reservations.path/(ref+".released")).exists())
+                    self.assertTrue((fresh.work.path/ref).exists())
+                    self.assertEqual(case.renders,0)
+                    case.client.commit.assert_not_called()
+                finally:
+                    self.assertTrue(case.doCleanups())
+
+    def test_work004_unknown_stop_reason_fails_closed(self):
+        def fail(*args,**kwargs):
+            raise RuntimeError("unconfirmed")
+        with installation_lock(self.state.install), self.assertRaises(RuntimeError):
+            run_once(self.client,self.state,fail)
+        ref=self.ref["id"]
+        write(self.state.attempts,ref+".stopped",{"reason":"timeout"})
+        self.client.status.return_value={**self.assignment,"state":"cancelled","envelope":None}
+        with installation_lock(self.state.install):
+            with self.assertRaises(LocalError):
+                run_once(self.client,self.state,self.execute)
+            with self.assertRaises(LocalError):
+                retire_local(self.state,ref,consent=True)
+            with self.assertRaises(LocalError):
+                self.other_reserve()
+        self.assertTrue((self.state.work.path/ref).exists())
+        self.assertFalse((self.state.reservations.path/(ref+".released")).exists())
+        self.client.commit.assert_not_called()
+
     def test_idle_jitter(self):
         self.assertEqual(poll_delay(0,lambda a,b:a),5)
         self.assertEqual(poll_delay(0,lambda a,b:b),15)
