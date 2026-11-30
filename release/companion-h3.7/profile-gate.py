@@ -231,6 +231,9 @@ def probe(root,source,renderer,engine,git,base):
 if __name__=="__main__":
     if len(sys.argv)==8 and sys.argv[1]=="probe":
         probe(*[Path(x).resolve() for x in sys.argv[2:7]],sys.argv[7])
-    elif len(sys.argv)==6:
-        prepare(*[Path(x).resolve() for x in sys.argv[1:]])
-    else: raise SystemExit(2)
+    elif len(sys.argv)==7 and sys.argv[1]=="prepare":
+        emit("GATE_ENTRY","prepare; argc=6")
+        prepare(*[Path(x).resolve() for x in sys.argv[2:]])
+    else:
+        print(f"GATE_ENTRY_INVALID argc={len(sys.argv)-1}; expected prepare+5 or probe+6",file=sys.stderr,flush=True)
+        raise SystemExit(2)
