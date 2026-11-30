@@ -79,8 +79,8 @@ class Tests(unittest.TestCase):
         self.renders=0
 
     def execute(self,spec,*,stop_requested):
-        self.renders+=1
         self.assertFalse(stop_requested())
+        self.renders+=1
         self.assertEqual(len(spec.inputs),2)
         engine=spec.workspace/"engine"
         mkdir(engine)
@@ -205,16 +205,12 @@ class Tests(unittest.TestCase):
         with patch("lifecycle.shutil.disk_usage",return_value=type("D",(),{"free":0})()):
             self.assertFalse(within_budget(self.state,self.ref["id"],budget))
 
-    def test_stop_after_manifest_preserves_candidate(self):
-        from montara_core.adapters import zucker_engine
-        class ConfirmedStop(RuntimeError):
-            pass
-        def stop_after(spec,*,stop_requested):
-            self.execute(spec,stop_requested=stop_requested)
-            raise ConfirmedStop("confirmed tree drained after seal")
-        with patch.object(zucker_engine,"EngineStopped",ConfirmedStop,create=True):
-            with self.assertRaises(ConfirmedStop):
-                run_once(self.client,self.state,stop_after)
+    def test_stop_at_verified_return_preserves_candidate(self):
+        # Engine contract returns the verified candidate even at the stop edge;
+        # publication remains fenced by the local sticky authorization state.
+        with patch.object(Lease,"stop",lambda lease:self.renders>0):
+            with self.assertRaises(LocalError):
+                run_once(self.client,self.state,self.execute)
         self.assertTrue((self.state.attempts.path/(self.ref["id"]+".verified")).exists())
         self.assertEqual(self.renders,1)
         self.client.commit.side_effect=self.commit
