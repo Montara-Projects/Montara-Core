@@ -66,6 +66,15 @@ def exact_dict(value, keys):
 def private_key(path):
     """Fixture-only Linux custody; trusted private directory/ancestors, same UID."""
     p = Path(path)
+    if os.name == "nt":
+        try:
+            from native_fs import verify_private
+            verify_private(p.parent)
+            verify_private(p)
+            check(stat.S_ISREG(p.lstat().st_mode), "unsafe device key custody")
+        except OSError:
+            raise ChannelError("unsafe device key custody") from None
+        return p
     try:
         info = p.lstat()
         parent = p.parent.lstat()

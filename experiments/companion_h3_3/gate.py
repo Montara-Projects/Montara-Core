@@ -11,6 +11,9 @@ import os
 from pathlib import Path
 import re
 import select
+import threading
+import queue
+from unittest.mock import patch
 import sqlite3
 import subprocess
 import sys
@@ -31,7 +34,11 @@ def digest(path):
 
 
 def setup_private(path):
-    path.mkdir(mode=0o700)
+    if os.name == "nt":
+        from native_fs import make_private
+        make_private(path)
+    else:
+        path.mkdir(mode=0o700)
 
 
 def config(root):
@@ -76,6 +83,8 @@ def execute_local(root,port,jm,engine):
     from montara_core.adapters.zucker_engine import ZuckerEngineAdapter
     settings=read_settings(root)
     scope=scope_for(settings)
+    adapter=ZuckerEngineAdapter(jm,engine)
+    native = adapter.preflight_native() if sys.platform in {"win32","darwin"} else None
     client=client_for(root,port,settings["scope"])
     client.hello(EXPORT_CAPS)
     ref,request_id=settings["ref"],settings["request_id"]
@@ -97,10 +106,15 @@ def execute_local(root,port,jm,engine):
                                 envelope["snapshot_sha256"],scope,root/"work")
     require(client.authorize_execution(ref,grant,fp)==envelope,"authorization changed")
     print("H3_3_RENDER_START=1",file=sys.stderr,flush=True)
-    candidate,metrics=execute_measured(ZuckerEngineAdapter(jm,engine),spec)
+    candidate,metrics=execute_measured(adapter,spec)
     print("H3_3_RENDER_FINISHED=1",file=sys.stderr,flush=True)
     oracle=verify_candidate(media,spec,candidate)
     manifest=json.loads((spec.workspace/"engine/candidate-manifest.json").read_text())
+    if os.name == "nt":
+        # Newly created engine outputs in the private attempt inherit the DACL.
+        from native_fs import own_new
+        own_new(spec.workspace/"engine")
+        own_new(candidate.path)
     require(candidate.size_bytes<=envelope["max_candidate_bytes"],"candidate limit")
     pub=Publication(root/"exports")
     location=str(uuid4())
@@ -118,7 +132,7 @@ def execute_local(root,port,jm,engine):
     require(media.verify_inputs(originals)==media.h3_manifest,"originals changed")
     return {"render_calls":1,"oracle":oracle,"traffic":client.traffic,
             "registration_wall_sec":registration,**staging,"engine":metrics,
-            "commit_headers_wall_sec":time.monotonic()-start}
+            "commit_headers_wall_sec":time.monotonic()-start,"native_preflight":native}
 
 
 def recover_local(root,port,credential="rotated"):
@@ -174,29 +188,114 @@ def child(*args):
     return json.loads(result.stdout)
 
 
-def serve(root):
-    from montara_core.bootstrap.channel import create_channel_server
-    core=core_open(root)
-    server=create_channel_server(core,root/"server/device.crt",root/"server/device.key",
-                                 root/"ca.pem")
-    print(server.server_port,flush=True)
+def ready_file(root,value):
+    # Only a disposable private QA directory. Atomic marker, no secret.
+    temporary=root/"server-ready.tmp"
+    temporary.write_text(value,encoding="ascii")
+    temporary.replace(root/"server-ready")
+
+
+def serve(root, *, file_ready=False):
+    if file_ready:
+        ready_file(root,"core_open")
+    phase="core_open"
+    try:
+        from montara_core.bootstrap.channel import create_channel_server
+        core=core_open(root)
+        phase="tls_bind"
+        if file_ready:
+            ready_file(root,phase)
+        if file_ready:
+            # HTTPServer.server_bind asks getfqdn solely for its display name.
+            # The isolated fixture already binds an exact numeric loopback IP;
+            # no external resolver needed. Do NOT change TLS peer/Host checks.
+            observed=[]
+            def fixture_fqdn(address=""):
+                require(address=="127.0.0.1","unexpected reverse lookup")
+                observed.append(address)
+                ready_file(root,"loopback_name")
+                return address
+            with patch("socket.getfqdn",side_effect=fixture_fqdn):
+                server=create_channel_server(core,root/"server/device.crt",root/"server/device.key",
+                                             root/"ca.pem")
+            require(observed==["127.0.0.1"],"loopback name not observed")
+        else:
+            server=create_channel_server(core,root/"server/device.crt",root/"server/device.key",
+                                         root/"ca.pem")
+    except Exception as exc:
+        message="SERVER_START_FAILURE="+phase+":"+type(exc).__name__
+        if file_ready:
+            ready_file(root,message)
+        else:
+            print(message,flush=True)
+        return
+    if file_ready:
+        ready_file(root,str(server.server_port))
+    else:
+        print(server.server_port,flush=True)
     try:
         server.serve_forever()
     finally:
         server.server_close()
 
 
+def start_server_mac(root):
+    # macOS runner: both select and reader-thread pipe readiness timed out.
+    # Bypass pipe transport entirely and record bounded startup phases.
+    here=Path(__file__).resolve().parent
+    marker=root/"server-ready"
+    require(not marker.exists(),"stale readiness marker")
+    launch=[sys.executable,"-I","-u","-c",
+            "import pathlib,sys; root=pathlib.Path(sys.argv[1]); (root/'server-ready').write_text('interpreter',encoding='ascii'); sys.path[:0]=sys.argv[2:4]; import gate; gate.serve(root,file_ready=True)",
+            str(root),str(here),str(here.parent/"companion_h3_2")]
+    server=subprocess.Popen(launch,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
+                            start_new_session=True)
+    try:
+        deadline=time.monotonic()+35
+        phase="not_started"
+        while time.monotonic()<deadline:
+            if marker.exists():
+                value=marker.read_text(encoding="ascii").strip()
+                if value.isdecimal():
+                    port=int(value)
+                    require(0<port<65536 and server.poll() is None,"invalid server readiness")
+                    return server,port
+                if re.fullmatch(r"SERVER_START_FAILURE=(core_open|tls_bind):[A-Za-z_][A-Za-z0-9_]*",value):
+                    raise RuntimeError(value)
+                if value in {"interpreter","core_open","tls_bind","loopback_name"}:
+                    phase=value
+            if server.poll() is not None:
+                raise RuntimeError("server exited before readiness: "+phase)
+            time.sleep(.05)
+        raise RuntimeError("server startup timeout: "+phase)
+    except BaseException:
+        stop(server)
+        raise
+
+
 def start_server(root):
+    if sys.platform=="darwin":
+        return start_server_mac(root)
     server=subprocess.Popen(command("--serve",root),stdout=subprocess.PIPE,
                             stderr=subprocess.DEVNULL,text=True)
     try:
-        require(bool(select.select([server.stdout],[],[],15)[0]),"server startup timeout")
-        port=int(server.stdout.readline().strip())
+        # Anonymous process pipes are not selectable on every platform.
+        # Bounded reader thread, explicit readiness, sanitized startup diagnosis.
+        ready=queue.Queue(maxsize=1)
+        reader=threading.Thread(target=lambda:ready.put(server.stdout.readline()),daemon=True)
+        reader.start()
+        try:
+            line=ready.get(timeout=35).strip()
+        except queue.Empty:
+            raise RuntimeError("server startup timeout") from None
+        if re.fullmatch(r"SERVER_START_FAILURE=(core_open|tls_bind):[A-Za-z_][A-Za-z0-9_]*",line):
+            raise RuntimeError(line)
+        require(line.isdecimal(),"server exited before readiness")
+        port=int(line)
         require(0<port<65536,"invalid server port")
         return server,port
     except BaseException:
-        server.terminate()
-        server.wait(timeout=10)
+        stop(server)
         raise
 
 
@@ -250,6 +349,8 @@ def main(jm,engine,root):
     from test_companion_channel import make_ca,make_cert
     from h3_av_oracle import load_fixture
     from montara_core.domain.jobs import JobState
+    from montara_core.adapters.local_media import LocalMedia
+    from local import Root, regular, hash_stream
     setup_private(root)
     core_root,local_root,operator=root/"core",root/"companion",root/"operator"
     for folder in (core_root,local_root,operator):
@@ -261,12 +362,17 @@ def main(jm,engine,root):
     foreign=make_ca(operator,"foreign-ca")
     # Test PKI helpers from Archi. Private key files remain in their own roots.
     make_cert(core_root/"server","device",ca,server=True)
+    if os.name == "nt":
+        from native_fs import own_new
+        own_new(core_root/"server/device.key")
     creds={}
     for label,signer in (("active",ca),("rotated",ca),("other",ca),("unregistered",ca),
                          ("foreign",foreign),("expired",ca)):
         folder=local_root/label
         setup_private(folder)
         creds[label]=make_cert(folder,"device",signer,expired=(label=="expired"))
+        if os.name == "nt":
+            own_new(folder/"device.key")
     for folder in (core_root,local_root):
         (folder/"ca.pem").write_bytes(ca[2].read_bytes())
     (local_root/"foreign-ca.pem").write_bytes(foreign[2].read_bytes())
@@ -276,10 +382,26 @@ def main(jm,engine,root):
     other_project=core.projects.create_project(other,"foreign").id
     bank=core_root/"catalog"/project
     media=load_fixture(jm,bank)
+    if os.name == "nt":
+        own_new(bank)
+        for path in bank.iterdir():
+            own_new(path)
     files={}
     reps={}
     for filename,kind in (("camera-a.mp4","video"),("camera-b.mp4","video"),("master.wav","audio")):
-        _,rep,_=core.media.register_original(owner,project,kind,filename)
+        if os.name == "nt":
+            # Offline QA provisioning only. Reuse Core registration/authority;
+            # its H2 LocalMedia implementation is POSIX-only. Replace only the
+            # read primitive for this exact local fixture; no patch in server.
+            def fixture_read(self, project_id, locator, destination=None):
+                require(project_id==project and locator==filename and destination is None,
+                        "unexpected fixture read")
+                with Root(bank).open() as fd, regular(fd,locator) as stream:
+                    return hash_stream(stream,limit=32*1024*1024)
+            with patch.object(LocalMedia,"read",fixture_read):
+                _,rep,_=core.media.register_original(owner,project,kind,filename)
+        else:
+            _,rep,_=core.media.register_original(owner,project,kind,filename)
         reps[filename]=rep.id
         files[rep.id]=filename
     a,b,m=(reps[n] for n in ("camera-a.mp4","camera-b.mp4","master.wav"))
@@ -308,8 +430,10 @@ def main(jm,engine,root):
     require(media.verify_inputs(media.h3_bank)==media.h3_manifest,"fixture changed")
     server,port=start_server(core_root)
     capture=None
+    observed={"status":"NOT RUN","scope":"native HTTP body observations only; no packet capture"}
     try:
-        capture=capture_start(operator,port)
+        if sys.platform.startswith("linux"):
+            capture=capture_start(operator,port)
         active=client_for(local_root,port,primary)
         alien=client_for(local_root,port,foreign_scope,"other")
         active.hello(ALL_CAPS+("future.v2",),protocol_max=2)
@@ -372,6 +496,33 @@ def main(jm,engine,root):
         replay=child("--recover",local_root,port)
         require(replay["receipt_sha256"]==recovered["receipt_sha256"]
                 and replay["output_sha256"]==recovered["output_sha256"],"receipt replay mismatch")
+        # Confirmed missing/altered result must fail closed with valid receipt.
+        if sys.platform in {"win32","darwin"}:
+            valid=final.read_bytes()
+            final.write_bytes(b"altered")
+            try:
+                try:
+                    recover_local(local_root,port)
+                except Exception as exc:
+                    from local import LocalError
+                    require(isinstance(exc,LocalError),"wrong altered result rejection")
+                else:
+                    raise AssertionError("altered output accepted")
+            finally:
+                final.write_bytes(valid)
+            held=final.with_suffix(".held")
+            final.rename(held)
+            try:
+                try:
+                    recover_local(local_root,port)
+                except Exception as exc:
+                    from local import LocalError
+                    require(isinstance(exc,LocalError),"wrong missing result rejection")
+                else:
+                    raise AssertionError("missing output accepted")
+            finally:
+                held.rename(final)
+            require(digest(final)==executed["oracle"]["sha256"],"restored output mismatch")
         rotated.hello(READ_CAPS)
         read_grant=rotated.issue_receipt(ref,request_id)
         expect_denied(lambda:alien.read_receipt(ref,read_grant))
@@ -390,7 +541,7 @@ def main(jm,engine,root):
                  for k in executed["traffic"]}
         require(all(traffic[k]==0 for k in ("original_tx","candidate_tx","proxy_tx","preview_tx")),
                 "unexpected media transfer")
-        report={"status":"PASS","scope":"H3.3 isolated loopback mTLS; distinct processes, same lab UID",
+        report={"status":"PASS","scope":"isolated loopback mTLS; distinct processes, same lab principal",
                 "network_negatives":"PASS","render_calls":1,"restart_render_calls":0,
                 "oracle":executed["oracle"],"originals_unchanged":True,"core_media_roots_empty":True,
                 "lost_response_recovered":True,"rotated_credential_recovery":True,
@@ -400,7 +551,9 @@ def main(jm,engine,root):
                 "registration_wall_sec":executed["registration_wall_sec"],
                 "stage_sec":executed["stage_sec"],"staged_bytes":executed["staged_bytes"],
                 "engine":executed["engine"],"commit_headers_wall_sec":executed["commit_headers_wall_sec"],
-                "reconcile_process_wall_sec":reconcile,"native_win_mac":"NOT RUN",
+                "reconcile_process_wall_sec":reconcile,"native_platform":sys.platform if executed["native_preflight"] is not None else "NOT RUN",
+                "native_preflight":executed["native_preflight"],
+                "native_altered_missing":"PASS" if executed["native_preflight"] is not None else "NOT RUN",
                 "wan":"NOT RUN","physical_stop":"NOT RUN"}
     finally:
         try:
