@@ -13,10 +13,11 @@ from pathlib import Path
 import re
 import ssl
 import sys
-import time
+import stat
 
 from client import (TLSMetadataTransport, ChannelClient, ChannelError, check,
                     exact_dict, sha_value, validate_scope, private_key, READ_CAPS)
+sys.path.insert(0,str(Path(__file__).resolve().parent.parent/"companion_h3_2"))
 from local import Root, exclusive, regular, link_at, sync_dir, unlink_at
 from uuid import uuid4
 
@@ -76,8 +77,17 @@ class PairingClient(TLSMetadataTransport):
         return scope
 
 
+def private_root(path):
+    root=Root(path)
+    if os.name!="nt":
+        info=root.path.lstat()
+        check(info.st_uid==os.getuid() and stat.S_IMODE(info.st_mode)==0o700,
+              "private association directory required")
+    return root
+
+
 def persist_scope(root,scope,fingerprint):
-    root=Root(root)
+    root=private_root(root)
     scope=validate_scope(scope)
     check(sha_value(fingerprint),"invalid certificate fingerprint")
     record={"schema":1,"scope":scope,"fingerprint":fingerprint}
@@ -96,10 +106,10 @@ def persist_scope(root,scope,fingerprint):
 
 
 def load_scope(root,cert):
-    with Root(root).open() as fd,regular(fd,SCOPE_FILE) as stream:
+    with private_root(root).open() as fd,regular(fd,SCOPE_FILE) as stream:
         check(os.fstat(stream.fileno()).st_size<=4096,"invalid scope record")
         record=json.loads(stream.read())
-    check(exact_dict(record,{"schema","scope","fingerprint"}) and record["schema"]==1
+    check(exact_dict(record,{"schema","scope","fingerprint"}) and type(record["schema"]) is int and record["schema"]==1
           and record["fingerprint"]==cert_fingerprint(cert),"credential scope mismatch")
     return validate_scope(record["scope"])
 
@@ -117,7 +127,7 @@ def main():
     a=p.parse_args()
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         raise ChannelError("interactive terminal required")
-    root=Root(a.credential_dir)
+    root=private_root(a.credential_dir)
     if (root.path/SCOPE_FILE).exists():
         raise ChannelError("association already exists; use separate rotation directory")
     pair=PairingClient(a.host,a.port,a.ca,root.path/"device.crt",root.path/"device.key",
