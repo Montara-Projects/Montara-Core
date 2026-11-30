@@ -25,7 +25,7 @@ SCOPE_FILE = "paired-scope.json"
 
 
 def secret(value):
-    return isinstance(value,str) and re.fullmatch(r"[A-Za-z0-9_-]{32,128}",value) is not None
+    return isinstance(value,str) and re.fullmatch(r"[A-Za-z0-9_-]{43}",value) is not None
 
 
 def cert_fingerprint(path):
@@ -70,6 +70,11 @@ class PairingClient(TLSMetadataTransport):
         self.pending=None
         result=self._exchange("pair-confirm",{"code":code,"confirmation":approval["confirmation"]})
         check(exact_dict(result,{"scope"}) and result["scope"]==scope,"confirmed scope mismatch")
+        return self.reconcile(scope)
+
+    def reconcile(self,scope):
+        """Recover ambiguous confirmation by authenticated hello, never retry."""
+        scope=validate_scope(scope)
         client=ChannelClient(self.host,self.port,self.ca,self.cert,self.key,scope,
                              remote_lab=self.remote_lab)
         client.hello(READ_CAPS)
@@ -141,8 +146,16 @@ def main():
     approval=json.loads(getpass("Pega únicamente la aprobación JSON (entrada oculta): "))
     if input("¿Confirmar asociación local? [s/N] ").strip().lower()!="s":
         return
-    scope=pair.confirm(approval,expected_project=a.project,expected_origin=a.origin,
-                       expected_environment=a.environment)
+    try:
+        scope=pair.confirm(approval,expected_project=a.project,expected_origin=a.origin,
+                           expected_environment=a.environment)
+    except ChannelError:
+        # A failed local validation must never be bypassed by reconciliation.
+        if pair.pending is not None:
+            raise
+        if input("Confirmación incierta. ¿Consultar asociación sin repetirla? [s/N] ").strip().lower()!="s":
+            raise
+        scope=pair.reconcile(approval["scope"])
     persist_scope(root.path,scope,pair.fingerprint)
     print("Dispositivo asociado. La selección de originales y destino requiere autorización local separada.")
 

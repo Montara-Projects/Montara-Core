@@ -180,8 +180,7 @@ class Browser:
 
 def device_client(root,port,scope,credential="active",ca=None,host=HOST):
     directory=root/credential
-    if (directory/"paired-scope.json").exists():
-        require(load_scope(directory,directory/"device.crt")==scope,"persisted scope mismatch")
+    require(load_scope(directory,directory/"device.crt")==scope,"persisted scope mismatch")
     return ChannelClient(host,port,ca or root/"ca.pem",directory/"device.crt",
                          directory/"device.key",scope,remote_lab=True)
 
@@ -202,7 +201,11 @@ def remote_pair(root,port,label,project,origin):
 def device_action(root,port,action,label):
     settings=gate.read_settings(root)
     scope=settings["scope"]
-    client=device_client(root,port,scope,label)
+    directory=root/label
+    if (directory/"paired-scope.json").exists():
+        scope=load_scope(directory,directory/"device.crt")
+    client=ChannelClient(HOST,port,root/"ca.pem",directory/"device.crt",
+                         directory/"device.key",scope,remote_lab=True)
     payload=json.loads(sys.stdin.readline(8192))
     try:
         if action=="hello":
@@ -379,7 +382,8 @@ def main(jm,engine,root):
         require(paired["scope"]==scope,"pairing scope mismatch")
         action("raw-confirm","active",{"code":challenge["code"],"confirmation":approval["confirmation"]},accepted=False)
         action("replay",accepted=False)
-        core.channel.assign(owner,ref,scope["device"],request_id)
+        assigned=browser.post("/api/companion/assign",{"device_id":scope["device"],"ref":asdict(ref),"request_id":request_id,"consent":True})
+        require(assigned=={"assigned":True},"owner assignment missing")
         # Another OIDC owner and its device cannot access A's attempt.
         proc,other_challenge=pair_begin(local_root,port,"other",alien_project,settings.public_origin)
         other_approval=approve(alien,other_challenge,alien_project)
@@ -402,9 +406,13 @@ def main(jm,engine,root):
         proc=None
         require(rotated["scope"]==scope,"rotation scope")
         action("hello",accepted=False)
-        recovered=run_device("--recover",local_root,port)
         intent=Publication(local_root/"exports").read_intent(ref.id)
         final=local_root/"exports"/intent["filename"]
+        final.write_bytes(b"existing local destination")
+        collision=run_device("--recover-negative",local_root,port)
+        require(collision=={"rejected":True} and final.read_bytes()==b"existing local destination","destination overwritten")
+        final.unlink()
+        recovered=run_device("--recover",local_root,port)
         require(gate.digest(final)==executed["oracle"]["sha256"],"publication hash")
         (local_root/"work"/ref.id/"engine/candidate.mp4").unlink()
         replay=run_device("--recover",local_root,port)
@@ -437,7 +445,7 @@ def main(jm,engine,root):
             "pairing":"PASS","remote_negatives":"PASS","rotation_revocation":"PASS",
             "render_calls":1,"restart_render_calls":0,"oracle":executed["oracle"],
             "engine":executed["engine"],"local_publication":"PASS","originals_unchanged":True,
-            "core_media_roots_empty":True,"receipt_replay":"PASS","altered_missing":"PASS",
+            "core_media_roots_empty":True,"receipt_replay":"PASS","altered_missing":"PASS","destination_collision":"PASS",
             "http_body_bytes_selected_clients":traffic,"opaque_tcp_relay_bytes":network,
             "traffic_scope":"selected pairing/execute/recover HTTP body counters, excludes negative requests and confirmation hello; TCP ciphertext forwarded by relay, not payload classifier",
             "native_av_reruns":0,"wan":"NOT RUN","production_pki":"NOT RUN"}
