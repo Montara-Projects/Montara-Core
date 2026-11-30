@@ -1,6 +1,7 @@
-"""Package smoke only: user code slots, rejected corruption, safe selection.
+"""Final package smoke + one installed synthetic lifecycle gate per OS.
 
-No network to Core, no credentials generated, no render or installed-device UX.
+The smoke uses no credentials; the separate gate creates temporary lab identities.
+No AV or human installation. macOS additionally runs pending exact Engine tests.
 """
 import hashlib
 import json
@@ -89,6 +90,7 @@ def test(source,commit,wheels,renderer,engine,output,build_run):
         print("INSTALLED_LIFECYCLE_GATE_START",flush=True)
         subprocess.run([str(python_at(installed)),"-I","-B",str(gate),"--release",str(installed),"--source",str(source),"--renderer",str(renderer),"--engine",str(engine)],cwd=separate,check=True,timeout=600)
         print(action("verify",output,old),end="")
+        assert all(sha(separate/n)==v for n,v in before.items()),"marker state changed"
         if sys.platform=="darwin":
             # Exact pending Engine tests, installed wheel only, no render.
             print("MAC_NATIVE_ENGINE_GATE_START",flush=True)
@@ -99,7 +101,10 @@ def test(source,commit,wheels,renderer,engine,output,build_run):
     # Digest sidecar is an inventory, not a signature.
     output.with_suffix(".sha256").write_text(old+"\n",encoding="ascii")
     with zipfile.ZipFile(output) as z:
-        output.with_suffix(".manifest.json").write_bytes(z.read("manifest.json"))
+        manifest=output.with_suffix(".manifest.json")
+        manifest.write_bytes(z.read("manifest.json"))
+    print("FINAL_PACKAGE_SHA256="+old,flush=True)
+    print("FINAL_MANIFEST_SHA256="+sha(manifest),flush=True)
 
 if __name__=="__main__":
     # -I drops script directory; workflow bootstraps this module explicitly.
