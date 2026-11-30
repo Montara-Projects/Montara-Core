@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 import ssl
 import stat
+import time
 from uuid import UUID, uuid4
 
 from montara_core.domain.execution import canonical_json, stage_semantics
@@ -32,6 +33,13 @@ OPS = {
 
 class ChannelError(RuntimeError):
     """Sanitized failure; never include an untrusted body, token or local path."""
+
+
+class ChannelRejected(ChannelError):
+    """Authenticated HTTP refusal, distinct from unavailable transport."""
+    def __init__(self,status):
+        super().__init__("channel operation rejected")
+        self.status=status
 
 
 class ResponseLost(ChannelError):
@@ -185,7 +193,7 @@ class TLSMetadataTransport:
             self.traffic["requests_sent"] += 1
             response = conn.getresponse()
             if response.status != 200:
-                raise ChannelError("channel operation rejected")
+                raise ChannelRejected(response.status)
             if discard_response:
                 check(operation == "commit")
                 # Successful headers received, response body intentionally unread.
@@ -283,3 +291,78 @@ class ChannelClient(TLSMetadataTransport):
 
     def read_receipt(self, ref, grant):
         return self._operate("read-receipt", ref, grant=grant)
+
+
+LIFECYCLE="lifecycle.v1"
+
+
+class LifecycleClient(ChannelClient):
+    """Opt-in extension; legacy ChannelClient keeps its exact wire format."""
+    operations=ChannelClient.operations | {"discover","status","register-original"}
+
+    def hello(self,capabilities=ALL_CAPS+(LIFECYCLE,),*,protocol_min=1,protocol_max=1):
+        self.negotiated=frozenset()
+        check(protocol_min==protocol_max==1 and LIFECYCLE in capabilities)
+        result=self._exchange("hello",{"protocol_min":1,"protocol_max":1,
+            "capabilities":list(capabilities),"issued_at":int(time.time())})
+        check(exact_dict(result,{"protocol","capabilities","scope"}) and type(result["protocol"]) is int
+              and result["protocol"]==1 and result["scope"]==self.expected_scope)
+        got=result["capabilities"]
+        check(isinstance(got,list) and all(isinstance(v,str) for v in got)
+              and LIFECYCLE in got and set(got)<=set(capabilities)&set(ALL_CAPS+(LIFECYCLE,)),
+              "lifecycle capability unavailable")
+        self.negotiated=frozenset(got)
+        return result
+
+    def _exchange(self,operation,payload,**kwargs):
+        if operation!="hello":
+            check(LIFECYCLE in self.negotiated,"lifecycle not negotiated")
+            caps=list(payload.get("capabilities",[]))
+            if operation in {"discover","status","register-original"}:
+                caps=list(EXPORT_CAPS if operation!="register-original" else ("relink.sha256.v1",))
+            check(set(caps).issubset(self.negotiated),"operation capability not negotiated")
+            if LIFECYCLE not in caps:
+                caps.append(LIFECYCLE)
+            payload={**payload,"capabilities":caps,"issued_at":int(time.time()),"protocol":1}
+        return super()._exchange(operation,payload,**kwargs)
+
+    def _assignment(self,value):
+        check(exact_dict(value,{"ref","request_id","state","envelope"}))
+        ref=validated_ref(value["ref"])
+        check(bounded_key(value["request_id"]) and value["state"] in
+              {"running","succeeded","failed","cancelled","interrupted","superseded"})
+        if value["state"]=="running":
+            from local import validate_envelope
+            from montara_core.domain.companion import envelope_digest
+            scope={**self.expected_scope,"job":ref["job_id"],"task":ref["task_id"],
+                   "attempt":ref["id"],"generation":ref["generation"],"operation":"export"}
+            envelope=value["envelope"]
+            check(isinstance(envelope,dict))
+            validate_envelope(envelope,envelope_digest(envelope),scope,value["request_id"])
+        else:
+            check(value["envelope"] is None)
+        return value
+
+    def discover(self):
+        value=self._exchange("discover",{})
+        check(exact_dict(value,{"assignments"}) and isinstance(value["assignments"],list)
+              and len(value["assignments"])<=1)
+        return [self._assignment(x) for x in value["assignments"]]
+
+    def status(self,ref):
+        ref=validated_ref(ref)
+        value=self._assignment(self._exchange("status",{"ref":ref}))
+        check(value["ref"]==ref,"different attempt")
+        return value
+
+    def register_original(self,selection_id,kind,digest,size):
+        check(uuid4_value(selection_id) and kind in {"video","audio"} and sha_value(digest)
+              and type(size) is int and 0<size<=32*1024*1024)
+        value=self._exchange("register-original",{"selection_id":selection_id,"kind":kind,
+            "role":"original","sha256":digest,"size_bytes":size,"consent":True})
+        check(exact_dict(value,{"representation_id","revision","sha256","size_bytes","kind","role","location_id"})
+              and all(uuid4_value(value[k]) for k in ("representation_id","location_id"))
+              and type(value["revision"]) is int and value["revision"]>0
+              and (value["sha256"],value["size_bytes"],value["kind"],value["role"])==
+              (digest,size,kind,"original"))
+        return value

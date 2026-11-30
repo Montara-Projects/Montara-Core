@@ -31,3 +31,6 @@ jobs:
 
       - name: Pairing native custody, no AV
         run: python -m unittest discover -s experiments/companion_h3_3 -p test_pairing.py -v
+
+      - name: Lifecycle native state transitions, no AV
+        run: python -m unittest discover -s experiments/companion_h3_3 -p test_lifecycle.py -v
