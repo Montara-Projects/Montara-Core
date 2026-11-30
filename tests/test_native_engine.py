@@ -1,5 +1,6 @@
 """OS boundary tests, no audiovisual execution."""
 from pathlib import Path
+from types import SimpleNamespace
 import subprocess
 import sys
 import tempfile
@@ -8,11 +9,11 @@ import time
 import unittest
 from unittest.mock import patch
 from montara_core.adapters.native_engine_process import (
-    NativeStopped, NativeStopUnconfirmed, native_env, plain_path, run_native,
+    NativeStopped, NativeStopUnconfirmed, NativeTimeoutDrained, native_env, plain_path, run_native,
 )
 from montara_core.adapters.zucker_engine import (
     ZuckerEngineAdapter, EngineExecutionError, EngineStopped, EngineStopUnconfirmed,
-    _media_capture, _stop_scope,
+    EngineTimeoutDrained, _media_capture, _run_renderer_supervised, _stop_scope,
 )
 
 
@@ -24,8 +25,8 @@ class NativeBoundaryTests(unittest.TestCase):
             with self.assertRaisesRegex(EngineExecutionError, "preflight"):
                 adapter.execute(None)
 
-    @unittest.skipUnless(sys.platform in ("win32", "darwin"), "native OS only")
-    def test_native_process_success_and_timeout(self):
+    @unittest.skipUnless(sys.platform in ("win32", "darwin", "linux"), "supported OS only")
+    def test_native_process_success_and_renderer_timeout_drained(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
             home, temp = root / "home", root / "tmp"
@@ -38,15 +39,28 @@ class NativeBoundaryTests(unittest.TestCase):
             self.assertIn(b"native-ok", (root / "ok.log").read_bytes())
             marker = root / "late"
             started = root / "started"
-            child = "import pathlib,sys,time; time.sleep(5); pathlib.Path(sys.argv[1]).write_text('late')"
-            parent = ("import subprocess,sys,time,pathlib; "
-                      "subprocess.Popen([sys.executable,'-I','-c',sys.argv[1],sys.argv[2]]); "
-                      "pathlib.Path(sys.argv[3]).write_text('started'); time.sleep(30)")
+            child = ("import pathlib,sys,time; pathlib.Path(sys.argv[2]).write_text('started'); "
+                     "time.sleep(5); pathlib.Path(sys.argv[1]).write_text('late')")
+            parent = ("import subprocess,sys,time; "
+                      "subprocess.Popen([sys.executable,'-I','-c',sys.argv[1],sys.argv[2],sys.argv[3]]); "
+                      "time.sleep(30)")
+            adapter = ZuckerEngineAdapter(root, root)
+            spec = SimpleNamespace(workspace=root)
             with (root / "timeout.log").open("xb") as log:
-                with self.assertRaises(subprocess.TimeoutExpired):
-                    run_native([sys.executable, "-I", "-c", parent, child, str(marker), str(started)],
-                               cwd=root, env=env, log=log, timeout=3)
-            self.assertTrue(started.exists(), "child launch not demonstrated")
+                def render(_spec):
+                    return _run_renderer_supervised(
+                        [sys.executable, "-I", "-c", parent, child, str(marker), str(started)],
+                        cwd=root, env=env, log=log, timeout=3, stop_requested=lambda: False)
+                with patch.object(adapter, "_render_checked", side_effect=render):
+                    with self.assertRaises(EngineTimeoutDrained) as stopped:
+                        adapter.execute(spec, stop_requested=lambda: False)
+            self.assertIsInstance(stopped.exception, EngineStopped)
+            self.assertIsInstance(stopped.exception.__cause__, NativeTimeoutDrained)
+            self.assertIsInstance(stopped.exception.__cause__, subprocess.TimeoutExpired)
+            self.assertEqual(stopped.exception.__cause__.timeout, 3)
+            self.assertEqual(stopped.exception.__cause__.cmd, "supervised command")
+            self.assertIsNone(_stop_scope.get())
+            self.assertTrue(started.exists(), "descendant launch not demonstrated")
             time.sleep(3)
             self.assertFalse(marker.exists(), "child escaped supervision")
 
@@ -135,8 +149,48 @@ class NativeBoundaryTests(unittest.TestCase):
     def test_unconfirmed_is_not_reported_as_stopped(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
-            with (root / "test.log").open("xb") as log, \
-                 patch("montara_core.adapters.native_engine_process._wait_group", return_value=False):
-                with self.assertRaises(NativeStopUnconfirmed):
-                    run_native([sys.executable, "-I", "-c", "import time; time.sleep(30)"],
-                               cwd=root, env=dict(__import__("os").environ), log=log, timeout=.2)
+            adapter = ZuckerEngineAdapter(root, root)
+            spec = SimpleNamespace(workspace=root)
+            from montara_core.adapters import native_engine_process as native
+            original_wait = native._wait_group
+            def lose_proof(pgid, seconds):
+                self.assertTrue(original_wait(pgid, seconds), "fixture group failed to drain")
+                return False
+            with (root / "test.log").open("xb") as log:
+                def render(_spec):
+                    return _run_renderer_supervised(
+                        [sys.executable, "-I", "-c", "import time; time.sleep(30)"],
+                        cwd=root, env=dict(__import__("os").environ), log=log, timeout=.2)
+                with patch.object(native, "_wait_group", side_effect=lose_proof), \
+                     patch.object(adapter, "_render_checked", side_effect=render):
+                    with self.assertRaises(EngineStopUnconfirmed) as uncertain:
+                        adapter.execute(spec, stop_requested=lambda: False)
+            self.assertIsInstance(uncertain.exception.__cause__, NativeStopUnconfirmed)
+            self.assertNotIsInstance(uncertain.exception, EngineStopped)
+            self.assertIsNone(_stop_scope.get())
+
+    def test_non_renderer_or_unproven_timeout_does_not_confirm_stop(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "engine").mkdir()
+            adapter = ZuckerEngineAdapter(root, root)
+            spec = SimpleNamespace(workspace=root)
+            with (root / "test.log").open("xb") as log:
+                def render(_spec):
+                    return _run_renderer_supervised(
+                        [sys.executable], cwd=root, env={}, log=log, timeout=3)
+                with patch("montara_core.adapters.zucker_engine.run_native",
+                           side_effect=subprocess.TimeoutExpired("unproven", 3)), \
+                     patch.object(adapter, "_render_checked", side_effect=render):
+                    with self.assertRaises(EngineExecutionError) as generic:
+                        adapter.execute(spec, stop_requested=lambda: False)
+                self.assertNotIsInstance(generic.exception, EngineStopped)
+            def probe(_spec):
+                return _media_capture([sys.executable], timeout=3)
+            with patch("montara_core.adapters.zucker_engine.run_native",
+                       side_effect=NativeTimeoutDrained("supervised command", 3)), \
+                 patch.object(adapter, "_render_checked", side_effect=probe):
+                with self.assertRaises(EngineExecutionError) as generic:
+                    adapter.execute(spec, stop_requested=lambda: False)
+            self.assertNotIsInstance(generic.exception, EngineStopped)
+            self.assertIsNone(_stop_scope.get())
