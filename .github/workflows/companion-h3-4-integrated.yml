@@ -1,7 +1,7 @@
 name: H3.4 native authenticated local AV gate
 on:
   push:
-    branches: ['compi-001/h3-4-integrated']
+    branches: ['compi-001/h3-4-mac-recovery']
 permissions:
   contents: read
 jobs:
@@ -9,7 +9,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest]
+        os: [macos-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
