@@ -52,8 +52,7 @@ class SQLiteCompanionStore(SQLiteDatabase):
             raise TransitionError("grant denied")
         return hashlib.sha256(token.encode("ascii")).hexdigest()
 
-    @staticmethod
-    def _sources(db, job, document):
+    def _sources(self, db, job, document, device_id):
         result = []
         for item in document["inputs"]:
             row = db.execute("SELECT r.revision,r.sha256,r.size_bytes,a.kind FROM representations r "
@@ -63,12 +62,37 @@ class SQLiteCompanionStore(SQLiteDatabase):
                 raise StorageError("snapshot source mismatch")
             locations = [r[0] for r in db.execute("SELECT id FROM media_locations WHERE representation_id=? "
                          "ORDER BY id",(item["representation_id"],))]
+            if self._lifecycle_enabled:
+                declared=db.execute("SELECT location_id,device_id FROM lifecycle_originals WHERE representation_id=?",(item["representation_id"],)).fetchone()
+                if declared is not None:
+                    if declared[1]!=device_id:
+                        raise TransitionError("original declared by another device")
+                    locations=[declared[0]]
             if not locations:
                 raise StorageError("no authorized catalog location")
             # H2 catalog only registers originals; never accept caller role.
             result.append({**item,"revision":row[0],"kind":row[3],"role":"original",
                            "catalog_location_ids":locations})
         return result
+
+    def _seal_delivery(self,db,job,document,ref,scope,request_id,row):
+        validate_pilot_snapshot(document)
+        if document["stage_semantics"]["id"] != PROFILE:
+            raise TransitionError("unsupported snapshot profile")
+        if row is None:
+            envelope = {"schema":1,"protocol":PROTOCOL,"capability":CAPABILITY,"profile":PROFILE,
+                        "scope":scope,"request_id":request_id,"snapshot_sha256":snapshot_digest(document),
+                        "snapshot":document,"sources":self._sources(db,job,document,scope["device"]),
+                        "max_candidate_bytes":MAX_CANDIDATE_BYTES}
+            if db.execute("SELECT 1 FROM companion_deliveries WHERE request_id=?", (request_id,)).fetchone():
+                raise TransitionError("delivery request conflict")
+            db.execute("INSERT INTO companion_deliveries(attempt_id,request_id,envelope) VALUES (?,?,?)",
+                       (ref.id,request_id,canonical_json(envelope)))
+            return envelope
+        envelope = json.loads(row[1])
+        if row[0]!=request_id or envelope["scope"]!=scope:
+            raise TransitionError("delivery conflict")
+        return envelope
 
     def issue_companion(self, actor, ref, device_id, origin, environment, request_id, now, ttl, operation, *, peer=None):
         with self._connection() as db:
@@ -86,20 +110,7 @@ class SQLiteCompanionStore(SQLiteDatabase):
                 validate_pilot_snapshot(document)
                 if document["stage_semantics"]["id"] != PROFILE:
                     raise TransitionError("unsupported snapshot profile")
-                if row is None:
-                    envelope = {"schema":1,"protocol":PROTOCOL,"capability":CAPABILITY,"profile":PROFILE,
-                                "scope":scope,"request_id":request_id,"snapshot_sha256":snapshot_digest(document),
-                                "snapshot":document,"sources":self._sources(db,job,document),
-                                "max_candidate_bytes":MAX_CANDIDATE_BYTES}
-                    if db.execute("SELECT 1 FROM companion_deliveries WHERE request_id=?", (request_id,)).fetchone():
-                        raise TransitionError("delivery request conflict")
-                    db.execute("INSERT INTO companion_deliveries(attempt_id,request_id,envelope) VALUES (?,?,?)",
-                               (ref.id,request_id,canonical_json(envelope)))
-                else:
-                    # Do not recompute the sealed envelope on reauthorization.
-                    envelope = json.loads(row[1])
-                    if row[0] != request_id or envelope["scope"] != scope:
-                        raise TransitionError("delivery conflict")
+                envelope = self._seal_delivery(db,job,document,ref,scope,request_id,row)
             elif operation == "receipt":
                 if job.state != JobState.SUCCEEDED or row is None or row[2] is None:
                     raise TransitionError("receipt not committed")
