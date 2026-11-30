@@ -53,6 +53,14 @@ def test(source,commit,wheels,renderer,engine,output,build_run):
             z.writestr("../escape",b"denied")
         action("install",invalid,sha(invalid),False)
         assert not code.exists() and not (scratch/"escape").exists()
+        corrupt=scratch/"corrupt.zip"
+        with zipfile.ZipFile(output) as original,zipfile.ZipFile(corrupt,"x") as bad:
+            for info in original.infolist():
+                raw=original.read(info.filename)
+                if info.filename=="app/companion_h3_3/client.py": raw+=b"\n# tampered\n"
+                bad.writestr(info,raw)
+        action("install",corrupt,sha(corrupt),False)
+        assert not code.exists()
         # Two separate verified code slots. The second uses identical sources
         # and a distinct build label, not a purported different client version.
         print(action("install",output,old),end="")
@@ -66,7 +74,7 @@ def test(source,commit,wheels,renderer,engine,output,build_run):
         # No default pointer. Re-select previous verified slot; no state writes.
         print(action("verify",output,old),end="")
         installed=code/old
-        assert "usage:" in command([python_at(installed),"-I","-B",installed/"app/launch.py","lifecycle","--help"],cwd=separate).lower()
+        assert "usage:" in call(["run","--archive",output,"--sha256",old,"--root",code,*args,"--entry","lifecycle","--","--help"]).lower()
         assert {p.name:sha(p) for p in separate.iterdir()}==before
         victim=code/new/"app/companion_h3_3/client.py"
         with victim.open("ab") as f: f.write(b"\n# test corruption\n")
