@@ -49,6 +49,7 @@ def encoded(obj):
 
 def target():
     require(sys.platform in ("win32","darwin"),"native OS required")
+    if os.name!="nt": require(os.getuid()!=0,"root installation refused")
     require(sys.version_info[:3]==(3,12,10),"Python 3.12.10 required")
     return {"platform":sys.platform,"machine":platform.machine().lower(),
             "python":platform.python_version(),"python_sha256":sha(Path(sys._base_executable).resolve())}
@@ -70,14 +71,17 @@ def filename(name):
                     for part in p.parts),"unsafe member")
     return p
 
-def command(args,cwd=None):
+def clean_env():
     env=os.environ.copy()
     for k in tuple(env):
         if k.startswith(("PYTHON","PIP_","GIT_CONFIG","GIT_DIR","GIT_WORK_TREE")):
             env.pop(k)
     env.update(PIP_CONFIG_FILE=os.devnull,PIP_DISABLE_PIP_VERSION_CHECK="1",
                GIT_CONFIG_NOSYSTEM="1",GIT_CONFIG_GLOBAL=os.devnull,GIT_OPTIONAL_LOCKS="0")
-    return subprocess.check_output([str(a) for a in args],cwd=cwd,env=env,
+    return env
+
+def command(args,cwd=None):
+    return subprocess.check_output([str(a) for a in args],cwd=cwd,env=clean_env(),
                                    stderr=subprocess.STDOUT,timeout=240,text=True).strip()
 
 def checkout(path,revision):
@@ -163,7 +167,7 @@ def verify(archive,expected):
         require(len({n.casefold() for n in names})==len(names),"duplicate member")
         for x in entries:
             filename(x.filename)
-            require(not x.is_dir() and not stat.S_ISLNK(x.external_attr>>16),"nonregular archive member")
+            require(not x.is_dir() and stat.S_IFMT(x.external_attr>>16) in (0,stat.S_IFREG),"nonregular archive member")
         require(MANIFEST in names and z.getinfo(MANIFEST).file_size<=1024**2,"manifest size")
         m=json.loads(z.read(MANIFEST))
         require(m["format"]==1 and m["scope"]=="synthetic-laboratory-only" and
@@ -201,7 +205,10 @@ def private(path,native,create=False):
         else: path.mkdir(mode=0o700)
     plain(path)
     require(path.is_dir(),"private directory required")
-    if native: native.verify_private(path)
+    if native:
+        import ctypes
+        require(ctypes.windll.kernel32.GetDriveTypeW(str(path.anchor))==3,"local fixed drive required")
+        native.verify_private(path)
     else:
         s=path.lstat()
         require(s.st_uid==os.getuid() and stat.S_IMODE(s.st_mode)==0o700,"private code root required")
@@ -260,7 +267,7 @@ def install(a):
     venv.EnvBuilder(with_pip=True,symlinks=False).create(release/"venv")
     py=python_at(release)
     wheel_paths=[release/w["file"] for w in m["wheels"].values()]
-    command([py,"-I","-B","-m","pip","install","--no-index","--no-deps","--no-compile",*wheel_paths])
+    command([py,"-I","-B","-m","pip","install","--no-index","--no-deps","--no-compile","--no-cache-dir",*wheel_paths])
     command([py,"-I","-B","-m","pip","check"])
     for n,v in m["files"].items():
         require(sha(release/n)==v["sha256"],"package payload changed")
@@ -304,11 +311,13 @@ def main():
     b.add_argument("--wheels",type=Path,required=True)
     b.add_argument("--output",type=Path,required=True)
     b.add_argument("--build-run",required=True)
-    for action in ("install","verify","preflight"):
+    for action in ("install","verify","preflight","run"):
         p=sub.add_parser(action)
         p.add_argument("--archive",type=Path,required=True)
         p.add_argument("--sha256",required=True)
         p.add_argument("--root",type=Path,required=True)
+    sub.choices["run"].add_argument("--entry",choices=("pairing","lifecycle"),required=True)
+    sub.choices["run"].add_argument("client_args",nargs=argparse.REMAINDER)
     for p in sub.choices.values():
         p.add_argument("--renderer",type=Path,required=True)
         p.add_argument("--engine",type=Path,required=True)
@@ -323,7 +332,14 @@ def main():
                   "ZuckerEngineAdapter(Path(sys.argv[1]),Path(sys.argv[2])).preflight_native()")
             command([python_at(release),"-I","-B","-c",code,a.renderer,a.engine],cwd=a.root)
             print("INSTALLED_NATIVE_TOOLCHAIN_PREFLIGHT=PASS; RENDERS=0")
-        print("INSTALLED_PACKAGE_VERIFIED=PASS")
+        print("INSTALLED_PACKAGE_VERIFIED=PASS",flush=True)
+        if a.action=="run":
+            args=a.client_args
+            require(args and args[0]=="--","client arguments require -- separator")
+            # Inherited terminal for local consent; no shell or auto-start.
+            result=subprocess.run([str(python_at(release)),"-I","-B",str(release/"app/launch.py"),a.entry,*args[1:]],
+                                  cwd=a.root,env=clean_env())
+            raise SystemExit(result.returncode)
 
 if __name__=="__main__":
     try: main()
