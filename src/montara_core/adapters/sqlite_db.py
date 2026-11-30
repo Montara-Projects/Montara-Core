@@ -161,10 +161,42 @@ _COMPANION_DDL = (
 )
 _SCHEMA_6 = _SCHEMA_5 + _COMPANION_DDL
 
+_CHANNEL_DDL = (
+    """CREATE TABLE channel_devices (
+        id TEXT PRIMARY KEY NOT NULL,
+        owner_id TEXT NOT NULL REFERENCES accounts(id),
+        project_id TEXT NOT NULL REFERENCES projects(id),
+        origin TEXT NOT NULL,
+        environment TEXT NOT NULL,
+        revoked INTEGER NOT NULL CHECK(revoked IN (0,1))
+    )""",
+    """CREATE TABLE channel_credentials (
+        fingerprint TEXT PRIMARY KEY NOT NULL CHECK(length(fingerprint)=64),
+        device_id TEXT NOT NULL REFERENCES channel_devices(id),
+        expires INTEGER NOT NULL,
+        revoked INTEGER NOT NULL CHECK(revoked IN (0,1))
+    )""",
+    """CREATE UNIQUE INDEX channel_active_credential ON channel_credentials(device_id) WHERE revoked=0""",
+    """CREATE TABLE channel_assignments (
+        attempt_id TEXT PRIMARY KEY NOT NULL REFERENCES attempts(id),
+        device_id TEXT NOT NULL REFERENCES channel_devices(id),
+        request_id TEXT NOT NULL UNIQUE
+    )""",
+    """CREATE TABLE channel_nonces (
+        fingerprint TEXT NOT NULL REFERENCES channel_credentials(fingerprint),
+        nonce TEXT NOT NULL,
+        PRIMARY KEY(fingerprint,nonce)
+    )""",
+)
+_SCHEMA_7 = _SCHEMA_6 + _CHANNEL_DDL
+
 
 class SQLiteDatabase:
-    def __init__(self, path: Path, *, enable_companion=False) -> None:
+    def __init__(self, path: Path, *, enable_companion=False, enable_channel=False) -> None:
+        if enable_channel and not enable_companion:
+            raise StorageError("channel requires companion")
         self._companion_enabled = enable_companion
+        self._channel_enabled = enable_channel
         self._path = Path(path)
         if not self._path.is_absolute() or not self._path.parent.is_dir():
             raise StorageError("database requires an absolute path and existing directory")
@@ -270,7 +302,16 @@ class SQLiteDatabase:
                 self._validate_schema(connection, _SCHEMA_6)
                 if connection.execute("PRAGMA foreign_key_check").fetchone():
                     raise StorageError("invalid foreign keys in companion database")
-            elif version != SCHEMA_VERSION:
+                if self._channel_enabled:
+                    for statement in _CHANNEL_DDL:
+                        connection.execute(statement)
+                    connection.execute("PRAGMA user_version = 7")
+                    version = 7
+            if version == 7 and self._channel_enabled:
+                self._validate_schema(connection, _SCHEMA_7)
+                if connection.execute("PRAGMA foreign_key_check").fetchone():
+                    raise StorageError("invalid channel foreign keys")
+            elif version not in (SCHEMA_VERSION, 6) or (version == 6 and not self._companion_enabled):
                 raise StorageError("unsupported database schema version")
 
     @staticmethod

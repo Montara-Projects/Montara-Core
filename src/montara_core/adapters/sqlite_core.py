@@ -8,15 +8,16 @@ from montara_core.adapters.sqlite_projects import SQLiteProjectStore
 from montara_core.adapters.sqlite_publication import SQLitePublicationStore
 from montara_core.adapters.sqlite_identity import SQLiteIdentityStore
 from montara_core.adapters.sqlite_companion import SQLiteCompanionStore
+from montara_core.adapters.sqlite_channel import SQLiteChannelStore
 
 
-class SQLiteCoreStore(SQLiteProjectStore, SQLiteJobStore, SQLiteMediaStore, SQLitePublicationStore, SQLiteIdentityStore, SQLiteCompanionStore):
+class SQLiteCoreStore(SQLiteProjectStore, SQLiteJobStore, SQLiteMediaStore, SQLitePublicationStore, SQLiteIdentityStore, SQLiteCompanionStore, SQLiteChannelStore):
     """All ports share one initialized database; no new persistence authority."""
 
     def __init__(self, path: Path, local: LocalMedia | None = None,
-                 artifact_root: Path | None = None, pilot=None, fixture_bank=None, *, enable_companion=False) -> None:
+                 artifact_root: Path | None = None, pilot=None, fixture_bank=None, *, enable_companion=False, enable_channel=False) -> None:
         self._local = local
         self._artifact_root = artifact_root
         self._pilot = pilot
         self._fixture_bank = fixture_bank
-        super().__init__(path, enable_companion=enable_companion)
+        super().__init__(path, enable_companion=enable_companion, enable_channel=enable_channel)

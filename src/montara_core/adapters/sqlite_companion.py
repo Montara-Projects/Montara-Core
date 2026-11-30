@@ -6,6 +6,7 @@ manifest is trusted, no paths or media bytes enter this boundary.
 import hashlib
 import json
 import secrets
+import time
 from montara_core.adapters.sqlite_db import SQLiteDatabase
 from montara_core.adapters.sqlite_jobs import SQLiteJobStore
 from montara_core.adapters.sqlite_publication import SQLitePublicationStore
@@ -30,12 +31,14 @@ class SQLiteCompanionStore(SQLiteDatabase):
                 "project": project, "job": ref.job_id, "task": ref.task_id,
                 "attempt": ref.id, "generation": ref.generation, "operation": "export"}
 
-    def _local_authority(self, db, actor, ref):
+    def _local_authority(self, db, actor, ref, peer=None, binding=None):
         if not self._companion_enabled:
             raise TransitionError("companion disabled")
         job, document = SQLitePublicationStore._export_authority(db, actor, ref)
         if not db.execute("SELECT 1 FROM companion_tasks WHERE task_id=?", (ref.task_id,)).fetchone():
             raise TransitionError("not a companion task")
+        if self._channel_enabled:
+            self.check_channel_peer(db, peer, actor, ref, job.project_id, binding)
         return job, document
 
     @staticmethod
@@ -67,11 +70,15 @@ class SQLiteCompanionStore(SQLiteDatabase):
                            "catalog_location_ids":locations})
         return result
 
-    def issue_companion(self, actor, ref, device_id, origin, environment, request_id, now, ttl, operation):
+    def issue_companion(self, actor, ref, device_id, origin, environment, request_id, now, ttl, operation, *, peer=None):
         with self._connection() as db:
             db.execute("BEGIN IMMEDIATE")
-            job, document = self._local_authority(db, actor, ref)
+            job, document = self._local_authority(db, actor, ref, peer, (device_id,origin,environment))
+            if self._channel_enabled:
+                now = int(time.time())
             scope = self._scope(actor, ref, device_id, origin, environment, job.project_id)
+            if self._channel_enabled:
+                self.check_channel_request(db, ref, request_id)
             row = self._delivery(db, ref)
             if operation == "execute":
                 if job.state != JobState.RUNNING:
@@ -109,8 +116,10 @@ class SQLiteCompanionStore(SQLiteDatabase):
                        (self._token_hash(token),ref.id,operation,now+ttl))
             return token,envelope
 
-    def _authorized(self, db, actor, ref, device_id, origin, environment, grant, now, operation):
-        job, document = self._local_authority(db, actor, ref)
+    def _authorized(self, db, actor, ref, device_id, origin, environment, grant, now, operation, peer=None):
+        job, document = self._local_authority(db, actor, ref, peer, (device_id,origin,environment))
+        if self._channel_enabled:
+            now = int(time.time())
         row = self._delivery(db,ref)
         if row is None:
             raise TransitionError("grant denied")
@@ -124,10 +133,10 @@ class SQLiteCompanionStore(SQLiteDatabase):
         return job,document,row,envelope
 
     def authorize_companion_execution(self, actor, ref, device_id, origin, environment, grant,
-                                      envelope_sha256, now):
+                                      envelope_sha256, now, *, peer=None):
         with self._connection() as db:
             db.execute("BEGIN")
-            job,_,row,envelope = self._authorized(db,actor,ref,device_id,origin,environment,grant,now,"execute")
+            job,_,row,envelope = self._authorized(db,actor,ref,device_id,origin,environment,grant,now,"execute",peer)
             if job.state != JobState.RUNNING or row[2] is not None:
                 raise TransitionError("execution no longer authorized; reconcile receipt")
             if envelope_digest(envelope) != envelope_sha256:
@@ -135,10 +144,10 @@ class SQLiteCompanionStore(SQLiteDatabase):
             return envelope
 
     def commit_companion(self, actor, ref, device_id, origin, environment, grant,
-                         envelope_sha256, candidate_manifest, location_id, now):
+                         envelope_sha256, candidate_manifest, location_id, now, *, peer=None):
         with self._connection() as db:
             db.execute("BEGIN IMMEDIATE")
-            job,document,row,envelope = self._authorized(db,actor,ref,device_id,origin,environment,grant,now,"execute")
+            job,document,row,envelope = self._authorized(db,actor,ref,device_id,origin,environment,grant,now,"execute",peer)
             if envelope_digest(envelope) != envelope_sha256:
                 raise TransitionError("delivery fingerprint mismatch")
             try:
@@ -172,10 +181,10 @@ class SQLiteCompanionStore(SQLiteDatabase):
             SQLitePublicationStore._commit_export(db,ref)
             return receipt
 
-    def read_companion_receipt(self, actor, ref, device_id, origin, environment, grant, now):
+    def read_companion_receipt(self, actor, ref, device_id, origin, environment, grant, now, *, peer=None):
         with self._connection() as db:
             db.execute("BEGIN")
-            job,_,row,_ = self._authorized(db,actor,ref,device_id,origin,environment,grant,now,"receipt")
+            job,_,row,_ = self._authorized(db,actor,ref,device_id,origin,environment,grant,now,"receipt",peer)
             if job.state != JobState.SUCCEEDED or job.result != ref.id or row[2] is None:
                 raise TransitionError("receipt not committed")
             return json.loads(row[2])

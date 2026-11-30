@@ -1,0 +1,84 @@
+"""Trusted operator and authenticated device protocol. No HTTP actor/clock claims."""
+import time
+from montara_core.domain.channel import (CAPABILITIES, ChannelDenied, MAX_CREDENTIAL_SECONDS,
+    fingerprint, validate_binding, negotiate)
+from montara_core.domain.companion import CAPABILITY, PROTOCOL
+from montara_core.domain.jobs import AttemptRef, validate_key
+from montara_core.domain.projects import validate_id, InvalidValue
+
+FIELDS = {
+    "hello": {"protocol_min","protocol_max","capabilities"},
+    "issue-execution": {"protocol","capabilities","ref","request_id"},
+    "authorize-execution": {"protocol","capabilities","ref","grant","envelope_sha256"},
+    "commit": {"protocol","capabilities","ref","grant","envelope_sha256","candidate_manifest","location_id"},
+    "issue-receipt": {"protocol","capabilities","ref","request_id"},
+    "read-receipt": {"protocol","capabilities","ref","grant"},
+}
+
+
+class ChannelService:
+    def __init__(self,store):
+        self._store=store
+
+    @staticmethod
+    def _expiry(expires_at, consent):
+        now=int(time.time())
+        if consent is not True or type(expires_at) is not int or not now<expires_at<=now+MAX_CREDENTIAL_SECONDS:
+            raise InvalidValue("explicit consent and bounded credential expiry required")
+
+    def enroll(self,actor,project,device_id,origin,environment,certificate_sha256,expires_at,*,consent=False):
+        validate_binding(actor,project,device_id,origin,environment)
+        self._expiry(expires_at,consent)
+        self._store.enroll_channel(actor,project,device_id,origin,environment,fingerprint(certificate_sha256),expires_at)
+
+    def rotate(self,actor,device_id,certificate_sha256,expires_at,*,consent=False):
+        validate_id(actor)
+        validate_id(device_id)
+        self._expiry(expires_at,consent)
+        self._store.rotate_channel(actor,device_id,fingerprint(certificate_sha256),expires_at)
+
+    def revoke(self,actor,device_id):
+        validate_id(actor)
+        validate_id(device_id)
+        self._store.revoke_channel(actor,device_id)
+
+    def assign(self,actor,ref,device_id,request_id):
+        validate_id(actor)
+        validate_id(device_id)
+        if not isinstance(ref,AttemptRef) or ref.task_id is None:
+            raise InvalidValue("exact attempt required")
+        validate_key(request_id)
+        self._store.assign_channel(actor,ref,device_id,request_id)
+
+    def dispatch(self,certificate_sha256,operation,body):
+        # The fingerprint comes ONLY from a TLS-verified socket in the HTTP adapter.
+        if operation not in FIELDS or not isinstance(body,dict) or set(body)!=FIELDS[operation]|{"nonce"}:
+            raise InvalidValue("invalid request schema")
+        validate_id(body["nonce"])
+        peer=self._store.consume_channel_nonce(fingerprint(certificate_sha256),body["nonce"])
+        if operation=="hello":
+            caps=negotiate(body["protocol_min"],body["protocol_max"],body["capabilities"])
+            return {"protocol":PROTOCOL,"capabilities":caps,"scope":peer.scope()}
+        caps=negotiate(body["protocol"],body["protocol"],body["capabilities"])
+        required={"receipt.v1"} if operation in ("issue-receipt","read-receipt") else {CAPABILITY,"relink.sha256.v1"}
+        if not required.issubset(caps):
+            raise ChannelDenied("capability missing")
+        ref=body["ref"]
+        if not isinstance(ref,dict) or set(ref)!={"job_id","id","generation","task_id"} or ref["task_id"] is None:
+            raise InvalidValue("invalid attempt reference")
+        ref=AttemptRef(**ref)
+        args=(peer.actor,ref,peer.device_id,peer.origin,peer.environment)
+        now=int(time.time())
+        if operation in ("issue-execution","issue-receipt"):
+            validate_key(body["request_id"])
+            token,envelope=self._store.issue_companion(*args,body["request_id"],now,120,
+                 "execute" if operation=="issue-execution" else "receipt",peer=peer)
+            return {"grant":token,"envelope":envelope} if operation=="issue-execution" else {"grant":token}
+        if operation=="read-receipt":
+            return self._store.read_companion_receipt(*args,body["grant"],now,peer=peer)
+        fingerprint(body["envelope_sha256"])
+        if operation=="authorize-execution":
+            return self._store.authorize_companion_execution(*args,body["grant"],body["envelope_sha256"],now,peer=peer)
+        validate_id(body["location_id"])
+        return self._store.commit_companion(*args,body["grant"],body["envelope_sha256"],
+             body["candidate_manifest"],body["location_id"],now,peer=peer)

@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from montara_core.adapters.sqlite_core import SQLiteCoreStore
 from montara_core.application.jobs import JobService
 from montara_core.application.companion import CompanionService
+from montara_core.application.channel import ChannelService
 from montara_core.application.identity import IdentityStore
 from montara_core.application.media import MediaService
 from montara_core.application.publication import PublicationService
@@ -24,9 +25,12 @@ class CoreServices:
     publication: PublicationService
     identity: IdentityStore
     companion: CompanionService | None = None
+    channel: ChannelService | None = None
 
 
-def build_core(config: Config, *, enable_companion=False) -> CoreServices:
+def build_core(config: Config, *, enable_companion=False, enable_channel=False) -> CoreServices:
+    if enable_channel and not enable_companion:
+        raise StorageError("channel requires companion")
     if enable_companion and (config.pilot is not None or config.oidc is not None):
         raise StorageError("companion authority is isolated in-process only")
     if config.sqlite_path is None:
@@ -61,8 +65,9 @@ def build_core(config: Config, *, enable_companion=False) -> CoreServices:
         from montara_core.adapters.local_fixture import LocalFixtureBank
         fixture_bank = LocalFixtureBank(config.pilot.fixture_bank_root, config.media_root)
     store = SQLiteCoreStore(config.sqlite_path, local=local, artifact_root=config.artifact_root,
-                            pilot=config.pilot, fixture_bank=fixture_bank, enable_companion=enable_companion)
+                            pilot=config.pilot, fixture_bank=fixture_bank, enable_companion=enable_companion, enable_channel=enable_channel)
     media = MediaService(store)
     return CoreServices(ProjectService(store), JobService(store), media,
                         PublicationService(store, media), store,
-                        CompanionService(store) if enable_companion else None)
+                        CompanionService(store) if enable_companion else None,
+                        ChannelService(store) if enable_channel else None)

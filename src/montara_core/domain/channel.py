@@ -1,0 +1,66 @@
+"""H3.3 channel identity and negotiation; no cryptographic primitives invented."""
+from dataclasses import dataclass
+import re
+from montara_core.domain.projects import InvalidValue, validate_id
+from montara_core.domain.jobs import validate_key
+from montara_core.domain.companion import CAPABILITY, PROTOCOL
+from urllib.parse import urlsplit
+
+CAPABILITIES = frozenset((CAPABILITY, "relink.sha256.v1", "receipt.v1"))
+MAX_NONCES = 4096
+MAX_BODY = 64 * 1024
+MAX_CREDENTIAL_SECONDS = 86400 * 30
+
+
+class ChannelDenied(RuntimeError):
+    """No authenticated authority for the operation."""
+
+
+class ChannelReplay(ChannelDenied):
+    """Nonce already consumed or credential capacity exhausted."""
+
+
+@dataclass(frozen=True)
+class Peer:
+    fingerprint: str
+    actor: str
+    device_id: str
+    project: str
+    origin: str
+    environment: str
+
+    def scope(self):
+        return {"owner":self.actor,"device":self.device_id,"project":self.project,
+                "origin":self.origin,"environment":self.environment}
+
+
+def fingerprint(value):
+    if not isinstance(value,str) or not re.fullmatch(r"[0-9a-f]{64}",value):
+        raise InvalidValue("invalid certificate fingerprint")
+    return value
+
+
+def validate_binding(actor, project, device_id, origin, environment):
+    for value in (actor,project,device_id):
+        validate_id(value)
+    validate_key(environment)
+    if not isinstance(origin,str) or len(origin)>256:
+        raise InvalidValue("invalid origin")
+    try:
+        parsed=urlsplit(origin)
+        _=parsed.port
+        if (parsed.scheme!="https" or not parsed.hostname or parsed.username is not None
+            or parsed.password is not None or origin!="https://"+parsed.netloc
+            or any(ord(c)<33 or ord(c)>126 for c in origin)):
+            raise ValueError()
+    except ValueError:
+        raise InvalidValue("invalid origin") from None
+
+
+def negotiate(low, high, offered):
+    if (type(low) is not int or type(high) is not int or not 1<=low<=PROTOCOL<=high<=65535
+        or not isinstance(offered,list) or len(offered)>32
+        or any(not isinstance(v,str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,80}",v) for v in offered)
+        or len(set(offered))!=len(offered)):
+        raise InvalidValue("invalid negotiation")
+    return sorted(CAPABILITIES.intersection(offered))

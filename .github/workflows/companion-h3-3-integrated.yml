@@ -1,0 +1,53 @@
+name: H3.3 integrated authenticated local AV gate
+on:
+  push:
+    branches: ['compi-001/h3-3-integrated']
+permissions:
+  contents: read
+jobs:
+  h3-channel:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Montara-Projects/Montara
+          ref: 1fb15f87eb8df9e1ac08123fb7a8e79ffad1c24d
+          path: upstream-jm
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: amehcgracia-byte/zucker_videos
+          ref: 9af275b18535005e36bd289a68ceb4a1d2f6c506
+          path: upstream-engine
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install isolated runtime and packet observation
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y ffmpeg tcpdump
+          python -m venv "$RUNNER_TEMP/h3-venv"
+          "$RUNNER_TEMP/h3-venv/bin/pip" install -r upstream-jm/tests/requirements-core-fixture.txt 'PyJWT[crypto]==2.15.1'
+          python -m pip wheel --no-deps --wheel-dir "$RUNNER_TEMP/wheels" .
+          "$RUNNER_TEMP/h3-venv/bin/pip" install --no-index --no-deps "$RUNNER_TEMP"/wheels/*.whl
+      - name: Focused channel preflight without render
+        run: |
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/h3-venv/bin/python" -I -m unittest discover -s "$GITHUB_WORKSPACE/experiments/companion_h3_3" -v
+          "$RUNNER_TEMP/h3-venv/bin/python" -I -m unittest discover -s "$GITHUB_WORKSPACE/tests" -p test_companion_channel.py -v
+      - name: One new local AV render across authenticated processes
+        run: |
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/h3-venv/bin/python" -I -c 'import runpy,sys; sys.path[:0]=sys.argv[1:4]; del sys.argv[1:4]; runpy.run_path(sys.argv.pop(1),run_name="__main__")' "$GITHUB_WORKSPACE/experiments/companion_h3_3" "$GITHUB_WORKSPACE/experiments/companion_h3_2" "$GITHUB_WORKSPACE/tests" "$GITHUB_WORKSPACE/experiments/companion_h3_3/gate.py" "$GITHUB_WORKSPACE/upstream-jm" "$GITHUB_WORKSPACE/upstream-engine" "$RUNNER_TEMP/h3-channel-result"
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: h3-3-sanitized-channel-report
+          path: ${{ runner.temp }}/h3-channel-result/quality-report.json
+          retention-days: 7
+          if-no-files-found: error
