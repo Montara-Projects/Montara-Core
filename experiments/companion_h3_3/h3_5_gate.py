@@ -3,17 +3,19 @@ Reuse H3.3/H3.4 execution/recovery; operator and device separate processes
 and network namespaces, same runner UID and shared filesystem (not a sandbox).
 Only sanitized result/phase markers; no credential or media artifact.
 """
-from dataclasses import asdict
+from dataclasses import asdict,replace
 from datetime import datetime,timedelta,timezone
-from http.client import HTTPConnection
+from http.client import HTTPSConnection
 from pathlib import Path
-from urllib.parse import urlencode
+from urllib.parse import urlsplit
 from unittest.mock import patch
 from uuid import uuid4
 import getpass
 import hashlib
 import ipaddress
 import json
+import multiprocessing
+import ssl
 import os
 import queue
 import select
@@ -136,9 +138,10 @@ class Browser:
     """Owner HTTP fixture: real OIDC PKCE/token/JWKS and N1, loopback trusted edge.
     No browser secrets passed to device. This is not a human browser test.
     """
-    def __init__(self,server,idp):
+    def __init__(self,server,idp,ca):
         self.port=server.server_port
         self.idp=idp
+        self.tls=ssl.create_default_context(cafile=str(ca))
         self.cookie=None
         self.context=None
         self.account=None
@@ -150,7 +153,7 @@ class Browser:
         if body is not None:
             headers.update({"Origin":self.idp.origin,"Content-Type":"application/json"})
             body=canonical_json(body).encode()
-        conn=HTTPConnection("127.0.0.1",self.port,timeout=15)
+        conn=HTTPSConnection("127.0.0.1",self.port,context=self.tls,timeout=15)
         try:
             conn.request(method,path,body,headers)
             response=conn.getresponse()
@@ -162,8 +165,17 @@ class Browser:
         status,headers,_=self.request("GET","/auth/login")
         require(status==303,"owner login start")
         login=headers["Set-Cookie"].split(";",1)[0]
-        state,code=self.idp.issue(headers["Location"],subject)
-        status,headers,_=self.request("GET","/auth/callback?"+urlencode({"state":state,"code":code}),cookie=login)
+        authorize=urlsplit(headers["Location"])
+        conn=HTTPSConnection(authorize.hostname,authorize.port,context=self.idp.context,timeout=5)
+        try:
+            conn.request("GET",authorize.path+"?"+authorize.query,headers={"Cookie":"fixture-subject="+subject})
+            result=conn.getresponse()
+            require(result.status==303,"test IdP authorize")
+            callback=urlsplit(result.headers["Location"])
+            result.read()
+        finally:
+            conn.close()
+        status,headers,_=self.request("GET",callback.path+"?"+callback.query,cookie=login)
         require(status==303,"owner OIDC callback")
         self.cookie=next(x.split(";",1)[0] for x in headers.get_all("Set-Cookie") if x.startswith(SESSION+"="))
         status,_,raw=self.request("GET","/api/me",cookie=self.cookie)
@@ -302,6 +314,21 @@ def approve(browser,challenge,project,rotate=None):
         "rotate_device_id":rotate})
 
 
+def serve_rootless(cfg,cert,key,ca,authority,pipe,stop):
+    require(cfg.media_root is None and cfg.workspace_root is None and cfg.artifact_root is None,
+            "remote channel must have no media roots")
+    core=build_core(cfg,enable_companion=True,enable_channel=True,pairing_environment=ENVIRONMENT)
+    server=create_channel_server(core,cert,key,ca,authority=authority)
+    server.timeout=.2
+    pipe.send(server.server_port)
+    pipe.close()
+    try:
+        while not stop.is_set():
+            server.handle_request()
+    finally:
+        server.server_close()
+
+
 def main(jm,engine,root):
     from h3_av_oracle import load_fixture
     root.mkdir(mode=0o700)
@@ -314,6 +341,7 @@ def main(jm,engine,root):
     peer_namespace=subprocess.check_output(["sudo","-n","ip","netns","exec","h35-device","readlink","/proc/self/ns/net"],text=True).strip()
     require(own_namespace!=peer_namespace,"network namespaces not distinct")
     idp=TestIdP(operator)
+    idp.browser_enabled=True
     secret=operator/"client-secret"
     secret.write_text(idp.secret)
     secret.chmod(0o600)
@@ -322,10 +350,14 @@ def main(jm,engine,root):
                workspace_root=core_root/"work",artifact_root=core_root/"artifacts",oidc=settings)
     core=build_core(cfg,enable_companion=True,enable_channel=True,pairing_environment=ENVIRONMENT)
     provider=OIDCProvider(settings,idp.secret,ssl_context=idp.context)
-    auth=AuthenticationService(core.identity,provider)
-    web=create_authenticated_server(0,settings.public_origin,core,auth)
-    web_thread=safe_thread(web)
+    auth=AuthenticationService(core.identity,provider,admitted={(idp.issuer,s) for s in ("owner-a","owner-b")})
     ca=make_ca(operator,"h35-ca")
+    web_cert=make_cert(operator,"owner-web",ca,server=True)
+    web=create_authenticated_server(0,settings.public_origin,core,auth)
+    browser_tls=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    browser_tls.load_cert_chain(*web_cert[:2])
+    web.socket=browser_tls.wrap_socket(web.socket,server_side=True)
+    web_thread=safe_thread(web)
     cert,key=remote_server_cert(core_root/"server",ca)
     (local_root/"ca.pem").write_bytes(ca[2].read_bytes())
     for label in ("active","other","rotated"):
@@ -334,13 +366,25 @@ def main(jm,engine,root):
         make_cert(d,"device",ca)
     relay=Relay()
     port=relay.server_address[1]
-    channel=create_channel_server(core,cert,key,ca[2],authority=HOST+":"+str(port))
-    relay.target=channel.server_port
-    channel_thread=safe_thread(channel)
+    # The remote channel process has no media/workspace/artifact roots.
+    channel_config=replace(cfg,media_root=None,workspace_root=None,artifact_root=None)
+    ctx=multiprocessing.get_context("spawn")
+    reader,writer=ctx.Pipe(duplex=False)
+    stop=ctx.Event()
+    from h3_5_gate import serve_rootless
+    channel=ctx.Process(target=serve_rootless,args=(channel_config,cert,key,ca[2],
+                                HOST+":"+str(port),writer,stop))
+    channel.start()
+    writer.close()
+    try:
+        require(reader.poll(15),"rootless Core startup timeout")
+        relay.target=reader.recv()
+    finally:
+        reader.close()
     relay_thread=safe_thread(relay)
     proc=None
     try:
-        browser,alien=Browser(web,idp),Browser(web,idp)
+        browser,alien=Browser(web,idp,ca[2]),Browser(web,idp,ca[2])
         owner,other=browser.login("owner-a"),alien.login("owner-b")
         require(owner!=other,"owner isolation")
         project=browser.post("/api/projects",{"name":"H3.5 synthetic"})["id"]
@@ -362,7 +406,14 @@ def main(jm,engine,root):
         recipe=core.media.save_recipe(owner,project,None,m,(Shot(a,0,2000),Shot(b,2000,4000),Shot(a,4000,6000)))
         # Pairing challenge crosses private veth, approval crosses owner HTTP only.
         proc,challenge=pair_begin(local_root,port,"active",project,settings.public_origin)
-        approval=approve(browser,challenge,project)
+        preview=browser.post("/api/companion/pair-preview",{"code":challenge["code"]})
+        require(preview["fingerprint"]==challenge["fingerprint"],"owner fingerprint mismatch")
+        alien.post("/api/companion/pair-preview",{"code":challenge["code"]},expected=(403,))
+        fields={"code":challenge["code"],"fingerprint":challenge["fingerprint"],
+                "project_id":project,"consent":True,"rotate_device_id":None}
+        browser.post("/api/companion/pair-approve",{**fields,"consent":False},expected=(403,))
+        browser.post("/api/companion/pair-approve",{**fields,"project_id":alien_project},expected=(403,))
+        approval=browser.post("/api/companion/pair-approve",fields)
         scope=approval["scope"]
         require(scope["owner"]==owner and scope["project"]==project,"owner approval scope")
         job=core.companion.create_job(owner,project,"h35-remote",recipe.id)
@@ -441,7 +492,7 @@ def main(jm,engine,root):
             network=dict(relay.counts)
         require(network["connections"]>0 and network["device_to_core_encrypted"]>0 and network["core_to_device_encrypted"]>0,"no relay traffic observed")
         report={"status":"PASS","network":"two private Linux network namespaces, distinct processes, same UID/shared FS, opaque TCP relay; no WAN",
-            "owner_oidc":"real test IdP PKCE/token/JWKS, owner HTTP loopback fixture; not Google or human",
+            "owner_oidc":"real test IdP authorize/PKCE/token/JWKS, owner HTTPS fixture; not Google or human","channel_core_rootless":True,
             "pairing":"PASS","remote_negatives":"PASS","rotation_revocation":"PASS",
             "render_calls":1,"restart_render_calls":0,"oracle":executed["oracle"],
             "engine":executed["engine"],"local_publication":"PASS","originals_unchanged":True,
@@ -456,7 +507,13 @@ def main(jm,engine,root):
             proc.kill()
             proc.wait(timeout=5)
         close_server(relay,relay_thread)
-        close_server(channel,channel_thread)
+        stop.set()
+        channel.join(8)
+        if channel.is_alive():
+            channel.terminate()
+            channel.join(5)
+            raise RuntimeError("rootless Core shutdown timeout")
+        require(channel.exitcode==0,"rootless Core process failed")
         close_server(web,web_thread)
         idp.close()
 
