@@ -1,0 +1,285 @@
+"""H3.3 outbound HTTPS/mTLS client for the isolated Linux fixture.
+
+No browser token, HTTP fallback, redirect, proxy, media upload or generic RPC.
+Private keys are provisioned by the trusted operator, never by the server.
+"""
+from dataclasses import asdict
+import hashlib
+import ipaddress
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import ssl
+import stat
+from uuid import UUID, uuid4
+
+from montara_core.domain.execution import canonical_json, stage_semantics
+
+EXPORT_CAPS = ("export.stage-engineering-v0", "relink.sha256.v1")
+READ_CAPS = ("receipt.v1",)
+ALL_CAPS = EXPORT_CAPS + READ_CAPS
+MAX_BODY = 64 * 1024
+OPS = {
+    "issue-execution": {"ref", "request_id"},
+    "authorize-execution": {"ref", "grant", "envelope_sha256"},
+    "commit": {"ref", "grant", "envelope_sha256", "candidate_manifest", "location_id"},
+    "issue-receipt": {"ref", "request_id"},
+    "read-receipt": {"ref", "grant"},
+}
+
+
+class ChannelError(RuntimeError):
+    """Sanitized failure; never include an untrusted body, token or local path."""
+
+
+class ResponseLost(ChannelError):
+    """Response body deliberately unread after successful headers in the QA gate."""
+
+
+def check(condition, message="invalid channel metadata"):
+    if not condition:
+        raise ChannelError(message)
+
+
+def uuid4_value(value):
+    try:
+        parsed = UUID(value)
+        return str(parsed) == value and parsed.version == 4
+    except (ValueError, TypeError, AttributeError):
+        return False
+
+
+def sha_value(value):
+    return isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value) is not None
+
+
+def bounded_key(value):
+    return (isinstance(value, str) and 1 <= len(value) <= 120
+            and value == value.strip() and all(32 <= ord(c) < 127 for c in value))
+
+
+def exact_dict(value, keys):
+    return isinstance(value, dict) and set(value) == set(keys)
+
+
+def private_key(path):
+    """Fixture-only Linux custody; trusted private directory/ancestors, same UID."""
+    p = Path(path)
+    if os.name == "nt":
+        try:
+            from native_fs import verify_private
+            verify_private(p.parent)
+            verify_private(p)
+            check(stat.S_ISREG(p.lstat().st_mode), "unsafe device key custody")
+        except OSError:
+            raise ChannelError("unsafe device key custody") from None
+        return p
+    try:
+        info = p.lstat()
+        parent = p.parent.lstat()
+        check(p.is_absolute() and p.resolve() == p and stat.S_ISREG(info.st_mode)
+              and stat.S_ISDIR(parent.st_mode) and info.st_uid == parent.st_uid == os.getuid()
+              and stat.S_IMODE(info.st_mode) == 0o600 and stat.S_IMODE(parent.st_mode) == 0o700,
+              "unsafe device key custody")
+    except OSError:
+        raise ChannelError("device key unavailable") from None
+    return p
+
+
+def validated_ref(ref):
+    value = asdict(ref) if not isinstance(ref, dict) else dict(ref)
+    check(exact_dict(value, {"job_id", "id", "generation", "task_id"})
+          and all(uuid4_value(value[k]) for k in ("job_id", "id", "task_id"))
+          and type(value["generation"]) is int and value["generation"] > 0)
+    return value
+
+
+def validated_manifest(value, ref):
+    keys = {"schema", "job_id", "task_id", "attempt_id", "generation", "recipe_revision_id",
+            "snapshot_sha256", "stage_semantics", "candidate"}
+    check(exact_dict(value, keys) and value["schema"] == 2
+          and (value["job_id"], value["task_id"], value["attempt_id"], value["generation"]) ==
+          (ref["job_id"], ref["task_id"], ref["id"], ref["generation"])
+          and uuid4_value(value["recipe_revision_id"]) and sha_value(value["snapshot_sha256"])
+          and value["stage_semantics"] == stage_semantics())
+    c = value["candidate"]
+    check(exact_dict(c, {"sha256", "size_bytes", "engine_version", "engine_revision"})
+          and sha_value(c["sha256"]) and type(c["size_bytes"]) is int
+          and 0 < c["size_bytes"] <= 256 * 1024 * 1024
+          and c["engine_version"] == value["stage_semantics"]["engine_version"]
+          and c["engine_revision"] == value["stage_semantics"]["engine_revision"])
+    return value
+
+
+def _unique(pairs):
+    result = {}
+    for k, v in pairs:
+        check(k not in result, "duplicate response field")
+        result[k] = v
+    return result
+
+
+def validate_scope(scope):
+    check(exact_dict(scope, {"owner", "project", "device", "origin", "environment"})
+          and all(uuid4_value(scope[k]) for k in ("owner", "project", "device"))
+          and all(bounded_key(scope[k]) for k in ("origin", "environment")),
+          "invalid local enrolment context")
+    return dict(scope)
+
+
+def validate_endpoint(host, port, remote_lab):
+    check(type(port) is int and 1 <= port <= 65535 and type(remote_lab) is bool,
+          "invalid channel endpoint")
+    if host in {"localhost", "127.0.0.1"}:
+        return
+    # Explicit laboratory opt-in, numeric RFC1918 only. No DNS, URL, public
+    # address, proxy or implicit production endpoint.
+    try:
+        addr = ipaddress.IPv4Address(host)
+        check(remote_lab and str(addr) == host and any(addr in ipaddress.IPv4Network(net)
+              for net in ("10.0.0.0/8","172.16.0.0/12","192.168.0.0/16")),
+              "isolated channel endpoint required")
+    except (ValueError, TypeError):
+        raise ChannelError("isolated channel endpoint required") from None
+
+
+class TLSMetadataTransport:
+    """Bounded TLS metadata exchange; no redirects, proxy, browser credential."""
+    operations = frozenset()
+
+    def __init__(self, host, port, ca, cert, key, *, timeout=10, remote_lab=False):
+        validate_endpoint(host, port, remote_lab)
+        check(type(timeout) in {int,float} and 0 < timeout <= 60, "invalid timeout")
+        self.host, self.port, self.timeout = host, port, timeout
+        try:
+            context = ssl.create_default_context(ssl.Purpose.SERVER_AUTH, cafile=str(ca))
+            context.minimum_version = ssl.TLSVersion.TLSv1_2
+            context.load_cert_chain(str(cert), str(private_key(key)))
+        except (OSError, ValueError, ssl.SSLError):
+            raise ChannelError("TLS credential configuration rejected") from None
+        check(context.check_hostname and context.verify_mode == ssl.CERT_REQUIRED)
+        self.context = context
+        self.traffic = {
+            "metadata_tx": 0, "metadata_rx": 0, "receipt_rx": 0,
+            "original_tx": 0, "candidate_tx": 0, "proxy_tx": 0, "preview_tx": 0,
+            "requests_sent": 0, "responses_read": 0,
+        }
+
+    def _exchange(self, operation, payload, *, nonce=None, discard_response=False):
+        check(operation in self.operations)
+        check("nonce" not in payload)
+        nonce = str(uuid4()) if nonce is None else nonce
+        check(uuid4_value(nonce))
+        body = canonical_json({**payload, "nonce": nonce}).encode("utf-8")
+        check(len(body) <= MAX_BODY, "request exceeds channel limit")
+        conn = http.client.HTTPSConnection(self.host, self.port, context=self.context,
+                                           timeout=self.timeout)
+        try:
+            conn.request("POST", "/companion/v1/" + operation, body,
+                         {"Content-Type": "application/json", "Accept": "application/json",
+                          "Connection": "close", "Content-Length": str(len(body))})
+            # Actual body written to TLS socket (not TCP/TLS framing; no retries).
+            self.traffic["metadata_tx"] += len(body)
+            self.traffic["requests_sent"] += 1
+            response = conn.getresponse()
+            if response.status != 200:
+                raise ChannelError("channel operation rejected")
+            if discard_response:
+                check(operation == "commit")
+                # Successful headers received, response body intentionally unread.
+                raise ResponseLost("commit response unavailable; recover receipt")
+            check(response.getheader("Content-Type", "").split(";")[0].strip().lower()
+                  == "application/json", "unexpected response type")
+            check(response.getheader("Transfer-Encoding") is None, "unsupported response framing")
+            length = response.getheader("Content-Length")
+            check(length is not None and length.isascii() and length.isdecimal()
+                  and 0 < int(length) <= MAX_BODY, "response exceeds channel limit")
+            raw = response.read(int(length))
+            kind = "receipt_rx" if operation in {"commit", "read-receipt"} else "metadata_rx"
+            self.traffic[kind] += len(raw)
+            self.traffic["responses_read"] += 1
+            check(len(raw) == int(length), "incomplete response")
+            try:
+                result = json.loads(raw, object_pairs_hook=_unique,
+                                    parse_constant=lambda _: (_ for _ in ()).throw(ValueError()))
+            except (ValueError, UnicodeError, RecursionError):
+                raise ChannelError("invalid response JSON") from None
+            check(isinstance(result, dict) and "error" not in result, "invalid channel response")
+            return result
+        except (OSError, http.client.HTTPException, ssl.SSLError):
+            raise ChannelError("authenticated channel unavailable; no automatic retry") from None
+        finally:
+            conn.close()
+
+class ChannelClient(TLSMetadataTransport):
+    """Existing device operations; separately trusted scope, no automatic retry."""
+    operations = frozenset({"hello", *OPS})
+
+    def __init__(self, host, port, ca, cert, key, expected_scope, *, timeout=10, remote_lab=False):
+        self.expected_scope = validate_scope(expected_scope)
+        super().__init__(host, port, ca, cert, key, timeout=timeout, remote_lab=remote_lab)
+        self.negotiated = frozenset()
+
+    def hello(self, capabilities=ALL_CAPS, *, protocol_min=1, protocol_max=1):
+        self.negotiated = frozenset()
+        check(type(protocol_min) is int and type(protocol_max) is int
+              and 1 <= protocol_min <= protocol_max)
+        check(isinstance(capabilities, (tuple, list)) and len(capabilities) <= 16
+              and all(bounded_key(c) for c in capabilities))
+        response = self._exchange("hello", {"protocol_min": protocol_min,
+                    "protocol_max": protocol_max, "capabilities": list(capabilities)})
+        check(exact_dict(response, {"protocol", "capabilities", "scope"})
+              and type(response["protocol"]) is int and response["protocol"] == 1
+              and protocol_min <= 1 <= protocol_max and response["scope"] == self.expected_scope,
+              "enrolment or protocol mismatch")
+        got = response["capabilities"]
+        check(isinstance(got, list) and all(isinstance(c, str) for c in got)
+              and set(got).issubset(set(capabilities) & set(ALL_CAPS)), "invalid capability response")
+        self.negotiated = frozenset(got)
+        return response
+
+    def _operate(self, operation, ref, *, discard_response=False, **fields):
+        ref = validated_ref(ref)
+        check(set(fields) == OPS[operation] - {"ref"})
+        required = READ_CAPS if operation in {"issue-receipt", "read-receipt"} else EXPORT_CAPS
+        check(set(required).issubset(self.negotiated), "operation capability not negotiated")
+        if "request_id" in fields:
+            check(bounded_key(fields["request_id"]))
+        if "grant" in fields:
+            check(isinstance(fields["grant"], str)
+                  and re.fullmatch("[A-Za-z0-9_-]{43}", fields["grant"]) is not None)
+        if "envelope_sha256" in fields:
+            check(sha_value(fields["envelope_sha256"]))
+        if operation == "commit":
+            check(uuid4_value(fields["location_id"]))
+            validated_manifest(fields["candidate_manifest"], ref)
+        return self._exchange(operation, {"protocol": 1, "capabilities": list(required),
+                              "ref": ref, **fields}, discard_response=discard_response)
+
+    def issue_execution(self, ref, request_id):
+        result = self._operate("issue-execution", ref, request_id=request_id)
+        check(exact_dict(result, {"grant", "envelope"}) and isinstance(result["envelope"], dict)
+              and isinstance(result["grant"], str)
+              and re.fullmatch("[A-Za-z0-9_-]{43}", result["grant"]) is not None)
+        return result["grant"], result["envelope"]
+
+    def authorize_execution(self, ref, grant, envelope_sha256):
+        return self._operate("authorize-execution", ref, grant=grant,
+                             envelope_sha256=envelope_sha256)
+
+    def commit(self, ref, grant, envelope_sha256, candidate_manifest, location_id,
+               *, discard_response=False):
+        return self._operate("commit", ref, grant=grant, envelope_sha256=envelope_sha256,
+                             candidate_manifest=candidate_manifest, location_id=location_id,
+                             discard_response=discard_response)
+
+    def issue_receipt(self, ref, request_id):
+        result = self._operate("issue-receipt", ref, request_id=request_id)
+        check(exact_dict(result, {"grant"}) and isinstance(result["grant"], str)
+              and re.fullmatch("[A-Za-z0-9_-]{43}", result["grant"]) is not None)
+        return result["grant"]
+
+    def read_receipt(self, ref, grant):
+        return self._operate("read-receipt", ref, grant=grant)

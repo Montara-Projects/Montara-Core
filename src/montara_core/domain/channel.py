@@ -7,6 +7,8 @@ from montara_core.domain.companion import CAPABILITY, PROTOCOL
 from urllib.parse import urlsplit
 
 CAPABILITIES = frozenset((CAPABILITY, "relink.sha256.v1", "receipt.v1"))
+LIFECYCLE = "lifecycle.v1"
+NONCE_WINDOW = 120
 MAX_NONCES = 4096
 MAX_BODY = 64 * 1024
 MAX_CREDENTIAL_SECONDS = 86400 * 30
@@ -61,10 +63,10 @@ def validate_origin_environment(origin, environment):
         raise InvalidValue("invalid origin") from None
 
 
-def negotiate(low, high, offered):
+def negotiate(low, high, offered, *, lifecycle=False):
     if (type(low) is not int or type(high) is not int or not 1<=low<=PROTOCOL<=high<=65535
         or not isinstance(offered,list) or len(offered)>32
         or any(not isinstance(v,str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,80}",v) for v in offered)
         or len(set(offered))!=len(offered)):
         raise InvalidValue("invalid negotiation")
-    return sorted(CAPABILITIES.intersection(offered))
+    return sorted((CAPABILITIES | ({LIFECYCLE} if lifecycle else set())).intersection(offered))
