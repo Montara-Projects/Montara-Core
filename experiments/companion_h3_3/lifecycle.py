@@ -14,9 +14,10 @@ import shutil
 import stat
 import sys
 import time
+import threading
 from uuid import uuid4
 
-from client import (LifecycleClient,ChannelError,ChannelRejected,validate_scope,
+from client import (LifecycleClient,ChannelError,ChannelRejected,validate_scope,validated_manifest,
                     validated_ref,uuid4_value,sha_value)
 from pairing import load_scope
 from local import (Root,Registry,Publication,LocalError,require,name,locator,
@@ -82,11 +83,13 @@ class State:
     """One installation root, independent association state keyed by full scope."""
     def __init__(self,root,scope):
         self.scope=validate_scope(scope)
-        self.root=child(private(root),binding_id(self.scope))
+        self.install=private(root)
+        self.root=child(self.install,binding_id(self.scope))
         write(self.root,"scope.json",self.scope)
         self.selections=child(self.root,"selections")
         self.attempts=child(self.root,"attempts")
         self.work=child(self.root,"work")
+        self.reservations=child(self.root,"reservations")
 
     def selection(self,selection_id,source,kind,consent):
         require(consent is True and uuid4_value(selection_id),"explicit local consent required")
@@ -99,6 +102,8 @@ class State:
             digest,size=hash_stream(stream,limit=MAX_FILE)
         record={"selection_id":selection_id,"root":str(root.path),"identity":list(root.identity),
                 "filename":p.name,"kind":kind,"sha256":digest,"size_bytes":size}
+        require((self.selections.path/(selection_id+".json")).exists() or
+                len(list(self.selections.path.glob("*.json")))<256,"selection capacity")
         write(self.selections,selection_id+".json",record)
         return record
 
@@ -182,8 +187,9 @@ class Lease:
             require(envelope==self.record["envelope"],"renewal changed envelope")
             require(self.client.authorize_execution(self.record["ref"],grant,self.record["envelope_sha256"])==envelope,
                     "authorization changed")
-        except ChannelRejected:
-            self.denied=True
+        except ChannelRejected as exc:
+            if exc.status in {400,401,403,409}:
+                self.denied=True
             return False
         except ChannelError:
             return False
@@ -223,6 +229,174 @@ def recover(client,state,record):
                          verify_receipt=verify_portable_receipt)
 
 
+@contextmanager
+def installation_lock(root):
+    """Single active invocation across all links; OS releases lock at process exit."""
+    # Keep a stable file permanently; unlinking a lock could split ownership.
+    filename="companion.lock"
+    with root.open() as fd:
+        try:
+            with exclusive(fd,filename) as out:
+                out.write(b"0")
+                out.flush()
+                os.fsync(out.fileno())
+        except FileExistsError:
+            pass
+    path=root.path/filename
+    if os.name=="nt":
+        from native_fs import verify_private
+        verify_private(path)
+    else:
+        info=path.lstat()
+        require(stat.S_ISREG(info.st_mode) and info.st_uid==os.getuid() and stat.S_IMODE(info.st_mode)==0o600,
+                "invalid installation lock")
+    with path.open("r+b") as lock:
+        if os.name=="nt":
+            import msvcrt
+            msvcrt.locking(lock.fileno(),msvcrt.LK_NBLCK,1)
+        else:
+            import fcntl
+            fcntl.flock(lock.fileno(),fcntl.LOCK_EX|fcntl.LOCK_NB)
+        try:
+            yield
+        finally:
+            if os.name=="nt":
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(),msvcrt.LK_UNLCK,1)
+            else:
+                fcntl.flock(lock.fileno(),fcntl.LOCK_UN)
+
+
+def reserve(state,record,budget):
+    """Logical admission reservation, not physical allocation or disk quota."""
+    ref=record["ref"]["id"]
+    require(type(budget) is int and budget>0,"invalid reservation budget")
+    # Refuse to start another attempt while an earlier reservation is unresolved,
+    # including a reservation under another linked project in this installation.
+    for scope_dir in state.install.path.iterdir():
+        if not scope_dir.is_dir() or not sha_value(scope_dir.name):
+            continue
+        root=private(scope_dir)
+        folder=root.path/"reservations"
+        if not folder.exists():
+            continue
+        reservations=private(folder)
+        for file in reservations.path.glob("*.json"):
+            old=read(reservations,file.name)
+            require((reservations.path==state.reservations.path and file.stem==ref)
+                    or (reservations.path/(file.stem+".released")).exists(),
+                    "previous reservation unresolved")
+    require(shutil.disk_usage(state.work.path).free>=budget,"insufficient free disk")
+    write(state.reservations,ref+".json",{"ref":record["ref"],"bytes":budget})
+
+
+def release(state,record,reason):
+    """Only after verified publication or confirmed local stop; keep referenced files."""
+    require(reason in {"published","stopped"},"invalid release")
+    ref=record["ref"]["id"]
+    read(state.reservations,ref+".json")
+    write(state.reservations,ref+".released",{"reason":reason})
+
+
+def budget_for(envelope):
+    # Conservative laboratory admission only; no claim of upper bound on
+    # renderer scratch space. Replace with coordinated profile estimate.
+    return sum(s["size_bytes"] for s in envelope["sources"])+4*envelope["max_candidate_bytes"]+512*1024*1024
+
+
+class Watch:
+    """Independent authorization heartbeat. The supervisor reads a cheap predicate."""
+    def __init__(self,lease):
+        self.lease=lease
+        self.done=threading.Event()
+        self.thread=None
+
+    def __enter__(self):
+        def loop():
+            while not self.done.wait(1):
+                if self.lease.stop():
+                    return
+                if self.lease.due():
+                    try:
+                        self.lease.refresh()
+                    except Exception:
+                        self.lease.denied=True
+                        return
+                    if self.lease.stop():
+                        return
+                    # Failed network renewals are spaced, not a tight retry.
+                    if self.lease.due() and self.done.wait(5):
+                        return
+        self.thread=threading.Thread(target=loop,daemon=True)
+        self.thread.start()
+        return self
+
+    def __exit__(self,*args):
+        self.done.set()
+        self.thread.join(35)
+        require(not self.thread.is_alive(),"authorization heartbeat did not stop")
+
+    def should_stop(self):
+        return self.lease.stop()
+
+
+def execute_new(client,state,record,execute):
+    """An injected Engine adapter owns supervised execution, never a new renderer.
+
+    The caller holds installation_lock. A durable start marker prevents automatic
+    re-execution even if the process died before recording an outcome.
+    """
+    ref=record["ref"]["id"]
+    env=record["envelope"]
+    require(not (state.attempts.path/(ref+".started")).exists(),"attempt already started")
+    registry=state.registry(env["sources"])
+    pub=state.publication(env["max_candidate_bytes"])
+    lease=Lease(client,record)
+    require(lease.refresh(),"no current authorization")
+    reserve(state,record,budget_for(env))
+    write(state.attempts,ref+".started",{"ref":record["ref"]})
+    context=tuple(state.scope[k] for k in ("environment","owner","project","device"))
+    with Watch(lease) as watch:
+        spec,_=registry.stage(context,env["sources"],env["snapshot"],env["snapshot_sha256"],
+                              env["scope"],state.work.path)
+        require(not watch.should_stop(),"authorization lost during staging")
+        candidate=execute(spec,should_stop=watch.should_stop)
+        require(not watch.should_stop(),"authorization lost during execution")
+    manifest=read(private(spec.workspace/"engine"),"candidate-manifest.json")
+    validated_manifest(manifest,record["ref"])
+    require((candidate.sha256,candidate.size_bytes)==
+            (manifest["candidate"]["sha256"],manifest["candidate"]["size_bytes"]),
+            "candidate mismatch")
+    # Persist exact local candidate and intent BEFORE any commit.
+    pub.prepare(scope=env["scope"],envelope_sha256=record["envelope_sha256"],
+                request_id=record["request_id"],manifest=manifest,workspace=spec.workspace,
+                location_id=str(uuid4()))
+    result=recover(client,state,record)
+    release(state,record,"published")
+    return result
+
+
+def run_once(client,state,execute):
+    """Discover from Core; resume own journal before requesting fresh work."""
+    for path in sorted(state.attempts.path.glob("*.json")):
+        record=read(state.attempts,path.name)
+        ref=record["ref"]["id"]
+        if (state.reservations.path/(ref+".released")).exists():
+            continue
+        pub=state.publication(record["envelope"]["max_candidate_bytes"])
+        if (pub.root.path/(ref+".json")).exists():
+            result=recover(client,state,record)
+            release(state,record,"published")
+            return result
+        if (state.attempts.path/(ref+".started")).exists():
+            raise LocalError("interrupted execution; no verified candidate; Core must resolve")
+    assignments=client.discover()
+    if not assignments:
+        return None
+    record=state.attempt(assignments[0])
+    return execute_new(client,state,record,execute)
+
+
 def poll_delay(failures=0,rng=random.uniform):
     return min(60,10*2**min(max(failures,0),3))*rng(.75,1.25) if failures else rng(5,15)
 
@@ -244,6 +418,9 @@ def main():
     dest=sub.add_parser("destination")
     dest.add_argument("path",type=Path)
     sub.add_parser("discover")
+    run=sub.add_parser("run-once")
+    run.add_argument("--renderer",required=True,type=Path)
+    run.add_argument("--engine",required=True,type=Path)
     resume=sub.add_parser("recover")
     resume.add_argument("attempt")
     args=parser.parse_args()
@@ -272,9 +449,19 @@ def main():
             record=state.attempt(assignment)
             print(record["ref"]["id"])
     elif args.command=="recover":
-        record=read(state.attempts,name(args.attempt)+".json")
-        recover(client,state,record)
+        with installation_lock(state.install):
+            record=read(state.attempts,name(args.attempt)+".json")
+            recover(client,state,record)
+            release(state,record,"published")
         print("Resultado local reconciliado.")
+    elif args.command=="run-once":
+        from montara_core.adapters.zucker_engine import ZuckerEngineAdapter
+        adapter=ZuckerEngineAdapter(args.renderer,args.engine)
+        if sys.platform in {"win32","darwin"}:
+            adapter.preflight_native()
+        with installation_lock(state.install):
+            result=run_once(client,state,adapter.execute)
+        print("Resultado local reconciliado." if result else "Sin trabajo asignado.")
 
 
 if __name__=="__main__":
