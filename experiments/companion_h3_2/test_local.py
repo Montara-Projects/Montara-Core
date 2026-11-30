@@ -5,6 +5,17 @@ import hashlib
 import unittest
 from unittest.mock import patch
 import os
+import sys
+import subprocess
+from local import link_at
+
+
+def private_dir(path):
+    if os.name == "nt":
+        from native_fs import make_private
+        make_private(path)
+    else:
+        path.mkdir(mode=0o700)
 from montara_core.domain.execution import OutputProfile, Shot, snapshot_document, snapshot_digest
 from local import Registry, Publication, LocalError, validate_envelope, verify_portable_receipt
 
@@ -18,7 +29,7 @@ class LocalTests(unittest.TestCase):
         self.work = self.root / "work"
         self.exports = self.root / "exports"
         for d in (self.originals, self.work, self.exports):
-            d.mkdir(mode=0o700)
+            private_dir(d)
         self.data = b"A" * 65536 + b"middle" + b"Z" * 65536
         self.source_path = self.originals / "camera.mp4"
         self.source_path.write_bytes(self.data)
@@ -56,13 +67,25 @@ class LocalTests(unittest.TestCase):
         other = self.originals / "other.mp4"
         other.write_bytes(self.data)
         self.source_path.unlink()
-        self.source_path.symlink_to(other)
-        with self.assertRaises(OSError):
-            self.stage()
+        if os.name == "nt":
+            # A junction needs no symlink privilege; reject a reparse root.
+            self.source_path.write_bytes(self.data)
+            self.originals.rename(self.root/"moved")
+            subprocess.run(["cmd","/c","mklink","/J",str(self.originals),str(self.root/"moved")],
+                           check=True,capture_output=True)
+            try:
+                with self.assertRaises((OSError,LocalError)):
+                    self.stage()
+            finally:
+                os.rmdir(self.originals)
+        else:
+            self.source_path.symlink_to(other)
+            with self.assertRaises(OSError):
+                self.stage()
 
     def test_root_replaced(self):
         self.originals.rename(self.root/"old")
-        self.originals.mkdir()
+        private_dir(self.originals)
         self.source_path.write_bytes(self.data)
         with self.assertRaisesRegex(LocalError, "root changed"):
             self.stage()
@@ -86,7 +109,7 @@ class LocalTests(unittest.TestCase):
     def candidate(self):
         spec, _ = self.stage()
         root = spec.workspace/"engine"
-        root.mkdir()
+        private_dir(root)
         path = root/"candidate.mp4"
         path.write_bytes(b"NOT MP4 fixture")
         manifest = {"attempt_id":"attempt","job_id":"job","task_id":"task","generation":1,
@@ -138,12 +161,12 @@ class LocalTests(unittest.TestCase):
     def test_recover_after_pending_before_link(self):
         pub,workspace,path,manifest=self.candidate()
         receipt={"location_id":"location","candidate":manifest["candidate"]}
-        real_link=os.link
-        def interrupt(src,dst,**kw):
-            if src=="candidate.mp4":
+        real_link=link_at
+        def interrupt(src,source,dst,target):
+            if source=="candidate.mp4":
                 raise InterruptedError("simulated crash before link")
-            return real_link(src,dst,**kw)
-        with patch("local.os.link",side_effect=interrupt), self.assertRaises(InterruptedError):
+            return real_link(src,source,dst,target)
+        with patch("local.link_at",side_effect=interrupt), self.assertRaises(InterruptedError):
             pub.reconcile(attempt="attempt",workspace=workspace,receipt=receipt,verify_receipt=self.verify)
         output=Publication(self.exports).reconcile(attempt="attempt",workspace=workspace,
                         receipt=receipt,verify_receipt=self.verify)
@@ -197,6 +220,22 @@ class LocalTests(unittest.TestCase):
         for key,value in (("receipt_id","other"),("sha256","bad"),("availability","verified"),
                           ("location",{"kind":"local","id":"loc","device":"other"})):
             self.assertFalse(verify_portable_receipt(record,{**receipt,key:value}))
+
+    @unittest.skipUnless(os.name == "nt", "Windows DACL test")
+    def test_acl_other_principal_denied(self):
+        import win32security
+        from native_fs import current_sid, verify_private
+        acl=win32security.ACL()
+        acl.AddAccessAllowedAce(win32security.ACL_REVISION,0x1F01FF,current_sid())
+        acl.AddAccessAllowedAce(win32security.ACL_REVISION,0x120089,
+                                  win32security.ConvertStringSidToSid("S-1-1-0"))
+        win32security.SetNamedSecurityInfo(str(self.source_path),win32security.SE_FILE_OBJECT,
+            win32security.DACL_SECURITY_INFORMATION|win32security.PROTECTED_DACL_SECURITY_INFORMATION,
+            None,None,acl,None)
+        with self.assertRaises(OSError):
+            verify_private(self.source_path)
+        with self.assertRaises(OSError):
+            self.stage()
 
 if __name__=="__main__":
     unittest.main()

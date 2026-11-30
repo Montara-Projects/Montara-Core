@@ -139,7 +139,7 @@ def open_file(directory,filename,*,write=False):
     if not write:
         verify_private(path)
     handle,info=_open(path,win32con.GENERIC_WRITE if write else win32con.GENERIC_READ,
-        0 if write else win32con.FILE_SHARE_READ|win32con.FILE_SHARE_DELETE,
+        win32con.FILE_SHARE_READ if write else win32con.FILE_SHARE_READ|win32con.FILE_SHARE_DELETE,
         win32con.CREATE_NEW if write else win32con.OPEN_EXISTING,win32con.FILE_ATTRIBUTE_NORMAL)
     if info[0]&win32con.FILE_ATTRIBUTE_DIRECTORY:
         handle.Close()
@@ -174,3 +174,7 @@ def unlink(directory,filename):
     verify_private(directory.path/filename)
     (directory.path/filename).unlink()
     directory.check()
+
+def file_identity(stream):
+    info=win32file.GetFileInformationByHandle(msvcrt.get_osfhandle(stream.fileno()))
+    return (info[4], (info[8]<<32)|info[9])

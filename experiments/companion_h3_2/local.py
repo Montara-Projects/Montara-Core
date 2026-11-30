@@ -148,8 +148,16 @@ def regular(fd, filename):
         yield stream
 
 
+def file_identity(stream):
+    if os.name == "nt":
+        return native_fs.file_identity(stream)
+    info = os.fstat(stream.fileno())
+    return info.st_dev, info.st_ino
+
+
 def hash_stream(stream, *, limit, target=None):
     before = os.fstat(stream.fileno())
+    original_identity = file_identity(stream)
     require(0 < before.st_size <= limit, "byte limit")
     h = hashlib.sha256()
     size = 0
@@ -160,7 +168,7 @@ def hash_stream(stream, *, limit, target=None):
         if target is not None:
             target.write(chunk)
     require(fingerprint(before) == fingerprint(os.fstat(stream.fileno()))
-            and size == before.st_size, "file changed while reading")
+            and size == before.st_size and file_identity(stream) == original_identity, "file changed while reading")
     return h.hexdigest(), size
 
 
@@ -368,21 +376,21 @@ class Publication:
             try:
                 with regular(fd, target) as stream:
                     actual = hash_stream(stream, limit=self.limit)
-                    info = os.fstat(stream.fileno())
+                    dev, ino = file_identity(stream)
             except FileNotFoundError:
                 require(completed is None, "published result missing")
             else:
                 require(actual == (expected["sha256"], expected["size_bytes"]),
                         "destination collision or altered result")
-                marker = {"filename": target, "dev": info.st_dev, "ino": info.st_ino}
+                marker = {"filename": target, "dev": dev, "ino": ino}
                 require(pending == marker, "unowned destination")
                 if completed is None:
                     self._write_marker(fd, attempt + ".confirmed", marker)
                 return self.root.path / target
             source = self._candidate(workspace, expected)
             with source.open() as src, regular(src, "candidate.mp4") as stream:
-                info = os.fstat(stream.fileno())
-                marker = {"filename": target, "dev": info.st_dev, "ino": info.st_ino}
+                dev, ino = file_identity(stream)
+                marker = {"filename": target, "dev": dev, "ino": ino}
                 # An interruption before link is recoverable only from the exact inode.
                 if pending is None:
                     self._write_marker(fd, attempt + ".published", marker)
@@ -395,7 +403,7 @@ class Publication:
                 link_at(src, "candidate.mp4", fd, target)
                 sync_dir(fd)
                 with regular(fd, target) as linked:
-                    require(os.path.samestat(info, os.fstat(linked.fileno())),
+                    require(file_identity(linked) == (dev, ino),
                             "candidate changed at publication")
                     require(hash_stream(linked, limit=self.limit) ==
                             (expected["sha256"], expected["size_bytes"]),
