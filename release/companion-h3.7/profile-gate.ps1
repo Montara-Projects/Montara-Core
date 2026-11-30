@@ -7,7 +7,10 @@ Set-StrictMode -Version Latest
 if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_OS -ne 'Windows') { throw 'Runner only' }
 $root = Join-Path $env:RUNNER_TEMP ("h37-" + $env:GITHUB_RUN_ID + "-" + $env:GITHUB_RUN_ATTEMPT)
 if (Test-Path -LiteralPath $root) { throw 'Scratch already exists' }
-$git = (Get-Command git.exe -CommandType Application -ErrorAction Stop).Source
+# Same native Git executable as checkout@v4 on this hosted runner.
+$git = Join-Path $env:ProgramFiles 'Git\bin\git.exe'
+if (!(Test-Path -LiteralPath $git -PathType Leaf)) { throw 'Runner native Git absent' }
+$git = (Get-Item -LiteralPath $git).FullName
 $dotnet = (Get-Command dotnet.exe -CommandType Application -ErrorAction Stop).Source
 $curl = Join-Path $env:SystemRoot 'System32\curl.exe'
 if (!(Test-Path -LiteralPath $curl -PathType Leaf)) { throw 'System curl absent' }
@@ -99,6 +102,8 @@ foreach ($key in @('PYTHONHOME','PYTHONPATH','PYTHONUSERBASE','GIT_DIR','GIT_WOR
 $env:GIT_CONFIG_NOSYSTEM='1'; $env:GIT_CONFIG_GLOBAL='NUL'; $env:GIT_OPTIONAL_LOCKS='0'
 $env:GIT_CONFIG_COUNT='1'; $env:GIT_CONFIG_KEY_0='core.autocrlf'; $env:GIT_CONFIG_VALUE_0='false'
 $env:PIP_CONFIG_FILE='NUL'; $env:PIP_DISABLE_PIP_VERSION_CHECK='1'
+& $git --version
+Need-Exit 'RUNNER_GIT_NATIVE'
 [string[]]$gateArgs = @('-I','-B',(Join-Path $PSScriptRoot 'profile-gate.py'),'prepare',$root,$Source,$Renderer,$Engine,$git)
 if ($gateArgs.Count -ne 9 -or @($gateArgs | Where-Object { [string]::IsNullOrWhiteSpace($_) }).Count -ne 0) { throw 'Invalid gate argument vector' }
 Write-Output 'GATE_LAUNCH=prepare; argc=6'
