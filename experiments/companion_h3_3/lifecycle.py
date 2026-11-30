@@ -343,6 +343,8 @@ def within_budget(state,ref,budget):
                 info=(Path(parent)/entry).lstat()
             except FileNotFoundError:
                 continue # concurrent engine temp rename
+            if getattr(info,"st_file_attributes",0)&0x400:
+                return False
             if stat.S_ISREG(info.st_mode):
                 total+=info.st_size
             if total>budget-FREE_FLOOR:
@@ -493,9 +495,9 @@ def execute_new(client,state,record,execute):
             from montara_core.adapters import zucker_engine
             stopped=getattr(zucker_engine,"EngineStopped",None)
             if stopped is not None and isinstance(exc,stopped):
+                # Process drained is not authority to delete a candidate. Retain
+                # until Core confirms terminal state; no automatic re-execution.
                 write(state.attempts,ref+".stopped",{"reason":"engine-drained"})
-                clean_workspace(state,record)
-                release(state,record,"stopped")
             raise
         # A completed verified candidate may be retained after loss of network,
         # but must never publish before fresh status and receipt.
@@ -533,6 +535,10 @@ def run_once(client,state,execute):
                 raise LocalError("attempt no longer publishable")
             return finish(state,client,record)
         if (state.attempts.path/(ref+".stopped")).exists():
+            status=client.status(record["ref"])
+            require(status["ref"]==record["ref"] and status["request_id"]==record["request_id"]
+                    and status["state"] in {"failed","cancelled","interrupted","superseded"},
+                    "stopped attempt awaits Core resolution")
             clean_workspace(state,record)
             release(state,record,"stopped")
             continue
