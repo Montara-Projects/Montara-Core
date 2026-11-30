@@ -31,7 +31,9 @@ def test(source,commit,wheels,renderer,engine,output,build_run):
     old=sha(output)
     with tempfile.TemporaryDirectory(prefix="montara-package-smoke-") as t:
         temp=Path(t).resolve()
-        native=native_module(output)
+        with zipfile.ZipFile(output) as z:
+            metadata=json.loads(z.read("manifest.json"))
+        native=native_module(output,metadata["files"]["app/companion_h3_2/native_fs.py"]["sha256"])
         # Create with the same native custody primitive, not chmod emulation.
         scratch=private(temp/"test",native,create=True)
         separate=private(scratch/"state",native,create=True)
