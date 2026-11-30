@@ -1,0 +1,25 @@
+name: H3.7 Gyan AV provenance only (no execution)
+on:
+  push:
+    branches: [efrain-002/h3-7-profile-gate]
+    paths:
+      - '.github/workflows/h37-av-provenance.yml'
+permissions:
+  contents: read
+concurrency:
+  group: h37-efrain-profile
+  cancel-in-progress: false
+jobs:
+  provenance:
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Require exact provenance script and compare archives without AV execution
+        shell: pwsh
+        run: |
+          $p='release/companion-h3.7/av-provenance.ps1'
+          if ((git hash-object --no-filters -- $p) -ne 'c531e52bc58777f622ac3234df97af9abd92b897') { throw 'Provenance script mismatch' }
+          & "./$p"
