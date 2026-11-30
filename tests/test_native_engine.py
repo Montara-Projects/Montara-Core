@@ -3,11 +3,17 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
-from montara_core.adapters.native_engine_process import native_env, plain_path, run_native
-from montara_core.adapters.zucker_engine import ZuckerEngineAdapter, EngineExecutionError
+from montara_core.adapters.native_engine_process import (
+    NativeStopped, NativeStopUnconfirmed, native_env, plain_path, run_native,
+)
+from montara_core.adapters.zucker_engine import (
+    ZuckerEngineAdapter, EngineExecutionError, EngineStopped, EngineStopUnconfirmed,
+    _media_capture, _stop_scope,
+)
 
 
 class NativeBoundaryTests(unittest.TestCase):
@@ -43,3 +49,94 @@ class NativeBoundaryTests(unittest.TestCase):
             self.assertTrue(started.exists(), "child launch not demonstrated")
             time.sleep(3)
             self.assertFalse(marker.exists(), "child escaped supervision")
+
+    def test_adapter_stop_contract_and_scope_restored(self):
+        from types import SimpleNamespace
+        adapter = ZuckerEngineAdapter(Path("unused"), Path("unused"))
+        spec = SimpleNamespace(workspace=Path("unused"))
+        with patch.object(adapter, "_render") as render:
+            with self.assertRaises(EngineStopped):
+                adapter.execute(spec, stop_requested=lambda: True)
+            render.assert_not_called()
+        for native_error, public_error in ((NativeStopped, EngineStopped),
+                                           (NativeStopUnconfirmed, EngineStopUnconfirmed)):
+            with patch.object(adapter, "_render", side_effect=native_error("test")):
+                with self.assertRaises(public_error):
+                    adapter.execute(spec, stop_requested=lambda: False)
+            self.assertIsNone(_stop_scope.get())
+
+    def test_completed_candidate_survives_late_stop(self):
+        from types import SimpleNamespace
+        event = threading.Event()
+        spec = SimpleNamespace(workspace=Path("unused"))
+        adapter = ZuckerEngineAdapter(Path("unused"), Path("unused"))
+        result = dict(path=Path("sealed.mp4"), sha256="a"*64, size_bytes=1,
+                      engine_version="2.6.20", engine_revision="b"*40)
+        def sealed(spec):
+            event.set()
+            return result
+        with patch.object(adapter, "_render", side_effect=sealed):
+            self.assertEqual(adapter.execute(spec, stop_requested=event.is_set).path, result["path"])
+        self.assertTrue(event.is_set())
+        self.assertIsNone(_stop_scope.get())
+
+    @unittest.skipUnless(sys.platform in ("win32", "darwin", "linux"), "supported OS only")
+    def test_explicit_stop_child_tree_and_separate_streams(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            home, temp = root / "home", root / "tmp"
+            home.mkdir(); temp.mkdir()
+            env = native_env(home, temp)
+            event = threading.Event()
+            ready, late = root / "ready", root / "late"
+            child = ("import pathlib,sys,time; pathlib.Path(sys.argv[1]).write_text('ready'); "
+                     "time.sleep(3); pathlib.Path(sys.argv[2]).write_text('late')")
+            parent = ("import subprocess,sys,time; "
+                      "subprocess.Popen([sys.executable,'-I','-c',sys.argv[1],sys.argv[2],sys.argv[3]]); "
+                      "time.sleep(30)")
+            observed = []
+            def controller():
+                deadline = time.monotonic() + 10
+                while not ready.exists() and time.monotonic() < deadline:
+                    time.sleep(.02)
+                observed.append(ready.exists())
+                event.set()
+            watcher = threading.Thread(target=controller)
+            watcher.start()
+            try:
+                with (root / "stop.log").open("xb") as log:
+                    with self.assertRaises(NativeStopped):
+                        run_native([sys.executable, "-I", "-c", parent, child, str(ready), str(late)],
+                                   cwd=root, env=env, log=log, timeout=20,
+                                   stop_requested=event.is_set)
+            finally:
+                watcher.join(timeout=12)
+            self.assertEqual(observed, [True], "descendant was not running at stop")
+            time.sleep(3.2)
+            self.assertFalse(late.exists(), "descendant continued writing after confirmed stop")
+            # A stop before launch creates no process and no side effects.
+            with (root / "prestop.log").open("xb") as log:
+                with self.assertRaises(NativeStopped):
+                    run_native([sys.executable, "-I", "-c", "raise SystemExit(99)"],
+                               cwd=root, env=env, log=log, timeout=10,
+                               stop_requested=event.is_set)
+            (root / "engine").mkdir()
+            scope = _stop_scope.set((lambda: False, root))
+            try:
+                got = _media_capture([sys.executable, "-I", "-c",
+                                      "import sys; print('out'); print('err',file=sys.stderr)"],
+                                     timeout=20, text=True)
+                self.assertEqual(got.stdout.strip(), "out")
+                self.assertEqual(got.stderr.strip(), "err")
+            finally:
+                _stop_scope.reset(scope)
+
+    @unittest.skipUnless(sys.platform in ("darwin", "linux"), "POSIX only")
+    def test_unconfirmed_is_not_reported_as_stopped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            with (root / "test.log").open("xb") as log, \
+                 patch("montara_core.adapters.native_engine_process._wait_group", return_value=False):
+                with self.assertRaises(NativeStopUnconfirmed):
+                    run_native([sys.executable, "-I", "-c", "import time; time.sleep(30)"],
+                               cwd=root, env=dict(__import__("os").environ), log=log, timeout=.2)
