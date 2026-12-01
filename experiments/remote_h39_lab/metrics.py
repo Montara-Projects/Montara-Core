@@ -11,7 +11,7 @@ import threading
 import time
 
 # The combined gate can use the same fixed vocabulary around actual calls.
-KINDS=frozenset(("tls_handshake","request","discover","renew","sqlite_begin_immediate",
+KINDS=frozenset(("tcp_connect","tls_handshake","request","discover","renew","sqlite_begin_immediate",
                  "sqlite_transaction","sqlite_commit","sqlite_rollback"))
 MAX_SAMPLES=4096
 
