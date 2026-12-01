@@ -76,17 +76,20 @@ def connection_factory(metrics):
                 metrics.record("sqlite_transaction",time.monotonic_ns()-self._begin,ok)
                 self._begin=None
         def commit(self):
+            if self._begin is None:return super().commit()
             ok=False
             try:
                 with metrics.measure("sqlite_commit"):result=super().commit()
                 ok=True;return result
             finally:self._finish(ok)
         def rollback(self):
+            if self._begin is None:return super().rollback()
             try:
                 with metrics.measure("sqlite_rollback"):return super().rollback()
             finally:self._finish(False)
         def __exit__(self,typ,val,tb):
             # sqlite context-manager commit/rollback is implemented in C.
+            if self._begin is None:return super().__exit__(typ,val,tb)
             ok=False
             try:
                 kind="sqlite_commit" if typ is None else "sqlite_rollback"
