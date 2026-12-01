@@ -450,7 +450,11 @@ def within_budget(state,ref,budget,*,pending=None):
                 info=(Path(parent)/entry).lstat()
             except FileNotFoundError:
                 continue # concurrent engine temp rename
-            if stat.S_ISLNK(info.st_mode) or getattr(info,"st_file_attributes",0)&0x400:
+            # Linux's pinned runner has directory links to read-only donor
+            # checkouts. POSIX accounting never follows them or counts target
+            # bytes; keep the entry count and lstat semantics. Windows still
+            # rejects reparse points (including symlinks).
+            if getattr(info,"st_file_attributes",0)&0x400 or (os.name=="nt" and stat.S_ISLNK(info.st_mode)):
                 return False
             if stat.S_ISREG(info.st_mode):
                 total+=info.st_size

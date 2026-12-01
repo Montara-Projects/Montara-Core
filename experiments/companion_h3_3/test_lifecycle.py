@@ -662,3 +662,84 @@ class Tests(unittest.TestCase):
         with self.assertRaises(LocalError):
             self.other_reserve()
         self.assertTrue(work.is_dir())
+
+    @unittest.skipUnless(os.name=="posix","POSIX runner links")
+    def test_qa_h38_01_linux_runner_links_not_followed_or_counted(self):
+        # Real local files + exact donor-link layout; no Engine/AV invocation.
+        # Cover both journal layouts without changing the execution contract.
+        from lifecycle import FREE_FLOOR
+        import stat
+        from types import SimpleNamespace
+        for layout in ("legacy",SHORT_LAYOUT):
+            with self.subTest(layout=layout):
+                scope={**self.scope,"project":uid(),"device":uid()}
+                state=State(self.root/"state",scope,workspace_layout=layout)
+                ref={**self.ref,"id":uid()}
+                full={**scope,"job":ref["job_id"],"task":ref["task_id"],
+                      "attempt":ref["id"],"generation":ref["generation"],"operation":"export"}
+                env={**self.env,"scope":full}
+                record=state.attempt({"ref":ref,"request_id":"delivery","state":"running","envelope":env})
+                attempt=ref["id"]
+                if layout==SHORT_LAYOUT:
+                    parent=state.install.path/"w"
+                    if not parent.exists():
+                        mkdir(parent)
+                    write(state.install,LAYOUT_FENCE,{"layout":SHORT_LAYOUT})
+                    write(state.attempts,attempt+".pre-engine",{"attempt":attempt,"layout":SHORT_LAYOUT})
+                else:
+                    parent=state.work.path
+                    write(state.attempts,attempt+".pre-engine",{"attempt":attempt})
+                work=parent/attempt
+                mkdir(work)
+                row={"identity":list(Root(work).identity)}
+                if layout==SHORT_LAYOUT:
+                    row.update(layout=SHORT_LAYOUT,ref=ref,scope=full,request_id=record["request_id"],
+                               envelope_sha256=record["envelope_sha256"])
+                write(state.attempts,attempt+".staged",row)
+                engine=work/"engine"
+                mkdir(engine)
+                runner=engine/"runner"
+                mkdir(runner)
+                own=file(runner,"local_video.py",b"1234")
+                donors=self.root/("donors-"+attempt)
+                mkdir(donors)
+                for name in ("engine","brand"):
+                    target=donors/name
+                    mkdir(target)
+                    file(target,"large.bin",b"x"*64)
+                    (runner/name).symlink_to(target,target_is_directory=True)
+                # A file symlink also must not count its target or follow it.
+                (runner/"file-link").symlink_to(donors/"engine/large.bin")
+                # Dangling links remain untraversed directory entries.
+                (runner/"dangling").symlink_to(donors/"missing")
+                budget=FREE_FLOOR+4
+                original_lstat=Path.lstat
+                seen=[]
+                def audited_lstat(path,*args,**kwargs):
+                    seen.append(path)
+                    self.assertFalse(path.is_relative_to(donors),"external destination inspected")
+                    for link in ("engine","brand","file-link","dangling"):
+                        linked=runner/link
+                        self.assertFalse(path!=linked and path.is_relative_to(linked),
+                                         "symlink destination traversed")
+                    return original_lstat(path,*args,**kwargs)
+                with patch("lifecycle.shutil.disk_usage",return_value=SimpleNamespace(free=budget)), \
+                     patch.object(Path,"lstat",audited_lstat):
+                    self.assertTrue(within_budget(state,attempt,budget))
+                self.assertIn(runner/"engine",seen)
+                self.assertIn(runner/"brand",seen)
+                self.assertFalse(within_budget(state,attempt,budget-1))
+                own.write_bytes(b"12345")
+                self.assertFalse(within_budget(state,attempt,budget))
+                own.write_bytes(b"1234")
+                # Preserve the unconditional reparse rejection, even if a
+                # test double supplies Windows file attributes on POSIX.
+                def reparse_lstat(path,*args,**kwargs):
+                    if path==runner/"engine":
+                        return SimpleNamespace(st_mode=stat.S_IFLNK,st_file_attributes=0x400)
+                    return original_lstat(path,*args,**kwargs)
+                with patch.object(Path,"lstat",reparse_lstat):
+                    self.assertFalse(within_budget(state,attempt,budget))
+                self.assertEqual((donors/"engine/large.bin").read_bytes(),b"x"*64)
+                self.assertEqual((donors/"brand/large.bin").read_bytes(),b"x"*64)
+        self.assertEqual(self.renders,0)

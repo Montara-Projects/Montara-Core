@@ -1,5 +1,7 @@
 """OS boundary tests, no audiovisual execution."""
 from pathlib import Path, PureWindowsPath
+import errno
+import os
 from types import SimpleNamespace
 import subprocess
 import sys
@@ -303,3 +305,95 @@ class NativeBoundaryTests(unittest.TestCase):
                     adapter.execute(spec, stop_requested=lambda: False)
             self.assertNotIsInstance(failed.exception, EngineStopped)
             self.assertIsNone(_stop_scope.get())
+
+
+class DarwinGroupConfirmationTests(unittest.TestCase):
+    def test_eperm_requires_positive_zombie_only_inventory_or_esrch(self):
+        from montara_core.adapters import native_engine_process as native
+        denied = PermissionError(errno.EPERM, "not permitted")
+        with patch.object(native.sys, "platform", "darwin"), \
+             patch.object(native.os, "killpg", side_effect=denied) as kill, \
+             patch.object(native.subprocess, "check_output") as ps:
+            for rows, live in (("9 S\n42 Z\n42 Z+\n", False),
+                               ("42 Z\n42 S\n", True),
+                               ("42 R\n", True),
+                               ("9 S\n", True),
+                               ("", True)):
+                ps.return_value = rows
+                self.assertIs(native._group_live(42), live)
+                ps.assert_called_with(["/bin/ps", "-axo", "pgid=,stat="],
+                                      text=True, timeout=2)
+            ps.return_value = "42 Z\ninvalid row extra\n"
+            with self.assertRaises(ValueError):
+                native._group_live(42)
+            ps.side_effect = subprocess.TimeoutExpired("ps", 2)
+            with self.assertRaises(subprocess.TimeoutExpired):
+                native._group_live(42)
+            ps.side_effect = subprocess.CalledProcessError(1, "ps")
+            with self.assertRaises(subprocess.CalledProcessError):
+                native._group_live(42)
+            kill.assert_called_with(42, 0)
+        with patch.object(native.sys, "platform", "darwin"), \
+             patch.object(native.os, "killpg", side_effect=ProcessLookupError), \
+             patch.object(native.subprocess, "check_output") as ps:
+            self.assertFalse(native._group_live(42))
+            ps.assert_not_called()
+        with patch.object(native.sys, "platform", "linux"), \
+             patch.object(native.os, "killpg", side_effect=denied), \
+             patch.object(native.subprocess, "check_output") as ps:
+            with self.assertRaises(PermissionError):
+                native._group_live(42)
+            ps.assert_not_called()
+
+    def test_eperm_empty_inventory_is_bounded_and_not_drained(self):
+        from montara_core.adapters import native_engine_process as native
+        with patch.object(native.sys, "platform", "darwin"), \
+             patch.object(native.os, "killpg", side_effect=PermissionError(errno.EPERM, "denied")), \
+             patch.object(native.subprocess, "check_output", return_value="9 S\n"), \
+             patch.object(native.time, "monotonic", side_effect=[0, 0, 1]), \
+             patch.object(native.time, "sleep"):
+            self.assertFalse(native._wait_group(42, 1))
+
+    def test_sigkill_eperm_remains_unconfirmed(self):
+        from montara_core.adapters import native_engine_process as native
+        proc = SimpleNamespace(pid=42, wait=lambda **kw: 0)
+        with patch.object(native.sys, "platform", "darwin"), \
+             patch.object(native.subprocess, "Popen", return_value=proc), \
+             patch.object(native.time, "monotonic", side_effect=[0, 1]), \
+             patch.object(native.os, "killpg", side_effect=PermissionError(errno.EPERM, "denied")) as kill, \
+             patch.object(native, "_wait_group") as confirm:
+            with self.assertRaises(NativeStopUnconfirmed):
+                native.run_native(["unused"], cwd=None, env={}, log=None, timeout=.1)
+            kill.assert_called_once_with(42, native.signal.SIGKILL)
+            confirm.assert_not_called()
+
+    @unittest.skipUnless(sys.platform == "darwin", "Darwin kernel behavior")
+    def test_real_darwin_zombie_group(self):
+        from montara_core.adapters import native_engine_process as native
+        # Deliberately retain a direct child in its own group as a zombie
+        # until the read-only confirmation is complete. Always reap it.
+        proc = subprocess.Popen([sys.executable, "-I", "-c", "raise SystemExit(0)"],
+                                start_new_session=True)
+        try:
+            deadline = time.monotonic() + 5
+            while True:
+                rows = subprocess.check_output(
+                    ["/bin/ps", "-axo", "pid=,pgid=,stat="], text=True, timeout=2).splitlines()
+                states = [state for pid, group, state in (row.split() for row in rows)
+                          if int(pid) == proc.pid and int(group) == proc.pid]
+                if states and all(state.startswith("Z") for state in states):
+                    break
+                self.assertLess(time.monotonic(), deadline, "zombie group not observed")
+                time.sleep(.025)
+            try:
+                os.killpg(proc.pid, 0)
+            except PermissionError as exc:
+                self.assertEqual(exc.errno, errno.EPERM)
+                result = "EPERM"
+            else:
+                result = "SUCCESS"
+            self.assertFalse(native._group_live(proc.pid), "zombie-only group must be drained")
+            print(f"DARWIN_ZOMBIE_GROUP=PASS; KILLPG_ZERO={result}", flush=True)
+        finally:
+            proc.wait(timeout=10)
+        self.assertFalse(native._group_live(proc.pid))
