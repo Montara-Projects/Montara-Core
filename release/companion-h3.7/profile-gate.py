@@ -1,4 +1,4 @@
-"""Dependency-only Windows profile gate; no wheel/package build or AV execution."""
+"""Dependency-only Windows profile gate; metadata/preflight only, no media or package build."""
 import hashlib
 import importlib.metadata
 import json
@@ -20,8 +20,15 @@ WRAPPER="45eef0942b43380f7d5ba250ddbe9aa01b9aa72671ceb86b53584f05ca6709c4"
 ZIP="bf975e7dba647d72581e1a3caa79dcb6276aed72518efd2fc880f5e8bf04bcff"
 MANIFEST="39b09b9f6dcea3aa4612bc60440273b6bb096321acc281a925867f37b8f33dc6"
 GYAN="b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd"
-AV={"ffmpeg":"334c24273d8ddb1ed3d7e3232222d3072c8978a3f2ce1a1a132e1e8767d24aa4",
-    "ffprobe":"f295a3ddf79bb137b54ae88040ee7c03e847ad39ee3da7d1b6e0facdeaa5ecc7"}
+# Historical manifest hashes refer to the PATH-resolved executables, not proven real AV bytes.
+HISTORICAL_AV={"ffmpeg":"334c24273d8ddb1ed3d7e3232222d3072c8978a3f2ce1a1a132e1e8767d24aa4",
+               "ffprobe":"f295a3ddf79bb137b54ae88040ee7c03e847ad39ee3da7d1b6e0facdeaa5ecc7"}
+# Real Gyan 9.1 payload: provenance run46540678270; Eugenia ACK7295929911, Alfred GO7295978761.
+AV={"ffmpeg":"ed8f66cb877087a96f5bbb40a2944f0e764f2ad8870d5cb647360d912e62bc07",
+    "ffprobe":"df0199f606faa88e9ad192732a7c3987acfb647663534c297772e17730611a08"}
+AV_BYTES={"ffmpeg":110590976,"ffprobe":110374912}
+LICENSE_HASH="8ceb4b9ee5adedde47b31e975c1d90c73ad27b6b165a1dcd80c7c545eb65b903"
+RUNTIME_TREE="b878bbedc91c97430f5e97323f6b81fc366d83799a9426999db05c6b7274e5eb"
 LIMIT=2*1024**3
 
 def need(ok,msg):
@@ -95,8 +102,8 @@ def prepare(root,source,renderer,engine,git):
     emit("RUNTIME_FILE_COUNT",len(runtime))
     base=sha(root/"runtime/python.exe")
     emit("PYTHON_BASE_MATCH_HISTORICAL",str(base==PYTHON).lower())
-    # Authentic NuGet layout may differ from the historical runner executable.
-    # This is a separate candidate, not an automatic equivalence or guard change.
+    need(base==PYTHON and len(runtime)==1322 and tree_hash(runtime)==RUNTIME_TREE,
+         "private Python differs from accredited candidate")
     emit("PYTHON_CANDIDATE_SHA256",base)
     plain(git)
     need(git.name.lower()=="git.exe" and git.is_file(),"runner Git executable absent")
@@ -104,16 +111,21 @@ def prepare(root,source,renderer,engine,git):
     checkout(git,source,CORE,TREE); checkout(git,renderer,RENDERER); checkout(git,engine,ENGINE)
     emit("CORE_AND_EXTERNAL_CHECKOUTS","PASS")
     media=root/"media"; media.mkdir()
-    need(sha(root/"ffmpeg-9.1.zip")==GYAN,"Gyan digest")
+    need((root/"ffmpeg-9.1.zip").stat().st_size==119467219 and sha(root/"ffmpeg-9.1.zip")==GYAN,"Gyan digest/size")
     with zipfile.ZipFile(root/"ffmpeg-9.1.zip") as z:
         mm=members(z)
         for name,expected in AV.items():
+            member="ffmpeg-9.1-essentials_build/bin/"+name+".exe"
             found=[n for n in mm if n.endswith("/bin/"+name+".exe")]
-            need(len(found)==1,"missing/duplicate AV tool")
-            need(extract(z,found[0],media/(name+".exe"))==expected,"AV binary differs; stop before execution")
-        licenses=[n for n in mm if PurePosixPath(n).name.lower() in ("license","license.txt","copying","copying.txt") and not mm[n].is_dir()]
-        emit("GYAN_LICENSE_MEMBERS",len(licenses))
-    emit("GYAN_BINARIES_MATCH_HISTORICAL","PASS")
+            need(found==[member] and mm[member].file_size==AV_BYTES[name],"missing/duplicate AV tool or size mismatch")
+            dest=media/(name+".exe")
+            need(extract(z,member,dest)==expected and dest.stat().st_size==AV_BYTES[name],
+                 "AV binary differs from agreed real payload; stop before execution")
+            emit("GYAN_REAL_MEMBER_"+name.upper(),f"{dest.stat().st_size}; {expected}")
+        license_member="ffmpeg-9.1-essentials_build/LICENSE"
+        need(mm[license_member].file_size==35147 and
+             extract(z,license_member,media/"LICENSE")==LICENSE_HASH,"Gyan license mismatch")
+    emit("GYAN_REAL_BINARIES_AND_LICENSE","PASS; PROVENANCE_RUN=46540678270")
     need(sha(root/"historical.zip")==WRAPPER,"historical wrapper digest")
     inner=root/"historical-inner.zip"
     with zipfile.ZipFile(root/"historical.zip") as outer:
@@ -128,6 +140,9 @@ def prepare(root,source,renderer,engine,git):
     need(m["core_commit"]=="7176e73eab5e7b14fe590e24b3d5f973ca3a244a" and
          m["renderer_commit"]==RENDERER and m["engine_commit"]==ENGINE and
          m["runtime"]["python_sha256"]==PYTHON and m["runtime"]["machine"]=="amd64","historical manifest pins")
+    for name,h in HISTORICAL_AV.items():
+        need(m["tools"][name]["sha256"]==h,"historical tool manifest identity")
+    emit("HISTORICAL_TOOL_HASHES_PRESERVED","PASS; NOT REAL PAYLOAD PINS")
     wheelroot=root/"wheels"; wheelroot.mkdir()
     wheelpaths={w["file"] for k,w in m["wheels"].items() if k!="montara-core"}
     need(m["wheels"]["pywin32"]["version"]=="311","pywin32 pin")
@@ -148,9 +163,21 @@ def prepare(root,source,renderer,engine,git):
     # Use only private AV paths, private interpreter, validated runner Git, and OS essentials.
     os.environ["PATH"]=os.pathsep.join(map(str,[media,root/"runtime",git.parent,
                        Path(os.environ["SystemRoot"])/"System32",Path(os.environ["SystemRoot"])]))
+    versions={}
     for name in AV:
-        need(Path(shutil.which(name) or "").resolve()==(media/(name+".exe")).resolve(),"wrong media resolution")
-        need(cmd([media/(name+".exe"),"-version"],root).splitlines()[0]==m["tools"][name]["version"],"AV version mismatch")
+        tool=media/(name+".exe")
+        need(Path(shutil.which(name) or "").resolve()==tool.resolve(),"wrong media resolution")
+        lines=cmd([tool,"-version"],root).splitlines()
+        need(lines[0]==m["tools"][name]["version"],"AV version mismatch")
+        config=[line for line in lines if line.startswith("configuration:")]
+        need(len(config)==1 and "--enable-libx264" in config[0].split(),"AV configuration missing libx264")
+        versions[name]=lines[0]
+        emit("PRIVATE_"+name.upper()+"_VERSION",lines[0])
+        emit("PRIVATE_"+name.upper()+"_CONFIG",config[0])
+    encoders=cmd([media/"ffmpeg.exe","-hide_banner","-encoders"],root)
+    need(all(any(name in line.split() for line in encoders.splitlines()) for name in ("libx264","aac")),
+         "required encoders unavailable")
+    emit("PRIVATE_AV_ENCODERS","PASS; libx264,aac")
     emit("PRIVATE_AV_RESOLUTION","PASS")
     os.environ["PIP_CONFIG_FILE"]=os.devnull
     os.environ["PIP_DISABLE_PIP_VERSION_CHECK"]="1"
@@ -169,9 +196,12 @@ def prepare(root,source,renderer,engine,git):
     evidence=root/"expected.json"
     with evidence.open("x",encoding="ascii") as f: json.dump(expected,f,sort_keys=True)
     subprocess.run([str(py),"-I","-B",str(Path(__file__).resolve()),"probe",
-                    str(root),str(source),str(renderer),str(engine),str(git),base],cwd=root,check=True,timeout=240)
+                    str(root),str(source),str(renderer),str(engine),str(git),base],executable=str(py),cwd=root,check=True,timeout=240)
     need(inventory(root/"runtime")==runtime,"runtime bytes changed")
-    for name,h in AV.items(): need(sha(media/(name+".exe"))==h,"AV changed")
+    for name,h in AV.items():
+        need(sha(media/(name+".exe"))==h and (media/(name+".exe")).stat().st_size==AV_BYTES[name],"AV changed")
+    need(sha(media/"LICENSE")==LICENSE_HASH,"license changed")
+    emit("AV_FINAL_REHASH","PASS")
     checkout(git,source,CORE,TREE); checkout(git,renderer,RENDERER); checkout(git,engine,ENGINE)
     emit("RUNTIME_AND_PINS_UNCHANGED","PASS")
     emit("PROFILE_GATE_PASS","RUNNER_ONLY; PACKAGE_BUILDS=0; AV_RENDERS=0")
@@ -229,7 +259,9 @@ def probe(root,source,renderer,engine,git,base):
     emit("DEPENDENCY_PROFILE_JSON",json.dumps({"python_version":platform.python_version(),
         "python_sha256":base,"historical_python_match":base==PYTHON,"ssl":ssl.OPENSSL_VERSION,
         "sqlite":sqlite3.sqlite_version,"ensurepip":ensurepip.version(),"wheels":expected,
-        "media":AV,"core":CORE,"core_tree":TREE,"renderer":RENDERER,"engine":ENGINE,
+        "media":AV,"media_bytes":AV_BYTES,"gyan_zip_sha256":GYAN,"historical_media_path_hashes":HISTORICAL_AV,
+        "license_sha256":LICENSE_HASH,"provenance_run":46540678270,"runtime_tree_sha256":RUNTIME_TREE,
+        "core":CORE,"core_tree":TREE,"renderer":RENDERER,"engine":ENGINE,
         "scope":"runner source preflight, not installed package or Win10 human"},sort_keys=True))
 
 if __name__=="__main__":
