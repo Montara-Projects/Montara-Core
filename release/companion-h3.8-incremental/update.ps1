@@ -76,7 +76,7 @@ $env:APPDATA=Join-Path $root 'appdata';$env:LOCALAPPDATA=Join-Path $root 'locald
 $env:GIT_CONFIG_NOSYSTEM='1';$env:GIT_CONFIG_GLOBAL='NUL';$env:GIT_TERMINAL_PROMPT='0';$env:GIT_OPTIONAL_LOCKS='0'
 $env:GIT_CONFIG_COUNT='1';$env:GIT_CONFIG_KEY_0='core.autocrlf';$env:GIT_CONFIG_VALUE_0='false'
 $env:PIP_CONFIG_FILE='NUL';$env:PIP_NO_INDEX='1';$env:PIP_DISABLE_PIP_VERSION_CHECK='1'
-function G([string[]]$a){$v=& $git @a;Need ($LASTEXITCODE -eq 0) 'private Git failed';return ($v -join "\n").Trim()}
+function G([string[]]$a){$v=& $git @a;Need ($LASTEXITCODE -eq 0) 'private Git failed';return ($v -join [Environment]::NewLine).Trim()}
 $updates=Join-Path $root 'updates'
 $u=Join-Path $updates $RecipeCommit
 $repo=Join-Path $u 'recipe'
