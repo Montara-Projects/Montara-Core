@@ -3,7 +3,7 @@
 No browser token, HTTP fallback, redirect, proxy, media upload or generic RPC.
 Private keys are provisioned by the trusted operator, never by the server.
 """
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 import hashlib
 import ipaddress
 import http.client
@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import re
 import ssl
+import socket
 import stat
 import time
 from uuid import UUID, uuid4
@@ -153,16 +154,99 @@ def validate_endpoint(host, port, remote_lab):
         raise ChannelError("isolated channel endpoint required") from None
 
 
+@dataclass(frozen=True)
+class RemoteService:
+    """Trusted, explicit laboratory service identity, independent of dial route.
+
+    The operator supplies this configuration and the product CA separately
+    from the peer/relay. It is not inferred from a URL, response or scope.
+    """
+    name: str
+    port: int = 443
+
+    def __post_init__(self):
+        check(isinstance(self.name,str) and self.name.isascii() and len(self.name)<=253,
+              "invalid remote service identity")
+        labels=self.name.split(".")
+        check(len(labels)>=2 and all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?",v)
+                                     for v in labels) and not labels[-1].isdigit(),
+              "invalid remote service identity")
+        check(type(self.port) is int and 1<=self.port<=65535,"invalid remote service port")
+
+    @property
+    def authority(self):
+        return self.name if self.port==443 else f"{self.name}:{self.port}"
+
+
+def remote_service_option(name, port):
+    check(name is not None or port is None,"service port requires service name")
+    return None if name is None else RemoteService(name,443 if port is None else port)
+
+
+def validate_remote_endpoint(host,port):
+    # No resolver, public address, IPv6, URL, proxy, wildcard or implicit route.
+    check(isinstance(host,str),"numeric laboratory endpoint required")
+    try:
+        addr=ipaddress.IPv4Address(host)
+        check(str(addr)==host,"numeric laboratory endpoint required")
+    except (ValueError,TypeError):
+        raise ChannelError("numeric laboratory endpoint required") from None
+    validate_endpoint(host,port,True)
+
+
+class _ServiceConnection(http.client.HTTPSConnection):
+    """Connect only to explicit numeric route; authenticate logical service.
+
+    Certificate chain and hostname are checked by SSLContext. Exact DNS SAN
+    is an additional condition before any HTTP metadata is sent, not a
+    replacement for chain/hostname validation.
+    """
+    def __init__(self,host,port,service,*,context,timeout):
+        super().__init__(service.name,service.port,context=context,timeout=timeout)
+        self.endpoint=(host,port)
+        self.service=service
+
+    def connect(self):
+        check(self._tunnel_host is None,"remote tunnel forbidden")
+        raw=socket.socket(socket.AF_INET,socket.SOCK_STREAM)
+        tls=None
+        try:
+            raw.settimeout(self.timeout)
+            raw.connect(self.endpoint)
+            tls=self._context.wrap_socket(raw,server_hostname=self.service.name)
+            check(("DNS",self.service.name) in tls.getpeercert().get("subjectAltName",()),
+                  "remote service DNS SAN mismatch")
+            self.sock=tls
+        except BaseException:
+            if tls is not None:
+                tls.close()
+            raw.close()
+            raise
+
+
 class TLSMetadataTransport:
     """Bounded TLS metadata exchange; no redirects, proxy, browser credential."""
     operations = frozenset()
 
-    def __init__(self, host, port, ca, cert, key, *, timeout=10, remote_lab=False):
-        validate_endpoint(host, port, remote_lab)
+    def __init__(self, host, port, ca, cert, key, *, timeout=10, remote_lab=False, remote_service=None):
+        if remote_service is None:
+            validate_endpoint(host, port, remote_lab)
+        else:
+            check(type(remote_service) is RemoteService and remote_lab is False,
+                  "remote service and legacy remote lab are mutually exclusive")
+            validate_remote_endpoint(host,port)
+        self.remote_service=remote_service
         check(type(timeout) in {int,float} and 0 < timeout <= 60, "invalid timeout")
         self.host, self.port, self.timeout = host, port, timeout
         try:
-            context = ssl.create_default_context(ssl.Purpose.SERVER_AUTH, cafile=str(ca))
+            if remote_service is None:
+                context = ssl.create_default_context(ssl.Purpose.SERVER_AUTH, cafile=str(ca))
+            else:
+                # A fresh context with only the explicitly supplied product
+                # CA; never load the OS trust store or SSL_CERT_FILE defaults.
+                context=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                context.load_verify_locations(cafile=str(ca))
+                context.hostname_checks_common_name=False
             context.minimum_version = ssl.TLSVersion.TLSv1_2
             context.load_cert_chain(str(cert), str(private_key(key)))
         except (OSError, ValueError, ssl.SSLError):
@@ -182,17 +266,23 @@ class TLSMetadataTransport:
         check(uuid4_value(nonce))
         body = canonical_json({**payload, "nonce": nonce}).encode("utf-8")
         check(len(body) <= MAX_BODY, "request exceeds channel limit")
-        conn = http.client.HTTPSConnection(self.host, self.port, context=self.context,
-                                           timeout=self.timeout)
+        headers={"Content-Type": "application/json", "Accept": "application/json",
+                 "Connection": "close", "Content-Length": str(len(body))}
+        if self.remote_service is None:
+            conn=http.client.HTTPSConnection(self.host,self.port,context=self.context,timeout=self.timeout)
+        else:
+            headers["Host"]=self.remote_service.authority
+            conn=_ServiceConnection(self.host,self.port,self.remote_service,
+                                    context=self.context,timeout=self.timeout)
         try:
-            conn.request("POST", "/companion/v1/" + operation, body,
-                         {"Content-Type": "application/json", "Accept": "application/json",
-                          "Connection": "close", "Content-Length": str(len(body))})
+            conn.request("POST", "/companion/v1/" + operation, body,headers)
             # Actual body written to TLS socket (not TCP/TLS framing; no retries).
             self.traffic["metadata_tx"] += len(body)
             self.traffic["requests_sent"] += 1
             response = conn.getresponse()
             if response.status != 200:
+                if self.remote_service is not None and response.status in (429,503):
+                    raise ChannelError("remote channel temporarily unavailable; no automatic retry")
                 raise ChannelRejected(response.status)
             if discard_response:
                 check(operation == "commit")
@@ -225,9 +315,11 @@ class ChannelClient(TLSMetadataTransport):
     """Existing device operations; separately trusted scope, no automatic retry."""
     operations = frozenset({"hello", *OPS})
 
-    def __init__(self, host, port, ca, cert, key, expected_scope, *, timeout=10, remote_lab=False):
+    def __init__(self, host, port, ca, cert, key, expected_scope, *, timeout=10, remote_lab=False,
+                 remote_service=None):
         self.expected_scope = validate_scope(expected_scope)
-        super().__init__(host, port, ca, cert, key, timeout=timeout, remote_lab=remote_lab)
+        super().__init__(host, port, ca, cert, key, timeout=timeout, remote_lab=remote_lab,
+                         remote_service=remote_service)
         self.negotiated = frozenset()
 
     def hello(self, capabilities=ALL_CAPS, *, protocol_min=1, protocol_max=1):

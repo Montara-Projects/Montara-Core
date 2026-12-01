@@ -16,7 +16,7 @@ import sys
 import stat
 
 from client import (TLSMetadataTransport, ChannelClient, ChannelError, check,
-                    exact_dict, sha_value, validate_scope, private_key, READ_CAPS)
+                    exact_dict, sha_value, validate_scope, private_key, READ_CAPS, remote_service_option)
 _LOCAL_DIR=str(Path(__file__).resolve().parent.parent/"companion_h3_2")
 if _LOCAL_DIR not in sys.path:
     sys.path.insert(1,_LOCAL_DIR)
@@ -42,8 +42,8 @@ def cert_fingerprint(path):
 class PairingClient(TLSMetadataTransport):
     operations=frozenset({"pair-start","pair-confirm"})
 
-    def __init__(self,host,port,ca,cert,key,*,remote_lab=False):
-        super().__init__(host,port,ca,cert,key,remote_lab=remote_lab)
+    def __init__(self,host,port,ca,cert,key,*,remote_lab=False,remote_service=None):
+        super().__init__(host,port,ca,cert,key,remote_lab=remote_lab,remote_service=remote_service)
         self.ca,self.cert,self.key=map(Path,(ca,cert,key))
         self.remote_lab=remote_lab
         self.fingerprint=cert_fingerprint(cert)
@@ -77,8 +77,10 @@ class PairingClient(TLSMetadataTransport):
     def reconcile(self,scope):
         """Recover ambiguous confirmation by authenticated hello, never retry."""
         scope=validate_scope(scope)
-        client=ChannelClient(self.host,self.port,self.ca,self.cert,self.key,scope,
-                             remote_lab=self.remote_lab)
+        options={"remote_lab":self.remote_lab}
+        if self.remote_service is not None:
+            options["remote_service"]=self.remote_service
+        client=ChannelClient(self.host,self.port,self.ca,self.cert,self.key,scope,**options)
         client.hello(READ_CAPS)
         check(set(READ_CAPS).issubset(client.negotiated),"receipt capability unavailable")
         return scope
@@ -131,14 +133,18 @@ def main():
     p.add_argument("--origin",required=True)
     p.add_argument("--environment",default="isolated")
     p.add_argument("--remote-lab",action="store_true")
+    p.add_argument("--service-name",help="explicit laboratory DNS service identity")
+    p.add_argument("--service-port",type=int,help="logical HTTPS service port (default 443)")
     a=p.parse_args()
+    service=remote_service_option(a.service_name,a.service_port)
+    check(service is None or not a.remote_lab,"conflicting laboratory profiles")
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         raise ChannelError("interactive terminal required")
     root=private_root(a.credential_dir)
     if (root.path/SCOPE_FILE).exists():
         raise ChannelError("association already exists; use separate rotation directory")
     pair=PairingClient(a.host,a.port,a.ca,root.path/"device.crt",root.path/"device.key",
-                       remote_lab=a.remote_lab)
+                       remote_lab=a.remote_lab,remote_service=service)
     result=pair.start()
     print("Aprueba este dispositivo en la sesión de Montara del propietario.")
     print("Código:",result["code"])

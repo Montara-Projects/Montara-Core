@@ -19,7 +19,7 @@ import threading
 from uuid import uuid4
 
 from client import (LifecycleClient,ChannelError,ChannelRejected,validate_scope,validated_manifest,
-                    validated_ref,uuid4_value,sha_value)
+                    validated_ref,uuid4_value,sha_value,remote_service_option)
 from pairing import load_scope
 from local import (Root,Registry,Publication,LocalError,require,name,locator,
                    regular,exclusive,hash_stream,link_at,unlink_at,sync_dir,
@@ -780,8 +780,12 @@ def run_once(client,state,execute):
     return execute_new(client,state,record,execute)
 
 
-def poll_delay(failures=0,rng=random.uniform):
-    return min(60,10*2**min(max(failures,0),3)*rng(.75,1.25)) if failures else rng(5,15)
+def poll_delay(failures=0,rng=random.uniform,*,idle_profile="legacy"):
+    """Idle only; no change to active authority, grants or offline deadline."""
+    require(idle_profile in ("legacy","attended"),"unknown idle profile")
+    if failures:
+        return min(60,10*2**min(max(failures,0),3)*rng(.75,1.25))
+    return rng(5,15) if idle_profile=="legacy" else rng(12,18)
 
 
 def main():
@@ -792,6 +796,10 @@ def main():
     parser.add_argument("--host")
     parser.add_argument("--port",type=int)
     parser.add_argument("--remote-lab",action="store_true")
+    parser.add_argument("--service-name",help="explicit laboratory DNS service identity")
+    parser.add_argument("--service-port",type=int,help="logical HTTPS service port (default 443)")
+    parser.add_argument("--idle-profile",choices=("legacy","attended"),default="legacy",
+                        help="experimental remote wait cadence only")
     parser.add_argument("--short-workspace",action="store_true",help="managed compatible slot only")
     sub=parser.add_subparsers(dest="command",required=True)
     select=sub.add_parser("select")
@@ -812,7 +820,12 @@ def main():
     retire.add_argument("binding")
     retire.add_argument("attempt")
     args=parser.parse_args()
+    service=remote_service_option(args.service_name,args.service_port)
+    require(service is None or not args.remote_lab,"conflicting laboratory profiles")
+    require(args.idle_profile=="legacy" or (service is not None and args.command=="wait"),
+            "attended profile is only for explicit remote wait")
     if args.command=="retire-local":
+        require(service is None,"local retirement requires no remote configuration")
         require(sha_value(args.binding) and uuid4_value(args.attempt),"exact local binding/attempt required")
         root=private(args.state)
         with installation_lock(root):
@@ -843,7 +856,8 @@ def main():
             state.destination(args.path,True)
         return
     client=LifecycleClient(args.host,args.port,args.ca,credential.path/"device.crt",
-                           credential.path/"device.key",scope,remote_lab=args.remote_lab,timeout=5)
+                           credential.path/"device.key",scope,remote_lab=args.remote_lab,timeout=5,
+                           **({"remote_service":service} if service is not None else {}))
     client.hello()
     if args.command=="register":
         with installation_lock(state.install):
@@ -870,7 +884,7 @@ def main():
                     print(record["ref"]["id"])
             if assignments or args.command=="discover" or failures>=5:
                 break
-            time.sleep(poll_delay(failures))
+            time.sleep(poll_delay(failures,idle_profile=args.idle_profile))
     elif args.command=="recover":
         with installation_lock(state.install):
             record=read(state.attempts,name(args.attempt)+".json")
