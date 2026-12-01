@@ -1,0 +1,30 @@
+name: H3.9a Core remote laboratory focal
+on:
+  push:
+    branches: ['archi-002/h3-9a-remote-core']
+  pull_request:
+    branches: ['archi-002/h3-9a-review-base']
+permissions:
+  contents: read
+jobs:
+  remote-core:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Installed wheel, remote transport only
+        run: |
+          python -m pip wheel --no-deps --wheel-dir "$RUNNER_TEMP/wheels" .
+          python -m venv "$RUNNER_TEMP/core-venv"
+          "$RUNNER_TEMP/core-venv/bin/python" -m pip install --no-index --no-deps "$RUNNER_TEMP"/wheels/*.whl
+          "$RUNNER_TEMP/core-venv/bin/python" -m pip install 'PyJWT[crypto]==2.15.1'
+          "$RUNNER_TEMP/core-venv/bin/python" -m pip check
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/core-venv/bin/python" -I -c 'import pathlib,montara_core,sys; assert pathlib.Path(montara_core.__file__).is_relative_to(pathlib.Path(sys.prefix)); print("INSTALLED_PACKAGE=PASS")'
+          "$RUNNER_TEMP/core-venv/bin/python" -I -m unittest discover -s "$GITHUB_WORKSPACE/tests" -p test_companion_remote_channel.py -v
+          echo H39_CORE_REMOTE_FOCAL_PASS_RENDER_CALLS=0
