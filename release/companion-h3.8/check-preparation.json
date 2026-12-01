@@ -1,0 +1,13 @@
+{
+  "scope": "static-only; no installation or AV",
+  "base": "5f7e7545b8773d3da998f2944be800654a9a9bb2",
+  "compi": "https://github.com/Montara-Projects/MONTARA-BRAIN/issues/62#issuecomment-7297351427",
+  "files": {
+    "prepare-fer.ps1": "404bb122da7937a6393a6d6fc03c83d60155eef1",
+    "provision.py": "ce27ad1bc5d2ab44355cb2bc1b50605ad1273e8d",
+    "experiment.py": "aa5d6e9ffa4c6305f81082b9a4cb76df48acbeb8",
+    "wheel-lock.json": "22cedda3c41e3b7094a5c00a84b9acc65844d652",
+    "ENSAYO-FER.md": "f979cfa195a1cf5f34b49e89dae3efbeb5f5d84f",
+    "README.md": "0d20fca88db700bcc62b73a8592a7f1c49a29486"
+  }
+}
