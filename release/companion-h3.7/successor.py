@@ -243,6 +243,12 @@ def assemble(root,source,renderer,engine,git):
     a.archive=output; a.sha256=h; a.root=root/"slots"
     m=pkg.verify(output,h)
     native=pkg.native_module(output,m["files"]["app/companion_h3_2/native_fs.py"]["sha256"])
+    native.verify_private(root)
+    for name in ("runtime","media","wheels","bootstrap"):
+        directory=root/name
+        native.own_new(directory)
+        pkg.inventory(directory,native,normalize=True)
+    emit("PRIVATE_PROVISIONED_TREE_ACL","PASS")
     # Code and scratch/state roots created with native private ACL; slot venv created in final path.
     scratch=pkg.private(root/"gate",native,create=True)
     state=pkg.private(root/"external-state",native,create=True)
