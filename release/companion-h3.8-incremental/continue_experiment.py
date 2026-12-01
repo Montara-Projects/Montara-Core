@@ -89,17 +89,26 @@ def checked_history(root, row, file_info):
     history=row["history"]
     need(isinstance(history,dict) and 0<len(history)<=1040 and digest(history)==row["history_sha256"],
          "historical evidence inventory")
+    old_run=row["old_run"]
+    scope_ids=set(row["old_scope_ids"])
     for relative, expected in history.items():
         p=PurePosixPath(relative)
+        parts=p.parts
+        allowed=(relative in ("candidate.json","experiment/first-run.marker","state/fixture-retirement-v1.json")
+                 or (len(parts)>=3 and parts[0]=="experiment" and parts[1]==old_run)
+                 or (len(parts)>=3 and parts[0]=="state" and parts[1] in scope_ids))
         need(not p.is_absolute() and p.as_posix()==relative and ".." not in p.parts and
-             "\\\\" not in relative and ":" not in relative and p.parts[0] in ("state","experiment","candidate.json"),
+             chr(92) not in relative and ":" not in relative and allowed,
              "historical path denied")
         need(file_info(root.joinpath(*p.parts))==expected,"historical evidence changed")
-    old_run=row["old_run"]
+    old_ref=row["old_ref"]["id"]
+    old_scope="state/"+row["old_binding"]
     for relative in ("candidate.json","experiment/first-run.marker",
                      "state/fixture-retirement-v1.json",f"experiment/{old_run}/core/core.db",
                      f"experiment/{old_run}/recovery-prepared.json",f"experiment/{old_run}/recovery-complete.json",
-                     f"experiment/{old_run}/originals/fixture-manifest.json"):
+                     f"experiment/{old_run}/originals/fixture-manifest.json",
+                     f"{old_scope}/attempts/{old_ref}.fixture-retirement",
+                     f"{old_scope}/attempts/{old_ref}.parked",f"{old_scope}/reservations/{old_ref}.released"):
         need(relative in history,"historical evidence missing")
     need(sum(v["bytes"] for v in history.values())<=256*1024**2,"historical evidence size")
 
@@ -111,7 +120,16 @@ def checked_handoff(root, record, row, file_info):
          re.fullmatch(r"[a-f0-9]{32}",row["old_run"]) and re.fullmatch(r"[a-f0-9]{32}",row["new_run"]) and
          row["old_run"]!=row["new_run"],"handoff identity")
     ids=row["old_scope_ids"]
-    need(len(ids)==2 and len(set(ids))==2 and all(re.fullmatch(r"[a-f0-9]{64}",v) for v in ids),"historical scope identity")
+    need(len(ids)==2 and len(set(ids))==2 and all(re.fullmatch(r"[a-f0-9]{64}",v) for v in ids)
+         and row["old_binding"] in ids,"historical scope identity")
+    from client import validated_ref
+    need(validated_ref(row["old_ref"])==row["old_ref"],"historical ref")
+    fence=root/"state/fixture-retirement-v1.json"
+    old_run=root/"experiment"/row["old_run"]
+    expected={"fence_sha256":sha(fence),"plan_sha256":sha(old_run/"recovery-prepared.json"),
+              "complete_sha256":sha(old_run/"recovery-complete.json")}
+    need(expected==row["recovery"] and json.loads(fence.read_bytes())["ref"]==row["old_ref"],
+         "historical retirement identity")
     path=root/"updates"/record["recipe_commit"]/"candidate.json"
     need(sha(path)==row["candidate_record_sha256"],"candidate record changed")
     checked_history(root,row,file_info)
@@ -162,7 +180,7 @@ def original_handoff(root, record):
                          "--root",str(root),"--candidate",OLD_CANDIDATE,
                          "--next-candidate",record["archive_sha256"],
                          "--next-recipe",record["recipe_commit"],"--approve",APPROVAL],
-                        executable=str(old),cwd=root,check=False)
+                        executable=str(old),cwd=root,env=selector.pkg.clean_env(),check=False)
     need(proc.returncode==0,"original continuation admission rejected")
 
 
@@ -480,6 +498,15 @@ def main():
     finally:
         if lab is not None and not lab.process.is_alive():
             lab.process.close()
+        if not report.get("historical_evidence_unchanged"):
+            # Even on STOP, check the preserved evidence without trying to
+            # recover/cancel/release the new attempt or repeating the render.
+            try:
+                verify_history_after(root,record,row,recovery.file_info)
+            except Exception:
+                report["historical_evidence_unchanged"]=False
+            else:
+                report["historical_evidence_unchanged"]=True
         # If any prior operation failed the immutable handoff still blocks
         # automatic restart. Preserve the actual new state and evidence.
         old.private_bytes(run/"report.json",json.dumps(report,sort_keys=True,indent=2).encode("utf-8"))

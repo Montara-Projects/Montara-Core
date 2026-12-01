@@ -542,6 +542,7 @@ def continuation_handoff(root, state, run, db, record, evidence, complete, next_
     need(successor["format"]==1 and successor["scope"]=="FER-synthetic-laboratory-incremental" and
          successor["old_candidate_sha256"]==CANDIDATE and successor["archive_sha256"]==next_candidate and
          successor["recipe_commit"]==next_recipe and successor["layout"]=="short-v1" and
+         successor["original_record_sha256"]==sha_plain(root/"candidate.json") and
          successor["slot_relative_path"]=="slots/"+next_candidate and successor["recovery"]==recovery,
          "successor retirement binding")
     # Keep a bounded, private digest inventory of exactly the historical
@@ -558,12 +559,12 @@ def continuation_handoff(root, state, run, db, record, evidence, complete, next_
     next_run=uuid4().hex
     need(not os.path.lexists(root/"experiment"/next_run),"continuation run collision")
     row={"schema":1,"old_candidate":CANDIDATE,"old_recipe":RECIPE,"old_run":run.path.name,
-         "old_ref":record["ref"],"new_candidate":next_candidate,"new_recipe":next_recipe,
+         "old_ref":record["ref"],"old_binding":state.root.path.name,"new_candidate":next_candidate,"new_recipe":next_recipe,
          "new_run":next_run,"candidate_record_sha256":sha_plain(candidate_path),
          "recovery":recovery,"history":history,"history_sha256":digest(history),
          "old_scope_ids":sorted(p.name for p in install.path.iterdir()
                                 if re.fullmatch(r"[a-f0-9]{64}",p.name))}
-    need(len(row["old_scope_ids"])==2,"historical scope count")
+    need(len(row["old_scope_ids"])==2 and row["old_binding"] in row["old_scope_ids"],"historical scope count")
     write(install,CONTINUATION,row)
     need(read(install,CONTINUATION)==row,"continuation handoff readback")
     return row
