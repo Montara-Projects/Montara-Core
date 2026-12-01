@@ -240,7 +240,8 @@ def boot_after(plan, observation):
     # prepare -> full Restart -> resolve with new event records.
     after_evidence=min(g["utc"],b["utc"],current["uptime_epoch"])-2>plan["last_evidence_utc"]
     if current["general"]["record"]==old["general"]["record"] and current["boot"]["record"]==old["boot"]["record"]:
-        need(after_evidence and old["boot"]["type"]==0 and
+        need(current["general"]==old["general"] and current["boot"]==old["boot"] and
+             after_evidence and old["boot"]["type"]==0 and
              min(old["general"]["utc"],old["boot"]["utc"],old["uptime_epoch"])-2>plan["last_evidence_utc"],
              "full reboot after attempt not demonstrated")
         return "prior-full-boot"
@@ -249,7 +250,7 @@ def boot_after(plan, observation):
     return "prepared-full-restart"
 
 
-def settle(state, run_root, db_path, scope, other, record, fingerprints, plan, observation, evidence, *, names=("H38-A","H38-B")):
+def settle(state, run_root, db_path, scope, other, record, fingerprints, plan, observation, evidence, *, recheck, names=("H38-A","H38-B")):
     """Caller holds existing installation lock and has verified candidate/fixture.
 
     Crash-resumable: proof -> domain cancel -> park -> release -> complete.
@@ -297,6 +298,7 @@ def settle(state, run_root, db_path, scope, other, record, fingerprints, plan, o
     if previous_complete is not None:
         return verify_complete(state,run_root,db_path,scope,other,record,fingerprints,plan,evidence,names=names)
     # Exact, prevalidated schema9. No IdP or network, no SQL mutating command.
+    need(file_info(db_path)==view["physical"],"DB changed before exact cancellation")
     store=SQLiteCoreStore(db_path,enable_companion=True,enable_channel=True,
                           pairing_scope=(ORIGIN,ENV),enable_lifecycle=True)
     job=JobService(store).cancel(scope["owner"],record["ref"]["job_id"],record["ref"]["generation"],ref)
@@ -304,6 +306,7 @@ def settle(state, run_root, db_path, scope, other, record, fingerprints, plan, o
     terminal=ro_database(db_path,scope,other,record,fingerprints,names=names)
     need(terminal["status"]=="cancelled" and terminal["logical_sha256"]==plan["db_logical_sha256"] and
          terminal["physical"]["identity"]==plan["db_identity"],"Core terminal verification")
+    need(recheck()==evidence,"fixture evidence changed before park/release")
     write(state.attempts,ref+".parked",expected_park)
     release(state,record,"parked")
     complete={"schema":1,"plan_sha256":digest(plan),"proof_sha256":digest(proof),
@@ -351,7 +354,8 @@ def verify_install(root):
          Path(sys.prefix).resolve()==slot/"venv" and
          Path(sys._base_executable).resolve()==root/"runtime/python.exe","original interpreter")
     record=read_json(root/"candidate.json")
-    need(record["scope"]=="FER-synthetic-laboratory-only" and
+    need(record["scope"]=="FER-synthetic-laboratory-only" and record["format"]==1 and
+         record["profile"]=="h37-windows-x64-lab" and record["preflight"]=="installed-no-render" and
          (record["archive_sha256"],record["manifest_sha256"],record["installed_seal_sha256"],
           record["recipe_commit"],record["recipe_tree"],record["core_commit"],record["slot_relative_path"])==
          (CANDIDATE,MANIFEST,SEAL,RECIPE,RECIPE_TREE,CORE,"slots/"+CANDIDATE),"original candidate")
@@ -376,8 +380,12 @@ def verify_install(root):
         need(cmd("rev-parse","HEAD")==commit and cmd("rev-parse","HEAD^{tree}")==tree and
              not cmd("status","--porcelain","--untracked-files=all"),"original checkout")
     checkout(recipe,RECIPE,RECIPE_TREE)
-    for name in ("core","renderer","engine"):
-        checkout(root/"checkouts"/name,record[name+"_commit"],record[name+"_tree"])
+    pins={"core":(CORE,"b529cf5e5b6e3b630fff3f7104250a0cb0e4b516"),
+          "renderer":("1fb15f87eb8df9e1ac08123fb7a8e79ffad1c24d","08d1f8698f105b3dd5d972880a15b810b751f55f"),
+          "engine":("9af275b18535005e36bd289a68ceb4a1d2f6c506","6f128e48e8691b613e8694ef9de14386bbcb7cda")}
+    for name,(commit,tree) in pins.items():
+        need((record[name+"_commit"],record[name+"_tree"])==(commit,tree),"candidate pin")
+        checkout(root/"checkouts"/name,commit,tree)
     for name,expected in record["recipe_files"].items():
         need(name in ("prepare-fer.ps1","provision.py","wheel-lock.json","experiment.py","ENSAYO-FER.md","README.md")
              and sha_plain(recipe/"release/companion-h3.8"/name)==expected,"recipe file")
@@ -408,7 +416,7 @@ def verify_install(root):
 def inspect_fixture(root):
     """No State() creator. Only the exact existing one-run synthetic evidence."""
     from lifecycle import private,read,binding_id
-    from pairing import load_scope,cert_fingerprint
+    from pairing import load_scope,cert_fingerprint,SCOPE_FILE
     from client import uuid4_value
     install=private(root/"state"); experiment=private(root/"experiment")
     marker=experiment.path/"first-run.marker"
@@ -491,6 +499,8 @@ def inspect_fixture(root):
     # Exclude only the explicitly append-only recovery markers and mutable DB.
     paths=[marker,run.path/"report.json",state.root.path/"scope.json",state.root.path/"destination.json",
            other.root.path/"scope.json"]
+    for label in ("a","b"):
+        paths.extend(run.path/("credential-"+label)/name for name in (SCOPE_FILE,"device.crt"))
     for folder in (state.attempts.path,state.reservations.path,state.selections.path,other.selections.path):
         for p in folder.iterdir():
             if p.name in (ref+".fixture-retirement",ref+".parked",ref+".released"):
@@ -533,6 +543,9 @@ def main():
         if args.action=="verify":
             need(existing is not None and fence=={"schema":1,"candidate":CANDIDATE,"recipe":RECIPE,
                  "run":run.path.name,"ref":record["ref"],"plan_sha256":digest(existing)},"recovery fence")
+            need(existing["candidate"]==CANDIDATE and existing["recipe"]==RECIPE and existing["run"]==run.path.name and
+                 existing["ref"]==record["ref"] and existing["request_id"]==record["request_id"] and
+                 existing["envelope_sha256"]==record["envelope_sha256"],"prepared identity")
             verify_complete(state,run,db,a,b,record,fingerprints,existing,evidence)
             print("FIXTURE_RETIREMENT_VERIFIED=PASS; NO_MUTATION")
             return
@@ -573,7 +586,8 @@ def main():
         need(existing["candidate"]==CANDIDATE and existing["recipe"]==RECIPE and existing["run"]==run.path.name and
              existing["ref"]==record["ref"] and existing["request_id"]==record["request_id"] and
              existing["envelope_sha256"]==record["envelope_sha256"],"prepared identity")
-        complete=settle(state,run,db,a,b,record,fingerprints,existing,observation,evidence)
+        complete=settle(state,run,db,a,b,record,fingerprints,existing,observation,evidence,
+                        recheck=lambda:inspect_fixture(root)[-1])
         # Re-read physical evidence after exact domain transition.
         _,_,_,_,_,_,_,after=inspect_fixture(root)
         need(after==evidence,"fixture evidence changed")

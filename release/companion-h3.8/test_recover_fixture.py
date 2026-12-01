@@ -80,6 +80,7 @@ class FixtureGate(authority.LifecycleTests):
             "db_logical_sha256":view["logical_sha256"]}
         new_boot=observation(20,200,230)
         args=(state,run,db,a,b,record,certs,plan,new_boot,evidence)
+        recheck=lambda:{"scratch":recovery.file_info(scratch)}
         other_record={"ref":{**record["ref"],"id":str(uuid4())}}
         def blocked():
             with self.assertRaises(LocalError):
@@ -88,12 +89,17 @@ class FixtureGate(authority.LifecycleTests):
             reserve(state,record,1)
             blocked()
             with self.assertRaises(RuntimeError):
-                recovery.settle(*args[:-2],plan["boot"],evidence,names=names)
+                recovery.settle(*args[:-2],plan["boot"],evidence,recheck=recheck,names=names)
             self.assertIsNone(recovery.optional(state.attempts,ref+".fixture-retirement"))
             with self.assertRaises(RuntimeError):
                 recovery.ro_database(db,a,b,{**record,"request_id":"wrong"},certs,names=names)
             with self.assertRaises(RuntimeError):
                 recovery.ro_database(db,a,b,record,("0"*64,certs[1]),names=names)
+            with self.assertRaisesRegex(RuntimeError,"evidence changed"):
+                recovery.settle(*args,recheck=lambda:{},names=names)
+            self.assertEqual(recovery.ro_database(db,a,b,record,certs,names=names)["status"],"cancelled")
+            self.assertIsNone(recovery.optional(state.attempts,ref+".parked"))
+            blocked()
             original_write=lifecycle.write
             def crash_before_park(root,name,value):
                 if name==ref+".parked":
@@ -101,27 +107,27 @@ class FixtureGate(authority.LifecycleTests):
                 return original_write(root,name,value)
             with patch.object(lifecycle,"write",side_effect=crash_before_park):
                 with self.assertRaisesRegex(RuntimeError,"injected crash"):
-                    recovery.settle(*args,names=names)
+                    recovery.settle(*args,recheck=recheck,names=names)
             self.assertEqual(recovery.ro_database(db,a,b,record,certs,names=names)["status"],"cancelled")
             self.assertIsNotNone(recovery.optional(state.attempts,ref+".fixture-retirement"))
             blocked()
             with patch.object(lifecycle,"release",side_effect=RuntimeError("injected crash before release")):
                 with self.assertRaisesRegex(RuntimeError,"injected crash"):
-                    recovery.settle(*args,names=names)
+                    recovery.settle(*args,recheck=recheck,names=names)
             self.assertEqual(read(state.attempts,ref+".parked")["outcome"],recovery.OUTCOME)
             self.assertIsNone(recovery.optional(state.reservations,ref+".released"))
             with self.assertRaises(LocalError):
                 retire_local(state,ref,consent=True)
             blocked()
-            complete=recovery.settle(*args,names=names)
+            complete=recovery.settle(*args,recheck=recheck,names=names)
             self.assertEqual(recovery.verify_complete(state,run,db,a,b,record,certs,plan,evidence,names=names),complete)
-            self.assertEqual(recovery.settle(*args,names=names),complete)
+            self.assertEqual(recovery.settle(*args,recheck=recheck,names=names),complete)
             self.assertEqual(recovery.file_info(scratch),evidence["scratch"])
             self.assertFalse((state.attempts.path/(ref+".stopped")).exists())
             self.assertFalse((state.attempts.path/(ref+".verified")).exists())
             reserve(other,other_record,1)
         print("FIXTURE_CANCEL_PARK_RELEASE=PASS; CRASH_BEFORE_PARK=PASS; CRASH_BEFORE_RELEASE=PASS; "
-              "BOOT_NEGATIVE=PASS; REPLAY=PASS; B_RESERVATION=PASS; EVIDENCE=PASS; AV_RENDERS=0",flush=True)
+              "BOOT_NEGATIVE=PASS; EVIDENCE_RECHECK=PASS; REPLAY=PASS; B_RESERVATION=PASS; EVIDENCE=PASS; AV_RENDERS=0",flush=True)
 
     def test_succeeded_rejected(self):
         a,b,assignment,certs=self.fixture()
