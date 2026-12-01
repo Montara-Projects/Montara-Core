@@ -208,10 +208,11 @@ def assemble(root,recipe_commit,recipe_tree):
     with manifest.open("xb") as f:f.write(raw)
     native.own_new(manifest)
     record={"format":1,"scope":"FER-synthetic-laboratory-only","recipe_commit":recipe_commit,
-        "recipe_tree":recipe_tree,"recipe_files":{name:sha(HERE/name) for name in ("prepare-fer.ps1","provision.py","wheel-lock.json")},
+        "recipe_tree":recipe_tree,"recipe_files":{name:sha(HERE/name) for name in ("prepare-fer.ps1","provision.py","wheel-lock.json","experiment.py","ENSAYO-FER.md","README.md")},
         "core_commit":CORE,"core_tree":TREE,"renderer_commit":RENDERER,"renderer_tree":RENDERER_TREE,
         "engine_commit":ENGINE,"engine_tree":ENGINE_TREE,
         "git_archive_sha256":GIT_ZIP,"git_exe_sha256":GIT_EXE,
+        "git_tree_sha256":tree_hash(inventory(root/"git")),"runtime_tree_sha256":RUNTIME_TREE,
         "archive_sha256":h,"archive_bytes":archive.stat().st_size,"manifest_sha256":digest(raw),
         "slot_relative_path":"slots/"+h,"installed_seal_sha256":sha(slot/"installed.json"),
         "profile":"h37-windows-x64-lab","preflight":"installed-no-render","runtime":"runtime","state":"state","experiment":"experiment"}
