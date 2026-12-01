@@ -307,6 +307,7 @@ class NativeBoundaryTests(unittest.TestCase):
             self.assertIsNone(_stop_scope.get())
 
 
+@unittest.skipUnless(os.name == "posix", "POSIX process-group primitives; Windows uses Job Objects")
 class DarwinGroupConfirmationTests(unittest.TestCase):
     def test_eperm_requires_positive_zombie_only_inventory_or_esrch(self):
         from montara_core.adapters import native_engine_process as native
