@@ -1,0 +1,77 @@
+name: H3.9a integrated QA (no AV)
+on:
+  push:
+    branches: ['quasimodo-002/h39a-joint']
+    paths: ['.github/workflows/h39-joint-qa.yml']
+permissions:
+  contents: read
+concurrency:
+  group: h39a-joint-qa
+  cancel-in-progress: false
+jobs:
+  focal:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            python: '3.12.12'
+          - os: macos-15
+            python: '3.12.10'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Exact candidate and QA-only additions
+        shell: bash
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD^)" = "dbbcff200d6c018b6cc77bf65ba4387db6555591"
+          test "$(git rev-parse HEAD^1^{tree})" = "165469afb4e1960796f6e8bcdfd3681a9ffb60cd"
+          test "$(git rev-parse HEAD:qa/h39_joint.py)" = "3168f5f63a62ca443eca8d6acdfeed762690edf5"
+          test "$(git diff --name-only HEAD^ HEAD | sort)" = "$(printf '%s\n' .github/workflows/h39-joint-qa.yml qa/h39_joint.py | sort)"
+          echo EXACT_FINAL_AND_QA_ONLY=PASS
+      - uses: actions/checkout@v4
+        with:
+          ref: dbbcff200d6c018b6cc77bf65ba4387db6555591
+          path: candidate-source
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install exact Core test wheel
+        shell: bash
+        run: |
+          set -eu
+          test "$(git -C candidate-source rev-parse HEAD)" = "dbbcff200d6c018b6cc77bf65ba4387db6555591"
+          test "$(git -C candidate-source rev-parse HEAD^{tree})" = "165469afb4e1960796f6e8bcdfd3681a9ffb60cd"
+          python -m venv "$RUNNER_TEMP/h39"
+          "$RUNNER_TEMP/h39/bin/python" -I -B -m pip install setuptools==75.8.2 wheel==0.45.1
+          "$RUNNER_TEMP/h39/bin/python" -I -B -m pip install --no-build-isolation ./candidate-source 'PyJWT==2.15.1' 'cryptography==50.0.2' 'cffi==2.1.1' 'pycparser==3.12'
+          "$RUNNER_TEMP/h39/bin/python" -I -B -m pip check
+      - name: Integrated delta only, isolated lab
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          cd "$RUNNER_TEMP"
+          if [ "$RUNNER_OS" = Linux ]; then
+            ns="h39-qa-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+            owned=0
+            cleanup(){ if [ "$owned" = 1 ]; then sudo -n ip netns del "$ns"; fi; }
+            trap cleanup EXIT
+            sudo -n ip netns add "$ns"; owned=1
+            sudo -n ip -n "$ns" link set lo up
+            test "$(sudo -n ip -n "$ns" -o link show | wc -l)" = 1
+            test -z "$(sudo -n ip -n "$ns" route show default)"
+            test -z "$(sudo -n ip -n "$ns" -6 route show default)"
+            echo NETWORK_LOOPBACK_ONLY=PASS
+            sudo -n ip netns exec "$ns" runuser -u "$(id -un)" -- env PATH="$PATH" GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted "$RUNNER_TEMP/h39/bin/python" -I -B "$GITHUB_WORKSPACE/qa/h39_joint.py" "$GITHUB_WORKSPACE/candidate-source"
+            cleanup; owned=0
+            echo NAMESPACE_TEARDOWN=PASS
+          else
+            "$RUNNER_TEMP/h39/bin/python" -I -B "$GITHUB_WORKSPACE/qa/h39_joint.py" "$GITHUB_WORKSPACE/candidate-source"
+          fi
