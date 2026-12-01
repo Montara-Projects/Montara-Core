@@ -40,6 +40,15 @@ def file(root,filename,data):
 
 class Tests(unittest.TestCase):
     def setUp(self):
+        # This suite executes a fake adapter and fake Core, not the physical
+        # Engine. Keep the agreed path guard mock local to these consumer
+        # unit tests even when PR42 is integrated. Real guard boundaries and
+        # actual short-layout consumer are covered by the focal joint gate.
+        from montara_core.adapters import zucker_engine
+        for name in ("check_workspace_path_budget","check_windows_path_budget"):
+            guard=patch.object(zucker_engine,name,create=True)
+            guard.start()
+            self.addCleanup(guard.stop)
         self.tmp=tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root=Path(self.tmp.name).resolve()
@@ -624,3 +633,32 @@ class Tests(unittest.TestCase):
         self.assertFalse((state.install.path/"w"/ref).exists())
         self.assertEqual(read(state.reservations,ref+".released"),{"reason":"stopped"})
         self.assertEqual(self.renders,0)
+
+    def test_h38_heartbeat_before_staged_does_not_scan(self):
+        state=self.short_state()
+        ref=self.ref["id"]
+        mkdir(state.install.path/"w")
+        proposed=state.install.path/"w"/ref
+        record=state.attempt(self.assignment)
+        with patch("lifecycle.os.walk") as walk:
+            self.assertTrue(within_budget(state,ref,budget_for(self.env),pending=proposed))
+            walk.assert_not_called()
+        self.assertFalse((state.attempts.path/(ref+".staged")).exists())
+        self.assertEqual(self.renders,0)
+
+    def test_h38_wrong_journal_scope_never_falls_back(self):
+        state=self.short_state()
+        ref=self.ref["id"]
+        with installation_lock(state.install),self.assertRaises(RuntimeError):
+            run_once(self.client,state,lambda *a,**k: (_ for _ in ()).throw(RuntimeError("uncertain")))
+        work=workspace_path(state,ref)
+        row=read(state.attempts,ref+".staged")
+        # Fault injection in an isolated unit fixture, not a maintenance action.
+        marker=state.attempts.path/(ref+".staged")
+        marker.write_bytes(canonical_json({**row,"scope":{**row["scope"],"project":uid()}}).encode())
+        with self.assertRaises(LocalError):
+            workspace_path(state,ref)
+        self.assertFalse(within_budget(state,ref,budget_for(self.env)))
+        with self.assertRaises(LocalError):
+            self.other_reserve()
+        self.assertTrue(work.is_dir())

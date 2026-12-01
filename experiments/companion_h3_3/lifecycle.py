@@ -235,7 +235,7 @@ def preflight_workspace(state,record,registry,publication,location_id):
     guard=getattr(zucker_engine,"check_workspace_path_budget",None)
     auxiliary=getattr(zucker_engine,"check_windows_path_budget",None)
     if layout==LEGACY_LAYOUT:
-        require(not (state.install.path/LAYOUT_FENCE).exists(),"short layout requires managed invocation")
+        require(not os.path.lexists(state.install.path/LAYOUT_FENCE),"short layout requires managed invocation")
     if layout==SHORT_LAYOUT:
         require(callable(guard) and callable(auxiliary),"short workspace requires compatible Engine")
     if callable(guard):
@@ -432,7 +432,7 @@ def within_budget(state,ref,budget,*,pending=None):
             return False
         # The staging thread may be between exclusive mkdir and durable record.
         # No scanning/authority until the callback has persisted the identity.
-        return not (state.attempts.path/(ref+".staged")).exists()
+        return not os.path.lexists(state.attempts.path/(ref+".staged"))
     except (LocalError,ValueError,KeyError,TypeError,OSError):
         return False
     if pending is not None and path!=pending:
