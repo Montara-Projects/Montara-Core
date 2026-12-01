@@ -11,7 +11,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import re
 import secrets
 import stat
 import sys
@@ -21,7 +20,7 @@ from uuid import uuid4
 from client import (ChannelError, LifecycleClient, RemoteService, ALL_CAPS,
                     LIFECYCLE, check, exact_dict, sha_value, validate_scope,
                     validate_remote_endpoint, private_key, _unique)
-from pairing import PairingClient, cert_fingerprint, load_scope, persist_scope, secret
+from pairing import PairingClient, load_scope, persist_scope, secret
 from lifecycle import private, installation_lock, read, write
 from local import exclusive, regular, link_at, unlink_at, mkdir_at, sync_dir
 
@@ -29,7 +28,6 @@ MAX_PEM=8192
 MAX_BUNDLE=32768
 MAX_GENERATIONS=1024
 PROFILE="profile.json"
-GEN=re.compile(r"g[0-9]{8}")
 
 
 def sha(data):
@@ -263,6 +261,10 @@ class CredentialProfile:
              "invitation_expires_at":invitation["expires_at"],"scope":scope,
              "previous":None if previous is None else previous[2]["certificate_sha256"]}
         if pending is None:
+            # Never reuse an earlier invitation with a different key.
+            for i in range(1,count+1):
+                old=read(private(self.root.path/f"g{i:08d}"),"request.json")
+                check(old["invitation_sha256"]!=req["invitation_sha256"],"invitation already used locally")
             check(count<MAX_GENERATIONS,"credential generation capacity")
             name=f"g{count+1:08d}"
             with self.root.open() as fd:
@@ -277,7 +279,7 @@ class CredentialProfile:
             else:
                 check(old==req,"different invitation pending; resolve first")
         check(optional(folder,"confirm-intent.json") is None,"confirmation uncertain; recover instead")
-        _,csr=key_and_csr(folder,create=True)
+        _,csr=key_and_csr(folder,create=optional(folder,"ready.json") is None)
         try:
             token=private_bytes(folder,"confirmation.secret",43).decode("ascii")
         except FileNotFoundError:
@@ -316,6 +318,8 @@ class CredentialProfile:
 
     def hello(self,folder,scope,host,port):
         validate_remote_endpoint(host,port)
+        self.configuration(scope)
+        check(sha(trusted_pem(self.ca))==self.config["server_ca_sha256"],"server CA changed")
         client=LifecycleClient(host,port,self.ca,folder.path/"device.crt",folder.path/"device.key",
                                scope,timeout=5,remote_service=self.service)
         response=client.hello()
@@ -346,6 +350,7 @@ class CredentialProfile:
         check(secret(token) and sha(token.encode("ascii"))==req["confirmation_sha256"],"confirmation mismatch")
         # Construct/authenticate configuration before journaling the possible
         # effect. After intent, ANY failure is uncertain until new hello.
+        check(sha(trusted_pem(self.ca))==self.config["server_ca_sha256"],"server CA changed")
         pair=PairingClient(host,port,self.ca,folder.path/"device.crt",folder.path/"device.key",
                            remote_service=self.service)
         write(folder,"confirm-intent.json",{"certificate_sha256":bundle["certificate_sha256"]})
