@@ -1,0 +1,53 @@
+name: H3.8 incremental installed Windows laboratory
+on:
+  push:
+    branches: [efrain-003/h38-incremental-gate-acl]
+    paths:
+      - 'qa/h38-incremental/activate.json'
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: h38-efrain-incremental
+  cancel-in-progress: false
+jobs:
+  installed:
+    runs-on: windows-2022
+    timeout-minutes: 40
+    env:
+      GIT_CONFIG_COUNT: '1'
+      GIT_CONFIG_KEY_0: core.autocrlf
+      GIT_CONFIG_VALUE_0: 'false'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Require authorized exact recipe and gate blobs
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $a=Get-Content -Raw -LiteralPath 'qa/h38-incremental/activate.json' | ConvertFrom-Json
+          if($a.main -ne 'bad138dd5dce19999530a14908dfab5ccd36b70d' -or
+             $a.recipe -ne '370586995fb61b3531ad494196dc48a930a08816' -or
+             $a.tree -ne 'be1e7d51c52a8cd2f7ef8d8ac27eb0cd0998e582' -or
+             $a.authorization -ne 'https://github.com/Montara-Projects/MONTARA-BRAIN/issues/62#issuecomment-7323515232' -or
+             $a.custody -ne 'scratch-only-recipe-and-metadata'){throw 'authorization/pin mismatch'}
+          if((git rev-parse "$($a.recipe)^{tree}") -ne $a.tree){throw 'recipe tree mismatch'}
+          git merge-base --is-ancestor $a.main $a.recipe
+          if($LASTEXITCODE -ne 0){throw 'recipe lacks integrated MAIN'}
+          $delta=@(git diff --name-only $a.recipe HEAD)
+          if(@($delta | Where-Object {$_ -notlike 'qa/h38-incremental/*' -and $_ -ne '.github/workflows/h38-incremental-installed.yml'}).Count){throw 'gate modified recipe'}
+          foreach($e in $a.files.PSObject.Properties){
+            if((git hash-object --no-filters -- $e.Name) -ne $e.Value){throw 'gate or recipe blob mismatch'}
+          }
+          Write-Output 'EXACT_MAIN_RECIPE_AND_GATE=PASS'
+          git rev-parse HEAD
+          git rev-parse 'HEAD^{tree}'
+      - name: Setup scratch baseline then execute incremental package and selector only
+        shell: pwsh
+        env:
+          H37_ARTIFACT_TOKEN: ${{ github.token }}
+        run: |
+          & './qa/h38-incremental/runner_setup.ps1' -RecipeCommit '370586995fb61b3531ad494196dc48a930a08816' -RecipeTree 'be1e7d51c52a8cd2f7ef8d8ac27eb0cd0998e582'
+      # No artifacts, cache, release or binary transfer. Logs contain only metadata.
