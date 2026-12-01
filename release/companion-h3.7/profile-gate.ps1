@@ -40,7 +40,9 @@ function Get-Fixed($uri,$out,[long]$limit) {
 Write-Output 'PROFILE_GATE_SCOPE=DEPENDENCIES_ONLY; PACKAGE_BUILDS=0; AV_RENDERS=0'
 $nu = Join-Path $root 'python.3.12.10.nupkg'
 Get-Fixed 'https://api.nuget.org/v3-flatcontainer/python/3.12.10/python.3.12.10.nupkg' $nu 50000000
-Write-Output ("NUGET_SHA256=" + (Hash $nu))
+$nuHash=Hash $nu
+if ($nuHash -ne '0eb85c2dfccccf1b17352de4c397f69194035b7d37149eacc16f1147d93de3b8') { throw 'NuGet differs from accredited candidate' }
+Write-Output ("NUGET_SHA256=" + $nuHash)
 # Official repository URL + package signature and ID/version metadata. No signature bypass.
 & $dotnet nuget verify $nu --all
 Need-Exit 'NUGET_SIGNATURE'
@@ -80,7 +82,9 @@ try {
 } finally { $z.Dispose() }
 $py=Join-Path $root 'runtime\python.exe'
 if (!(Test-Path -LiteralPath $py -PathType Leaf)) { throw 'Private Python missing' }
-Write-Output ("PRIVATE_PYTHON_SHA256=" + (Hash $py))
+$pyHash=Hash $py
+if ($pyHash -ne '4d6f5f81a4bca11191c4c7c6b43632694d0a4ce74e068619d8fdc161d469859a') { throw 'Python differs from accredited candidate' }
+Write-Output ("PRIVATE_PYTHON_SHA256=" + $pyHash)
 $ff=Join-Path $root 'ffmpeg-9.1.zip'
 Get-Fixed 'https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.zip' $ff 119467219
 if ((Get-Item -LiteralPath $ff).Length -ne 119467219 -or (Hash $ff) -ne 'b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd') { throw 'Gyan archive digest mismatch' }
