@@ -1,6 +1,7 @@
 """Native supervision for the pinned renderer, not a renderer or a sandbox."""
 from __future__ import annotations
 
+import errno
 import os
 from pathlib import Path
 import signal
@@ -68,19 +69,32 @@ def check_stop(stop_requested):
 
 
 def _group_live(pgid):
+    denied = False
     try:
         os.killpg(pgid, 0)
     except ProcessLookupError:
         return False
+    except PermissionError as exc:
+        # Darwin's killpg(0) excludes zombies: a zombie-only group can yield
+        # EPERM, just like a genuinely inaccessible live group. Never infer
+        # drainage from EPERM alone or change the SIGKILL path below.
+        if sys.platform != "darwin" or exc.errno != errno.EPERM:
+            raise
+        denied = True
     # Dead children may remain as zombies until their parent/init reaps them.
     # A zombie cannot write or create a child. Never signal unrelated PIDs.
-    rows = subprocess.check_output(["ps", "-axo", "pgid=,stat="],
+    executable = "/bin/ps" if sys.platform == "darwin" else "ps"
+    rows = subprocess.check_output([executable, "-axo", "pgid=,stat="],
                                    text=True, timeout=2).splitlines()
+    observed = live = False
     for row in rows:
         group, state = row.split()
-        if int(group) == pgid and not state.startswith("Z"):
-            return True
-    return False
+        if int(group) == pgid:
+            observed = True
+            live |= not state.startswith("Z")
+    # EPERM and no matching row is not positive proof: retry within the
+    # existing bounded wait, until ESRCH or a valid zombie-only observation.
+    return live or (denied and not observed)
 
 
 def _wait_group(pgid, seconds):

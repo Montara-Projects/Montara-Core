@@ -11,7 +11,8 @@ from unittest.mock import patch,MagicMock
 from uuid import uuid4
 
 from lifecycle import (State,Lease,recover,run_once,execute_new,installation_lock,
-                       poll_delay,reserve,release,read,write,budget_for,within_budget,retire_local,parked,finish)
+                       poll_delay,reserve,release,read,write,budget_for,within_budget,retire_local,parked,finish,
+                       SHORT_LAYOUT,LAYOUT_FENCE,workspace_path,staged_record,preflight_workspace,clean_workspace)
 from local import Root,exclusive,LocalError,Publication,Registry,hash_stream
 from client import LifecycleClient,ChannelError,ChannelRejected,LIFECYCLE,ALL_CAPS
 from montara_core.domain.execution import (OutputProfile,Shot,snapshot_document,snapshot_digest,
@@ -39,6 +40,15 @@ def file(root,filename,data):
 
 class Tests(unittest.TestCase):
     def setUp(self):
+        # This suite executes a fake adapter and fake Core, not the physical
+        # Engine. Keep the agreed path guard mock local to these consumer
+        # unit tests even when PR42 is integrated. Real guard boundaries and
+        # actual short-layout consumer are covered by the focal joint gate.
+        from montara_core.adapters import zucker_engine
+        for name in ("check_workspace_path_budget","check_windows_path_budget"):
+            guard=patch.object(zucker_engine,name,create=True)
+            guard.start()
+            self.addCleanup(guard.stop)
         self.tmp=tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root=Path(self.tmp.name).resolve()
@@ -494,3 +504,242 @@ class Tests(unittest.TestCase):
         with patch.object(TLSMetadataTransport,"_exchange",return_value={"assignments":[self.assignment,self.assignment]}):
             with self.assertRaises(ChannelError):
                 client.discover()
+
+    def short_state(self):
+        return State(self.root/"state",self.scope,workspace_layout=SHORT_LAYOUT)
+
+    def short_guards(self):
+        # Independent Companion PR consumes the agreed Engine interface.
+        # Combined gate uses the real guard; these are consumer unit tests.
+        from contextlib import ExitStack
+        from montara_core.adapters import zucker_engine
+        stack=ExitStack()
+        stack.enter_context(patch.object(zucker_engine,"check_workspace_path_budget",create=True))
+        stack.enter_context(patch.object(zucker_engine,"check_windows_path_budget",create=True))
+        return stack
+
+    def test_h38_short_workspace_recovery_and_cleanup_replay(self):
+        state=self.short_state()
+        ref=self.ref["id"]
+        self.client.commit.side_effect=self.commit
+        with self.short_guards(),installation_lock(state.install),self.assertRaises(ChannelError):
+            run_once(self.client,state,self.execute)
+        expected=state.install.path/"w"/ref
+        self.assertEqual(workspace_path(state,ref),expected)
+        self.assertFalse((state.work.path/ref).exists())
+        row=read(state.attempts,ref+".staged")
+        self.assertEqual(row["scope"],self.scope_full)
+        self.assertEqual(row["ref"],self.ref)
+        self.assertEqual(row["request_id"],"delivery")
+        self.assertEqual(row["envelope_sha256"],envelope_digest(self.env))
+        self.assertEqual(read(state.install,LAYOUT_FENCE),{"layout":SHORT_LAYOUT})
+        with self.assertRaises(LocalError):
+            self.other_reserve()
+        # Simulate interruption after publication+cleanup, before release.
+        with patch("lifecycle.release",side_effect=RuntimeError("crash")),installation_lock(state.install):
+            with self.assertRaises(RuntimeError):
+                run_once(self.client,state,self.execute)
+        self.assertFalse(expected.exists())
+        self.assertEqual(read(state.attempts,ref+".cleanup"),row)
+        self.assertEqual(workspace_path(state,ref,allow_cleaned=True),expected)
+        fresh=self.short_state()
+        with installation_lock(fresh.install):
+            final=run_once(self.client,fresh,self.execute)
+            self.other_reserve()
+        self.assertEqual(self.renders,1)
+        self.assertEqual(self.client.commit.call_count,1)
+        self.assertEqual(final.read_bytes(),b"not an MP4; metadata-only unit test")
+        self.assertEqual(self.source.read_bytes(),b"fake camera")
+        self.assertEqual(self.master.read_bytes(),b"fake audio")
+
+    def test_h38_legacy_never_resolves_by_short_directory_existence(self):
+        # An already started legacy journal remains legacy even when a short
+        # directory of the same name exists and the new managed client runs.
+        self.client.commit.side_effect=self.commit
+        with self.short_guards(),installation_lock(self.state.install),self.assertRaises(ChannelError):
+            run_once(self.client,self.state,self.execute)
+        ref=self.ref["id"]
+        mkdir(self.state.install.path/"w")
+        foreign=self.state.install.path/"w"/ref
+        mkdir(foreign)
+        kept=file(foreign,"foreign",b"do not touch")
+        fresh=self.short_state()
+        self.assertEqual(workspace_path(fresh,ref),self.state.work.path/ref)
+        with installation_lock(fresh.install):
+            final=run_once(self.client,fresh,self.execute)
+        self.assertTrue(final.exists())
+        self.assertEqual(kept.read_bytes(),b"do not touch")
+        self.assertEqual(self.renders,1)
+
+    def test_h38_collision_and_path_guard_precede_reservation(self):
+        state=self.short_state()
+        ref=self.ref["id"]
+        mkdir(state.install.path/"w")
+        foreign=state.install.path/"w"/ref
+        mkdir(foreign)
+        kept=file(foreign,"foreign",b"do not touch")
+        with self.short_guards(),installation_lock(state.install),self.assertRaises(LocalError):
+            run_once(self.client,state,self.execute)
+        self.assertFalse((state.reservations.path/(ref+".json")).exists())
+        self.assertFalse((state.attempts.path/(ref+".engine-started")).exists())
+        self.assertEqual(kept.read_bytes(),b"do not touch")
+        from montara_core.adapters import zucker_engine
+        with self.short_guards(),patch.object(zucker_engine,"check_workspace_path_budget",side_effect=ValueError("budget")):
+            with installation_lock(state.install),self.assertRaises(ValueError):
+                run_once(self.client,state,self.execute)
+        self.assertFalse((state.reservations.path/(ref+".json")).exists())
+        self.assertEqual(self.renders,0)
+
+    def test_h38_wrong_identity_keeps_reservation_and_foreign_workspace(self):
+        state=self.short_state()
+        ref=self.ref["id"]
+        with self.short_guards(),installation_lock(state.install),self.assertRaises(RuntimeError):
+            run_once(self.client,state,lambda *a,**k: (_ for _ in ()).throw(RuntimeError("uncertain")))
+        work=workspace_path(state,ref)
+        moved=work.with_name("retained")
+        work.rename(moved)
+        mkdir(work)
+        kept=file(work,"foreign",b"untouched")
+        self.assertFalse(within_budget(state,ref,budget_for(self.env)))
+        with self.assertRaises(LocalError):
+            workspace_path(state,ref)
+        with self.assertRaises(LocalError):
+            retire_local(state,ref,consent=True)
+        with self.assertRaises(LocalError):
+            self.other_reserve()
+        self.assertEqual(kept.read_bytes(),b"untouched")
+        self.assertTrue(moved.is_dir())
+
+    def test_h38_failed_drained_requires_terminal_and_preserves_other_scope(self):
+        from montara_core.adapters import zucker_engine
+        class FailedDrained(zucker_engine.EngineStopped):
+            pass
+        state=self.short_state()
+        ref=self.ref["id"]
+        def fail(spec,**kw):
+            file(spec.workspace,"retained",b"failed scratch")
+            raise FailedDrained("nonzero")
+        with self.short_guards(),patch.object(zucker_engine,"EngineFailedDrained",FailedDrained,create=True):
+            with installation_lock(state.install),self.assertRaises(FailedDrained):
+                run_once(self.client,state,fail)
+        self.assertEqual(read(state.attempts,ref+".stopped"),{"reason":"engine-failed-drained"})
+        with installation_lock(state.install),self.assertRaises(LocalError):
+            run_once(self.client,state,self.execute)
+        self.client.status.return_value={**self.assignment,"state":"cancelled","envelope":None}
+        self.client.discover.return_value=[]
+        with installation_lock(state.install):
+            self.assertIsNone(run_once(self.client,state,self.execute))
+            self.other_reserve()
+        self.assertFalse((state.install.path/"w"/ref).exists())
+        self.assertEqual(read(state.reservations,ref+".released"),{"reason":"stopped"})
+        self.assertEqual(self.renders,0)
+
+    def test_h38_heartbeat_before_staged_does_not_scan(self):
+        state=self.short_state()
+        ref=self.ref["id"]
+        mkdir(state.install.path/"w")
+        proposed=state.install.path/"w"/ref
+        record=state.attempt(self.assignment)
+        with patch("lifecycle.os.walk") as walk:
+            self.assertTrue(within_budget(state,ref,budget_for(self.env),pending=proposed))
+            walk.assert_not_called()
+        self.assertFalse((state.attempts.path/(ref+".staged")).exists())
+        self.assertEqual(self.renders,0)
+
+    def test_h38_wrong_journal_scope_never_falls_back(self):
+        state=self.short_state()
+        ref=self.ref["id"]
+        with installation_lock(state.install),self.assertRaises(RuntimeError):
+            run_once(self.client,state,lambda *a,**k: (_ for _ in ()).throw(RuntimeError("uncertain")))
+        work=workspace_path(state,ref)
+        row=read(state.attempts,ref+".staged")
+        # Fault injection in an isolated unit fixture, not a maintenance action.
+        marker=state.attempts.path/(ref+".staged")
+        marker.write_bytes(canonical_json({**row,"scope":{**row["scope"],"project":uid()}}).encode())
+        with self.assertRaises(LocalError):
+            workspace_path(state,ref)
+        self.assertFalse(within_budget(state,ref,budget_for(self.env)))
+        with self.assertRaises(LocalError):
+            self.other_reserve()
+        self.assertTrue(work.is_dir())
+
+    @unittest.skipUnless(os.name=="posix","POSIX runner links")
+    def test_qa_h38_01_linux_runner_links_not_followed_or_counted(self):
+        # Real local files + exact donor-link layout; no Engine/AV invocation.
+        # Cover both journal layouts without changing the execution contract.
+        from lifecycle import FREE_FLOOR
+        import stat
+        from types import SimpleNamespace
+        for layout in ("legacy",SHORT_LAYOUT):
+            with self.subTest(layout=layout):
+                scope={**self.scope,"project":uid(),"device":uid()}
+                state=State(self.root/"state",scope,workspace_layout=layout)
+                ref={**self.ref,"id":uid()}
+                full={**scope,"job":ref["job_id"],"task":ref["task_id"],
+                      "attempt":ref["id"],"generation":ref["generation"],"operation":"export"}
+                env={**self.env,"scope":full}
+                record=state.attempt({"ref":ref,"request_id":"delivery","state":"running","envelope":env})
+                attempt=ref["id"]
+                if layout==SHORT_LAYOUT:
+                    parent=state.install.path/"w"
+                    if not parent.exists():
+                        mkdir(parent)
+                    write(state.install,LAYOUT_FENCE,{"layout":SHORT_LAYOUT})
+                    write(state.attempts,attempt+".pre-engine",{"attempt":attempt,"layout":SHORT_LAYOUT})
+                else:
+                    parent=state.work.path
+                    write(state.attempts,attempt+".pre-engine",{"attempt":attempt})
+                work=parent/attempt
+                mkdir(work)
+                row={"identity":list(Root(work).identity)}
+                if layout==SHORT_LAYOUT:
+                    row.update(layout=SHORT_LAYOUT,ref=ref,scope=full,request_id=record["request_id"],
+                               envelope_sha256=record["envelope_sha256"])
+                write(state.attempts,attempt+".staged",row)
+                engine=work/"engine"
+                mkdir(engine)
+                runner=engine/"runner"
+                mkdir(runner)
+                own=file(runner,"local_video.py",b"1234")
+                donors=self.root/("donors-"+attempt)
+                mkdir(donors)
+                for name in ("engine","brand"):
+                    target=donors/name
+                    mkdir(target)
+                    file(target,"large.bin",b"x"*64)
+                    (runner/name).symlink_to(target,target_is_directory=True)
+                # A file symlink also must not count its target or follow it.
+                (runner/"file-link").symlink_to(donors/"engine/large.bin")
+                # Dangling links remain untraversed directory entries.
+                (runner/"dangling").symlink_to(donors/"missing")
+                budget=FREE_FLOOR+4
+                original_lstat=Path.lstat
+                seen=[]
+                def audited_lstat(path,*args,**kwargs):
+                    seen.append(path)
+                    self.assertFalse(path.is_relative_to(donors),"external destination inspected")
+                    for link in ("engine","brand","file-link","dangling"):
+                        linked=runner/link
+                        self.assertFalse(path!=linked and path.is_relative_to(linked),
+                                         "symlink destination traversed")
+                    return original_lstat(path,*args,**kwargs)
+                with patch("lifecycle.shutil.disk_usage",return_value=SimpleNamespace(free=budget)), \
+                     patch.object(Path,"lstat",audited_lstat):
+                    self.assertTrue(within_budget(state,attempt,budget))
+                self.assertIn(runner/"engine",seen)
+                self.assertIn(runner/"brand",seen)
+                self.assertFalse(within_budget(state,attempt,budget-1))
+                own.write_bytes(b"12345")
+                self.assertFalse(within_budget(state,attempt,budget))
+                own.write_bytes(b"1234")
+                # Preserve the unconditional reparse rejection, even if a
+                # test double supplies Windows file attributes on POSIX.
+                def reparse_lstat(path,*args,**kwargs):
+                    if path==runner/"engine":
+                        return SimpleNamespace(st_mode=stat.S_IFLNK,st_file_attributes=0x400)
+                    return original_lstat(path,*args,**kwargs)
+                with patch.object(Path,"lstat",reparse_lstat):
+                    self.assertFalse(within_budget(state,attempt,budget))
+                self.assertEqual((donors/"engine/large.bin").read_bytes(),b"x"*64)
+                self.assertEqual((donors/"brand/large.bin").read_bytes(),b"x"*64)
+        self.assertEqual(self.renders,0)
