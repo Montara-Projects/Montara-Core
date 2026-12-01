@@ -1,5 +1,5 @@
 """OS boundary tests, no audiovisual execution."""
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from types import SimpleNamespace
 import subprocess
 import sys
@@ -13,8 +13,56 @@ from montara_core.adapters.native_engine_process import (
 )
 from montara_core.adapters.zucker_engine import (
     ZuckerEngineAdapter, EngineExecutionError, EngineStopped, EngineStopUnconfirmed,
-    EngineTimeoutDrained, _media_capture, _run_renderer_supervised, _stop_scope,
+    EngineTimeoutDrained, EngineFailedDrained, EnginePathBudgetError,
+    check_windows_path_budget, check_workspace_path_budget, _check_workspace_path_budget,
+    _media_capture, _run_renderer_supervised, _stop_scope,
 )
+
+
+class WindowsPathBudgetTests(unittest.TestCase):
+    def test_exact_pinned_workspace_boundary_and_utf16(self):
+        # C:\ + 104 ASCII units = 107; longest known derived suffix = 133.
+        allowed = PureWindowsPath("C:/" + "a" * 104)
+        _check_workspace_path_budget(allowed)
+        for root in (PureWindowsPath("C:/" + "a" * 105),
+                     PureWindowsPath("C:/" + "a" * 103 + "\U0001f3b5"),
+                     PureWindowsPath("C:/" + "a" * 151)):
+            with self.assertRaises(EnginePathBudgetError) as rejected:
+                _check_workspace_path_budget(root)
+            self.assertNotIsInstance(rejected.exception, EngineStopped)
+            self.assertNotIn(str(root), str(rejected.exception))
+        # One component shorter in code points but equal in UTF-16 units.
+        _check_workspace_path_budget(PureWindowsPath("C:/" + "a" * 102 + "\U0001f3b5"))
+
+    def test_concrete_path_budget_and_no_io(self):
+        with patch("montara_core.adapters.zucker_engine.sys.platform", "win32"):
+            check_windows_path_budget(PureWindowsPath("C:/" + "a" * 237))
+            for path in (PureWindowsPath("C:/" + "a" * 238),
+                         PureWindowsPath("C:/" + "a" * 236 + "\U0001f3b5"),
+                         PureWindowsPath("relative/path"),
+                         PureWindowsPath("//?/C:/short"),
+                         PureWindowsPath("//server/share/path"),
+                         PureWindowsPath("C:/some/../other")):
+                with self.assertRaises(EnginePathBudgetError):
+                    check_windows_path_budget(path)
+            check_workspace_path_budget(PureWindowsPath("C:/" + "a" * 83))
+        with patch("montara_core.adapters.zucker_engine.sys.platform", "linux"):
+            check_workspace_path_budget(Path("/" + "a" * 250))
+
+    def test_adapter_rejects_before_plan_checkout_or_launch(self):
+        adapter = ZuckerEngineAdapter(PureWindowsPath("C:/renderer"), PureWindowsPath("C:/engine"))
+        adapter._native_ready = ("win32", ("C:/tool.exe", "C:/tool.exe"))
+        spec = SimpleNamespace(workspace=PureWindowsPath("C:/" + "a" * 151))
+        with patch("montara_core.adapters.zucker_engine.sys.platform", "win32"), \
+             patch("montara_core.adapters.zucker_engine._tool", return_value="C:/tool.exe"), \
+             patch("montara_core.adapters.zucker_engine._plan") as plan, \
+             patch("montara_core.adapters.zucker_engine._checked_checkout") as checkout, \
+             patch("montara_core.adapters.zucker_engine.run_native") as run:
+            with self.assertRaises(EnginePathBudgetError):
+                adapter.execute(spec)
+            plan.assert_not_called()
+            checkout.assert_not_called()
+            run.assert_not_called()
 
 
 class NativeBoundaryTests(unittest.TestCase):
@@ -193,4 +241,65 @@ class NativeBoundaryTests(unittest.TestCase):
                 with self.assertRaises(EngineExecutionError) as generic:
                     adapter.execute(spec, stop_requested=lambda: False)
             self.assertNotIsInstance(generic.exception, EngineStopped)
+            self.assertIsNone(_stop_scope.get())
+
+    @unittest.skipUnless(sys.platform in ("win32", "darwin", "linux"), "supported OS only")
+    def test_real_renderer_nonzero_drained(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            home, temp = root / "home", root / "tmp"
+            home.mkdir(); temp.mkdir()
+            env = native_env(home, temp)
+            ready = root / "child-completed"
+            child = "import pathlib,sys; pathlib.Path(sys.argv[1]).write_text('done')"
+            parent = ("import subprocess,sys; "
+                      "subprocess.run([sys.executable,'-I','-c',sys.argv[1],sys.argv[2]],check=True); "
+                      "raise SystemExit(7)")
+            adapter = ZuckerEngineAdapter(root, root)
+            spec = SimpleNamespace(workspace=root)
+            with (root / "failed.log").open("xb") as log:
+                def render(_spec):
+                    return _run_renderer_supervised(
+                        [sys.executable, "-I", "-c", parent, child, str(ready)],
+                        cwd=root, env=env, log=log, timeout=10)
+                with patch.object(adapter, "_render_checked", side_effect=render):
+                    with self.assertRaises(EngineFailedDrained) as failed:
+                        adapter.execute(spec, stop_requested=lambda: False)
+            self.assertEqual(failed.exception.returncode, 7)
+            self.assertIsInstance(failed.exception, EngineStopped)
+            self.assertNotIn(str(root), str(failed.exception))
+            self.assertEqual(ready.read_text(), "done")
+            self.assertIsNone(_stop_scope.get())
+
+    def test_nonzero_without_renderer_drain_proof_is_not_failed_drained(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "engine").mkdir()
+            adapter = ZuckerEngineAdapter(root, root)
+            spec = SimpleNamespace(workspace=root)
+            with (root / "test.log").open("xb") as log:
+                def render(_spec):
+                    return _run_renderer_supervised(
+                        [sys.executable], cwd=root, env={}, log=log, timeout=3)
+                for error, expected in ((OSError("generic"), EngineExecutionError),
+                                        (NativeStopUnconfirmed("uncertain"), EngineStopUnconfirmed)):
+                    with patch("montara_core.adapters.zucker_engine.run_native", side_effect=error), \
+                         patch.object(adapter, "_render_checked", side_effect=render):
+                        with self.assertRaises(expected) as failed:
+                            adapter.execute(spec, stop_requested=lambda: False)
+                    self.assertNotIsInstance(failed.exception, EngineStopped)
+                with patch("montara_core.adapters.zucker_engine.run_native", return_value=0):
+                    self.assertEqual(render(spec), 0)
+            def probe(_spec):
+                return _media_capture([sys.executable], timeout=3)
+            with patch("montara_core.adapters.zucker_engine.run_native", return_value=7), \
+                 patch.object(adapter, "_render_checked", side_effect=probe):
+                with self.assertRaises(EngineExecutionError) as failed:
+                    adapter.execute(spec, stop_requested=lambda: False)
+            self.assertNotIsInstance(failed.exception, EngineStopped)
+            with patch.object(adapter, "_render_checked",
+                              side_effect=EngineExecutionError("candidate verification failed")):
+                with self.assertRaises(EngineExecutionError) as failed:
+                    adapter.execute(spec, stop_requested=lambda: False)
+            self.assertNotIsInstance(failed.exception, EngineStopped)
             self.assertIsNone(_stop_scope.get())
