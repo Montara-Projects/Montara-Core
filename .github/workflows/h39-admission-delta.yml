@@ -1,0 +1,48 @@
+name: H3.9a bounded admission delta (no AV)
+on:
+  push:
+    branches: ['archi-002/h39a-bounded-admission']
+permissions:
+  contents: read
+jobs:
+  focal:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12.12'
+      - name: Install candidate wheel
+        shell: bash
+        run: |
+          set -eu
+          git rev-parse HEAD
+          python -m pip wheel --no-deps --wheel-dir "$RUNNER_TEMP/wheels" .
+          python -m venv "$RUNNER_TEMP/h39"
+          "$RUNNER_TEMP/h39/bin/python" -I -B -m pip install --no-index --no-deps "$RUNNER_TEMP"/wheels/*.whl
+          "$RUNNER_TEMP/h39/bin/python" -I -B -m pip install 'PyJWT==2.15.1' 'cryptography==50.0.2' 'cffi==2.1.1' 'pycparser==3.12'
+          "$RUNNER_TEMP/h39/bin/python" -I -B -m pip check
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/h39/bin/python" -I -B -m unittest discover -s "$GITHUB_WORKSPACE/tests" -p test_remote_admission.py -v
+      - name: Actual Core, 12 links and one active attempt, isolated network
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          cd "$RUNNER_TEMP"
+          ns="h39-admission-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          owned=0
+          cleanup(){ if [ "$owned" = 1 ]; then sudo -n ip netns del "$ns"; fi; }
+          trap cleanup EXIT
+          sudo -n ip netns add "$ns"; owned=1
+          sudo -n ip -n "$ns" link set lo up
+          test "$(sudo -n ip -n "$ns" -o link show | wc -l)" = 1
+          test -z "$(sudo -n ip -n "$ns" route show default)"
+          test -z "$(sudo -n ip -n "$ns" -6 route show default)"
+          echo NETWORK_LOOPBACK_ONLY=PASS
+          sudo -n ip netns exec "$ns" runuser -u "$(id -un)" -- env PATH="$PATH" GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted "$RUNNER_TEMP/h39/bin/python" -I -B "$GITHUB_WORKSPACE/qa/h39_admission_delta.py" "$GITHUB_WORKSPACE"
+          cleanup; owned=0
+          echo NAMESPACE_TEARDOWN=PASS

@@ -258,11 +258,16 @@ class SQLiteDatabase:
             raise StorageError("database requires an absolute path and existing directory")
         self._initialize()
 
+    def _open_connection(self) -> sqlite3.Connection:
+        # Protected seam for isolated test instrumentation, not a wire/config
+        # option. Preserve path, timeout and all checks in _connection.
+        return sqlite3.connect(self._path, timeout=5.0)
+
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
         connection = None
         try:
-            connection = sqlite3.connect(self._path, timeout=5.0)
+            connection = self._open_connection()
             connection.execute("PRAGMA synchronous = FULL")
             connection.execute("PRAGMA foreign_keys = ON")
             if connection.execute("PRAGMA foreign_keys").fetchone() != (1,):
