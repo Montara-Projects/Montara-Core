@@ -156,8 +156,11 @@ def verify_installed_candidate(root,expected):
     helper=load("historical_installed_helpers",root/"checkouts/recipe/release/companion-h3.7/test_installed_lifecycle.py")
     launch=helper.installed(slot);helper.profile(slot,full=True)
     from native_fs import verify_private
-    for p in (root,u,recipe,source,root/"state",root/"experiment",u/"candidate.json",archive,u/"manifest.json"):
-        verify_private(p)
+    for label,p in (("root",root),("update",u),("recipe",recipe),("source",source),
+        ("state",root/"state"),("experiment",root/"experiment"),("record",u/"candidate.json"),
+        ("archive",archive),("manifest",u/"manifest.json")):
+        try:verify_private(p)
+        except OSError as exc:raise RuntimeError("private installed custody: "+label) from exc
     from lifecycle import SHORT_LAYOUT
     from montara_core.adapters.zucker_engine import check_workspace_path_budget,EngineFailedDrained
     need(SHORT_LAYOUT==pkg.LAYOUT and callable(check_workspace_path_budget) and issubclass(EngineFailedDrained,Exception),"layout capability")
