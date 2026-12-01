@@ -1,0 +1,65 @@
+name: H3.7 successor Windows laboratory (no public binaries)
+on:
+  push:
+    branches: [efrain-003/h3-7-successor]
+    paths:
+      - 'release/companion-h3.7/activate-successor.json'
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: h37-efrain-successor
+  cancel-in-progress: false
+jobs:
+  installed:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    env:
+      GIT_CONFIG_COUNT: '1'
+      GIT_CONFIG_KEY_0: core.autocrlf
+      GIT_CONFIG_VALUE_0: 'false'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Require authorized custody mode and exact joint handoff
+        shell: pwsh
+        run: |
+          $a=Get-Content -Raw -LiteralPath 'release/companion-h3.7/activate-successor.json' | ConvertFrom-Json
+          $ack='^https://github.com/Montara-Projects/MONTARA-BRAIN/issues/61#issuecomment-[0-9]+$'
+          if ($a.core -ne '8acd735d5699cdbfa1917437bb158bbec8bae2f5' -or
+              $a.compi -notmatch $ack -or $a.alfred -notmatch $ack -or $a.compi -eq $a.alfred -or
+              $a.custody -ne 'scratch-only-recipe-and-metadata') { throw 'Missing coordinated handoff/custody' }
+          foreach ($n in @('package.py','launch.py','prepare-successor.ps1','successor.py','test_installed_lifecycle.py')) {
+            $p="release/companion-h3.7/$n"
+            if ((git hash-object --no-filters -- $p) -ne $a.files.$n) { throw 'Joint blob mismatch' }
+          }
+          Write-Output ("COMPI_HANDOFF=" + $a.compi)
+          Write-Output ("ALFRED_CUSTODY=" + $a.alfred)
+          git rev-parse HEAD
+          git rev-parse "HEAD^{tree}"
+      - uses: actions/checkout@v4
+        with:
+          ref: 8acd735d5699cdbfa1917437bb158bbec8bae2f5
+          path: client-source
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Montara-Projects/Montara
+          ref: 1fb15f87eb8df9e1ac08123fb7a8e79ffad1c24d
+          path: renderer
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: amehcgracia-byte/zucker_videos
+          ref: 9af275b18535005e36bd289a68ceb4a1d2f6c506
+          path: engine
+          persist-credentials: false
+      - name: Assemble, install and exercise exact candidate in runner scratch
+        shell: pwsh
+        env:
+          H37_ARTIFACT_TOKEN: ${{ github.token }}
+        run: |
+          & './release/companion-h3.7/prepare-successor.ps1' -Source (Resolve-Path 'client-source').Path -Renderer (Resolve-Path 'renderer').Path -Engine (Resolve-Path 'engine').Path
+      # No upload-artifact, release, transfer or cache of binary payloads.
+      # Only sanitized manifest and hashes in logs; runner scratch is ephemeral.
