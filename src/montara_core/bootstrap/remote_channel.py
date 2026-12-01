@@ -42,7 +42,7 @@ class RemoteLimits:
                  (self.accept_rate,.1,256),(self.peer_rate,.1,64),
                  (self.peer_idle_seconds,1,3600))
         if (any(type(v) is not int or not lo<=v<=hi for v,lo,hi in integers)
-            or any(type(v) not in (int,float) or not math.isfinite(v) or not lo<=v<=hi
+            or any(type(v) not in (int,float) or not lo<=v<=hi or not math.isfinite(v)
                    for v,lo,hi in numbers)
             or self.handshake_timeout>self.request_timeout
             or self.peer_idle_seconds<self.peer_burst/self.peer_rate):
@@ -246,7 +246,9 @@ class RemoteChannelServer(ThreadingMixIn,HTTPServer):
             def expire():
                 self.admission.increment("deadline_expired")
                 try:
-                    wrapped.shutdown(socket.SHUT_RDWR)
+                    # Abort the underlying TCP I/O without mutating SSL state
+                    # concurrently with the worker's TLS read or write.
+                    socket.socket.shutdown(wrapped,socket.SHUT_RDWR)
                 except OSError:
                     pass
 

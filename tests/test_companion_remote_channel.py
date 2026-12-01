@@ -346,6 +346,28 @@ class RemoteChannelTests(unittest.TestCase):
         self.assertEqual(self.post("hello",pending,self.b)[0],200)
         self.assertEqual(self.remote_server.snapshot()["dispatch_busy"],1)
 
+    def test_global_accept_rate_rejects_before_tls_even_with_free_workers(self):
+        self.pair()
+        server=self.remote(limits=RemoteLimits(max_connections=4,accept_rate=.1,accept_burst=1))
+        self.assertEqual(self.post("hello",self.hello_body(),server=server)[0],200)
+        snap=self.wait_counter(server,lambda s:s["active"]==0)
+        self.assertEqual(snap["tls_attempts"],1)
+        before=self.nonce_count()
+        with socket.create_connection(server.server_address,timeout=3) as denied:
+            try:
+                self.assertEqual(denied.recv(1),b"")
+            except ConnectionResetError:
+                pass
+        snap=self.wait_counter(server,lambda s:s["pre_tls_rejected"]==1)
+        self.assertEqual(snap["tls_attempts"],1)
+        self.assertEqual(self.nonce_count(),before)
+        # Advance only the token-bucket clock, not the domain/grant clock.
+        with server.admission.lock:
+            tokens,at=server.admission.accept_bucket
+            server.admission.accept_bucket=(tokens,at-11)
+        self.assertEqual(self.post("hello",self.hello_body(),server=server)[0],200)
+        self.assertEqual(server.snapshot()["tls_attempts"],2)
+
     def test_configuration_rejects_noncanonical_authority_and_nonprivate_bind(self):
         for name_value in ("localhost","127.0.0.1","*.montara.test","Companion.montara.test",
                            SERVICE+".","https://"+SERVICE,SERVICE+":443","bad..test","bad_underscore.test"):
