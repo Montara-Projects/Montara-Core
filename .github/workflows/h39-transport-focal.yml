@@ -28,7 +28,7 @@ jobs:
           a=json.loads(Path("experiments/remote_h39_lab/activate.json").read_text())
           assert a["base"]=="0ceb9b3f6ecf71ca3f2f8c85a9c3d3804a117ad0"
           assert a["authorization"]=="https://github.com/Montara-Projects/MONTARA-BRAIN/issues/65"
-          assert a["scope"]=="focal-echo-only-no-core-no-av"
+          assert a["scope"] in ("focal-echo-only-no-core-no-av","capacity12-control-no-core-no-av")
           changed=set(subprocess.check_output(["git","diff","--name-only",a["base"],"HEAD"],text=True).splitlines())
           assert changed==set(a["files"])|{"experiments/remote_h39_lab/activate.json"}
           for path,blob in a["files"].items():
@@ -56,7 +56,14 @@ jobs:
           test -z "$(sudo -n ip -n "$ns" route show default)"
           test -z "$(sudo -n ip -n "$ns" -6 route show default)"
           echo 'H39_NETWORK=PASS; NAMESPACE_LOOPBACK_ONLY; NO_DEFAULT_ROUTE'
-          sudo -n ip netns exec "$ns" runuser -u "$(id -un)" -- env PATH="$PATH" GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted RUNNER_OS=Linux python3 -I -B -c 'import runpy,sys; from pathlib import Path; p=Path(sys.argv[1]).resolve(); sys.path.insert(0,str(p.parent)); runpy.run_path(str(p),run_name="__main__")' "$GITHUB_WORKSPACE/experiments/remote_h39_lab/focal.py"
+          scope="$(python3 -I -B -c 'import json; print(json.load(open("experiments/remote_h39_lab/activate.json"))["scope"])')"
+          extra=()
+          case "$scope" in
+            focal-echo-only-no-core-no-av) ;;
+            capacity12-control-no-core-no-av) extra=(--capacity12) ;;
+            *) exit 2 ;;
+          esac
+          sudo -n ip netns exec "$ns" runuser -u "$(id -un)" -- env PATH="$PATH" GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted RUNNER_OS=Linux python3 -I -B -c 'import runpy,sys; from pathlib import Path; p=Path(sys.argv[1]).resolve(); sys.argv.pop(1); sys.path.insert(0,str(p.parent)); runpy.run_path(str(p),run_name="__main__")' "$GITHUB_WORKSPACE/experiments/remote_h39_lab/focal.py" "${extra[@]}"
           cleanup
           owned=0
           echo 'H39_NAMESPACE_TEARDOWN=PASS'
