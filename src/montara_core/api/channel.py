@@ -122,8 +122,8 @@ def channel_handler(channel, authority, *, remote_admission=None):
                 if remote_admission is None:
                     result=channel.dispatch(fingerprint,match[1],body)
                 else:
-                    # No queue of application requests behind SQLite writers.
-                    with remote_admission.dispatch(self.connection.montara_deadline) as admitted:
+                    # Bounded optional FIFO wait, before any domain effect.
+                    with remote_admission.dispatch(self.connection.montara_deadline,fingerprint) as admitted:
                         if not admitted:
                             return self._reply(503,{"error":"admission_busy"})
                         result=channel.dispatch(fingerprint,match[1],body)

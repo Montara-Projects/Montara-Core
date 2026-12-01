@@ -3,6 +3,7 @@
 Not an internet-facing server. No DNS resolution, proxy identity or new
 application authority. The old loopback factory is unchanged.
 """
+from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
@@ -15,8 +16,8 @@ from socketserver import TCPServer, ThreadingMixIn
 import ssl
 import threading
 import time
-from pathlib import Path
 
+from montara_core.adapters.tls_certificate import require_service_dns_san
 from montara_core.api.channel import channel_handler
 from montara_core.application.ports import StorageError
 
@@ -33,6 +34,7 @@ class RemoteLimits:
     max_peers: int = 1024
     peer_idle_seconds: float = 60.0
     max_dispatch: int = 1
+    dispatch_wait: float = 0.0  # explicit experiment, legacy fail-fast by default
 
     def __post_init__(self):
         integers=((self.max_connections,1,64),(self.accept_burst,1,256),
@@ -40,10 +42,11 @@ class RemoteLimits:
                   (self.max_dispatch,1,self.max_connections))
         numbers=((self.handshake_timeout,.1,10),(self.request_timeout,.2,30),
                  (self.accept_rate,.1,256),(self.peer_rate,.1,64),
-                 (self.peer_idle_seconds,1,3600))
+                 (self.peer_idle_seconds,1,3600),(self.dispatch_wait,0,1.0))
         if (any(type(v) is not int or not lo<=v<=hi for v,lo,hi in integers)
             or any(type(v) not in (int,float) or not lo<=v<=hi or not math.isfinite(v)
                    for v,lo,hi in numbers)
+            or self.dispatch_wait>=self.request_timeout
             or self.handshake_timeout>self.request_timeout
             or self.peer_idle_seconds<self.peer_burst/self.peer_rate):
             raise StorageError("invalid laboratory admission limits")
@@ -73,16 +76,8 @@ def _private_ipv4(host):
 
 
 def _server_context(certfile,keyfile,cafile,service_name):
-    # cryptography is already provided by the OIDC extra required for H3.5+.
+    require_service_dns_san(certfile,service_name)
     try:
-        from cryptography import x509
-    except ImportError:
-        raise StorageError("OIDC cryptography extra required") from None
-    try:
-        leaf=x509.load_pem_x509_certificate(Path(certfile).read_bytes())
-        sans=leaf.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
-        if service_name not in sans.get_values_for_type(x509.DNSName):
-            raise ValueError()
         context=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.minimum_version=ssl.TLSVersion.TLSv1_2
         context.verify_mode=ssl.CERT_REQUIRED
@@ -97,7 +92,7 @@ def _server_context(certfile,keyfile,cafile,service_name):
             return None
         context.sni_callback=sni
         return context
-    except (OSError,ValueError,x509.ExtensionNotFound):
+    except (OSError,ValueError):
         raise StorageError("invalid laboratory TLS service credential") from None
 
 
@@ -107,13 +102,18 @@ class _Admission:
         self.limits=limits
         self.lock=threading.Lock()
         self.slots=threading.BoundedSemaphore(limits.max_connections)
-        self.dispatch_slots=threading.BoundedSemaphore(limits.max_dispatch)
+        self.dispatch_condition=threading.Condition(self.lock)
+        self.dispatch_queue=deque()
+        self.pending_peers=set()
+        self.dispatch_active=0
         self.accept_bucket=(float(limits.accept_burst),time.monotonic())
         self.peers={}
         self.counts=dict(accepted=0,pre_tls_rejected=0,active=0,peak_active=0,
                          tls_attempts=0,tls_successes=0,tls_failures=0,
                          peer_rejected=0,dispatch_started=0,dispatch_busy=0,
-                         dispatch_finished=0,dispatch_seconds=0.0,deadline_expired=0)
+                         dispatch_finished=0,dispatch_seconds=0.0,deadline_expired=0,
+                         dispatch_waited=0,dispatch_wait_timeouts=0,dispatch_duplicate=0,
+                         dispatch_wait_seconds=0.0,peak_dispatch_waiting=0)
 
     @staticmethod
     def _take(bucket,now,rate,burst):
@@ -159,30 +159,69 @@ class _Admission:
                 self.counts["peer_rejected"]+=1
             return allowed
 
+    def _enter_dispatch(self,deadline,fingerprint):
+        # Wait only in the already admitted request thread, outside SQLite.
+        # FIFO order is arrival after complete validated transport/body.
+        # One pending ticket per TLS fingerprint; no operation/actor priority.
+        with self.dispatch_condition:
+            now=time.monotonic()
+            if now>=deadline:
+                self.counts["dispatch_busy"]+=1
+                return None
+            if not self.dispatch_queue and self.dispatch_active<self.limits.max_dispatch:
+                self.dispatch_active+=1
+                self.counts["dispatch_started"]+=1
+                return now
+            if (not self.limits.dispatch_wait
+                    or len(self.dispatch_queue)>=self.limits.max_connections-self.limits.max_dispatch
+                    or fingerprint in self.pending_peers):
+                if fingerprint in self.pending_peers:
+                    self.counts["dispatch_duplicate"]+=1
+                self.counts["dispatch_busy"]+=1
+                return None
+            ticket=object()
+            self.dispatch_queue.append(ticket)
+            self.pending_peers.add(fingerprint)
+            self.counts["dispatch_waited"]+=1
+            self.counts["peak_dispatch_waiting"]=max(self.counts["peak_dispatch_waiting"],len(self.dispatch_queue))
+            until=min(deadline,now+self.limits.dispatch_wait)
+            try:
+                while True:
+                    current=time.monotonic()
+                    if current>=until:
+                        self.counts["dispatch_wait_timeouts"]+=1
+                        self.counts["dispatch_busy"]+=1
+                        return None
+                    if self.dispatch_queue[0] is ticket and self.dispatch_active<self.limits.max_dispatch:
+                        self.dispatch_active+=1
+                        self.counts["dispatch_started"]+=1
+                        return current
+                    self.dispatch_condition.wait(until-current)
+            finally:
+                self.dispatch_queue.remove(ticket)
+                self.pending_peers.remove(fingerprint)
+                self.counts["dispatch_wait_seconds"]+=time.monotonic()-now
+                self.dispatch_condition.notify_all()
+
     @contextmanager
-    def dispatch(self,deadline):
-        if time.monotonic()>=deadline or not self.dispatch_slots.acquire(blocking=False):
-            self.increment("dispatch_busy")
+    def dispatch(self,deadline,fingerprint):
+        started=self._enter_dispatch(deadline,fingerprint)
+        if started is None:
             yield False
             return
-        started=time.monotonic()
         try:
-            if started>=deadline:
-                self.increment("dispatch_busy")
-                yield False
-                return
-            self.increment("dispatch_started")
-            try:
-                yield True
-            finally:
-                self.increment("dispatch_finished")
-                self.increment("dispatch_seconds",time.monotonic()-started)
+            yield True
         finally:
-            self.dispatch_slots.release()
+            with self.dispatch_condition:
+                self.counts["dispatch_finished"]+=1
+                self.counts["dispatch_seconds"]+=time.monotonic()-started
+                self.dispatch_active-=1
+                self.dispatch_condition.notify_all()
 
     def snapshot(self):
         with self.lock:
-            return dict(self.counts,tracked_peers=len(self.peers))
+            return dict(self.counts,tracked_peers=len(self.peers),
+                        dispatch_active=self.dispatch_active,dispatch_waiting=len(self.dispatch_queue))
 
 
 class RemoteChannelServer(ThreadingMixIn,HTTPServer):
