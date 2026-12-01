@@ -1,0 +1,70 @@
+name: H3.9a focal TCP transport laboratory (no Core or AV)
+on:
+  push:
+    branches: [efrain-003/h39-transport-lab]
+    paths:
+      - 'experiments/remote_h39_lab/activate.json'
+permissions:
+  contents: read
+concurrency:
+  group: h39-efrain-transport-focal
+  cancel-in-progress: false
+jobs:
+  transport:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Verify exact authorized focal scope
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python3 -I -B - <<'PY'
+          import json,subprocess
+          from pathlib import Path
+          a=json.loads(Path("experiments/remote_h39_lab/activate.json").read_text())
+          assert a["base"]=="0ceb9b3f6ecf71ca3f2f8c85a9c3d3804a117ad0"
+          assert a["authorization"]=="https://github.com/Montara-Projects/MONTARA-BRAIN/issues/65"
+          assert a["scope"] in ("focal-echo-only-no-core-no-av","capacity12-control-no-core-no-av")
+          changed=set(subprocess.check_output(["git","diff","--name-only",a["base"],"HEAD"],text=True).splitlines())
+          assert changed==set(a["files"])|{"experiments/remote_h39_lab/activate.json"}
+          for path,blob in a["files"].items():
+              assert path.startswith("experiments/remote_h39_lab/") or path==".github/workflows/h39-transport-focal.yml"
+              assert subprocess.check_output(["git","hash-object","--no-filters","--",path],text=True).strip()==blob
+          print("H39_EXACT_FOCAL_SCOPE=PASS")
+          PY
+          git rev-parse HEAD
+          git rev-parse 'HEAD^{tree}'
+      - name: Isolated loopback, real mTLS transport and bounded measurement
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test "${GITHUB_ACTIONS:-}" = true
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          test "$RUNNER_OS" = Linux
+          ns="h39-efrain-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          owned=0
+          cleanup(){ if [ "$owned" = 1 ]; then sudo -n ip netns del "$ns"; fi; }
+          trap cleanup EXIT
+          sudo -n ip netns add "$ns"
+          owned=1
+          sudo -n ip -n "$ns" link set lo up
+          test "$(sudo -n ip -n "$ns" -o link show | wc -l)" = 1
+          test -z "$(sudo -n ip -n "$ns" route show default)"
+          test -z "$(sudo -n ip -n "$ns" -6 route show default)"
+          echo 'H39_NETWORK=PASS; NAMESPACE_LOOPBACK_ONLY; NO_DEFAULT_ROUTE'
+          scope="$(python3 -I -B -c 'import json; print(json.load(open("experiments/remote_h39_lab/activate.json"))["scope"])')"
+          extra=()
+          case "$scope" in
+            focal-echo-only-no-core-no-av) ;;
+            capacity12-control-no-core-no-av) extra=(--capacity12) ;;
+            *) exit 2 ;;
+          esac
+          sudo -n ip netns exec "$ns" runuser -u "$(id -un)" -- env PATH="$PATH" GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted RUNNER_OS=Linux python3 -I -B -c 'import runpy,sys; from pathlib import Path; p=Path(sys.argv[1]).resolve(); sys.argv.pop(1); sys.path.insert(0,str(p.parent)); runpy.run_path(str(p),run_name="__main__")' "$GITHUB_WORKSPACE/experiments/remote_h39_lab/focal.py" "${extra[@]}"
+          cleanup
+          owned=0
+          echo 'H39_NAMESPACE_TEARDOWN=PASS'
+      # No upload-artifact, cache, persistent service or egress during test.
