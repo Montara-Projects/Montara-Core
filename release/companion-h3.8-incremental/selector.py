@@ -49,7 +49,7 @@ def environment(root):
         LOCALAPPDATA=str(root/"localdata"),TEMP=str(root/"tmp"),TMP=str(root/"tmp"),
         GIT_CONFIG_NOSYSTEM="1",GIT_CONFIG_GLOBAL=os.devnull,GIT_TERMINAL_PROMPT="0",GIT_OPTIONAL_LOCKS="0",
         GIT_CONFIG_COUNT="1",GIT_CONFIG_KEY_0="core.autocrlf",GIT_CONFIG_VALUE_0="false",
-        PIP_CONFIG_FILE=os.devnull,PIP_NO_INDEX="1",PIP_DISABLE_PIP_VERSION_CHECK="1")
+        PYTHONDONTWRITEBYTECODE="1",PIP_CONFIG_FILE=os.devnull,PIP_NO_INDEX="1",PIP_DISABLE_PIP_VERSION_CHECK="1")
     return git
 
 def checkout(folder,commit,tree):
@@ -120,8 +120,8 @@ def verify_shared_profile(root):
     checkout(root/"checkouts/recipe",OLD_RECIPE,OLD_TREE)
     old_tools=root/"checkouts/recipe/release/companion-h3.7"
     helper=load("historical_successor_helpers",old_tools/"successor.py")
-    need(helper.tree_hash(helper.inventory(root/"runtime"))==pkg.PYTHON_TREE and
-         helper.tree_hash(helper.inventory(root/"git"))==old["git_tree_sha256"]==GIT_TREE,"shared profile tree")
+    need(helper.tree_hash(helper.inventory(root/"runtime"))==pkg.PYTHON_TREE,"shared Python runtime tree")
+    need(helper.tree_hash(helper.inventory(root/"git"))==old["git_tree_sha256"]==GIT_TREE,"shared private Git tree")
     need(sha(root/"mingit.zip")==old["git_archive_sha256"]=="4a92850b6e917da4fd010669b614b55dccf5b0ec333a534cc4be4700dfefdafd","Git archive")
     pkg.target();pkg.tools()
     checkout(root/"checkouts/renderer",pkg.RENDERER,RENDERER_TREE)
