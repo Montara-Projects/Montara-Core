@@ -53,11 +53,21 @@ def channel_handler(channel, authority, *, remote_admission=None):
                 self.rfile = original
             if not accepted:
                 return False
-            if (len(self.raw_requestline)>2048 or self.request_version not in ("HTTP/1.0","HTTP/1.1")
-                    or self.headers.defects
+            # http.server normalizes a leading // in the request target.
+            # Do not let normalization turn an ambiguous target into an operation.
+            parts=self.requestline.split()
+            if (len(self.raw_requestline)>2048 or len(parts)!=3 or parts[1]!=self.path
+                    or self.request_version not in ("HTTP/1.0","HTTP/1.1")
+                    or self.headers.defects or any(
+                        any(ord(c)<32 or ord(c)>126 for c in value)
+                        for value in self.headers.values())):
+                self._reply(400,{"error":"invalid_request"})
+                return False
+            hosts=self.headers.get_all("Host")
+            if (hosts is None or len(hosts)!=1 or hosts[0] not in authority
                     or any(key.lower() not in ("host","content-type","content-length","accept",
                                               "accept-encoding","connection") for key in self.headers.keys())):
-                self._reply(400,{"error":"invalid_request"})
+                self._reply(403,{"error":"transport_denied"})
                 return False
             if not self.connection.montara_peer_admitted:
                 self._reply(429,{"error":"admission_limit"})
