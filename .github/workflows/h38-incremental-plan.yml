@@ -1,0 +1,38 @@
+name: H3.8 incremental recipe focal (no installation)
+on:
+  push:
+    branches: [efrain-003/h38-incremental]
+    paths:
+      - 'release/companion-h3.8-incremental/check-plan.json'
+permissions:
+  contents: read
+jobs:
+  plan-only:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check frozen files, syntax and incremental decision logic
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $r='release/companion-h3.8-incremental'
+          $m=Get-Content -Raw -LiteralPath "$r/check-plan.json" | ConvertFrom-Json
+          foreach($entry in $m.files.PSObject.Properties){
+            if((git hash-object --no-filters -- $entry.Name) -ne $entry.Value){throw 'recipe blob mismatch'}
+          }
+          $tokens=$null;$errors=$null
+          [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path "$r/update.ps1").Path,[ref]$tokens,[ref]$errors)
+          if($errors.Count){$errors | ForEach-Object { Write-Output ("PS_PARSE_ERROR line="+$_.Extent.StartLineNumber+" "+$_.Message) };throw 'PowerShell parse error'}
+          Write-Output 'POWERSHELL_PARSE=PASS; PS7_LINUX_ONLY'
+          if((Get-FileHash -LiteralPath "$r/wheel-lock.json" -Algorithm SHA256).Hash.ToLowerInvariant() -ne '913ba0dbd243a171600dae6fc833e9be02acdbec376c83cbec3dd20685ec439f'){throw 'lock mismatch'}
+          Write-Output 'WHEEL_LOCK_EXACT=PASS'
+          python -I -B -c "import ast,pathlib,sys; [compile(ast.parse(pathlib.Path(p).read_text(encoding='utf-8'),filename=p),p,'exec') for p in sys.argv[1:]]; print('PYTHON_PARSE=PASS')" "$r/package.py" "$r/launch.py" "$r/provision.py" "$r/selector.py" "$r/continue_experiment.py" "release/companion-h3.8/recover_fixture.py" "$r/test_incremental_plan.py"
+          if($LASTEXITCODE -ne 0){throw 'Python parse error'}
+          python -I -B "$r/test_incremental_plan.py"
+          if($LASTEXITCODE -ne 0){throw 'focal logic tests failed'}
+          git rev-parse HEAD
+          git rev-parse 'HEAD^{tree}'
+          Write-Output 'INCREMENTAL_PLAN_ONLY_PASS; SYNTHETIC_SELECTOR=1; PACKAGE_BUILDS=0; AV_RENDERS=0; HOST_ACTIONS=0'
