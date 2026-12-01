@@ -40,6 +40,8 @@ WHEEL_VERSIONS={"blinker":"1.9.0","cffi":"2.1.1","click":"8.5.1","colorama":"0.4
 PROVIDERS={"profile":PROFILE,"profile_run":46543292908,"provenance_run":46540678270,
  "nuget":{"url":"https://api.nuget.org/v3-flatcontainer/python/3.12.10/python.3.12.10.nupkg","sha256":NUGET_HASH,"tree_sha256":PYTHON_TREE,"files":1322},
  "gyan":{"url":"https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.zip","sha256":GYAN_HASH,"bytes":119467219,"source":"74e4393595","license_sha256":LICENSE_HASH},
+ "build_tools":{"setuptools-75.8.2-py3-none-any.whl":"558e47c15f1811c1fa7adbd0096669bf76c1d3f433f58324df69f3f5ecac4e8f",
+                "wheel-0.45.1-py3-none-any.whl":"708e7481cc80179af0e556bbf0cc00b8444c7321e2700b8d8580231d13017248"},
  "historical_wrapper":{"artifact_id":15421600096,"sha256":"45eef0942b43380f7d5ba250ddbe9aa01b9aa72671ceb86b53584f05ca6709c4","zip_sha256":"bf975e7dba647d72581e1a3caa79dcb6276aed72518efd2fc880f5e8bf04bcff","manifest_sha256":"39b09b9f6dcea3aa4612bc60440273b6bb096321acc281a925867f37b8f33dc6"}}
 MODULES=("companion_h3_2/local.py","companion_h3_2/native_fs.py",
          "companion_h3_3/client.py","companion_h3_3/pairing.py",
