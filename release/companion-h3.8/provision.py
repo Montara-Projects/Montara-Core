@@ -126,13 +126,13 @@ def prepare(root,source,renderer,engine,git,recipe_commit,recipe_tree):
     req=root/"build-requirements.txt"
     req.write_text("setuptools==75.8.2 --hash=sha256:558e47c15f1811c1fa7adbd0096669bf76c1d3f433f58324df69f3f5ecac4e8f\n"
                    "wheel==0.45.1 --hash=sha256:708e7481cc80179af0e556bbf0cc00b8444c7321e2700b8d8580231d13017248\n",encoding="ascii")
-    cmd([py,"-I","-B","-m","pip","--isolated","download","--index-url","https://pypi.org/simple",
+    cmd([py,"-I","-B","-m","pip","--isolated","download","--no-cache-dir","--index-url","https://pypi.org/simple",
          "--no-deps","--only-binary=:all:","--require-hashes","--dest",tools,"-r",req],root,180)
     expected_tools={"setuptools-75.8.2-py3-none-any.whl":"558e47c15f1811c1fa7adbd0096669bf76c1d3f433f58324df69f3f5ecac4e8f",
                     "wheel-0.45.1-py3-none-any.whl":"708e7481cc80179af0e556bbf0cc00b8444c7321e2700b8d8580231d13017248"}
     need({p.name:sha(p) for p in tools.iterdir()}==expected_tools,"build tool identities")
     emit("BUILD_TOOLS_LOCK_JSON",json.dumps(expected_tools,sort_keys=True))
-    cmd([py,"-I","-B","-m","pip","--isolated","install","--no-index","--no-deps","--no-compile",
+    cmd([py,"-I","-B","-m","pip","--isolated","install","--no-cache-dir","--no-index","--no-deps","--no-compile",
          *sorted(tools.iterdir()),wheelroot/PurePosixPath(m["wheels"]["pywin32"]["file"]).name],root,180)
     # Build exactly once from a disposable copy of the clean pinned checkout.
     srczip=root/"client-build.zip"
@@ -142,7 +142,7 @@ def prepare(root,source,renderer,engine,git,recipe_commit,recipe_tree):
         mm=members(z)
         z.extractall(builddir)
     os.environ["SOURCE_DATE_EPOCH"]=cmd([git,"-C",source,"show","-s","--format=%ct","HEAD"],root)
-    cmd([py,"-I","-B","-m","pip","--isolated","wheel","--no-index","--no-build-isolation","--no-deps",
+    cmd([py,"-I","-B","-m","pip","--isolated","wheel","--no-cache-dir","--no-index","--no-build-isolation","--no-deps",
          "--wheel-dir",wheelroot,builddir],root,240)
     need(len(list(wheelroot.iterdir()))==23,"new wheel closure count")
     checkout(git,source,CORE,TREE)
@@ -153,8 +153,15 @@ def prepare(root,source,renderer,engine,git,recipe_commit,recipe_tree):
         need(sha(media/(name+".exe"))==h and (media/(name+".exe")).stat().st_size==AV_BYTES[name],"AV changed")
     need(sha(media/"LICENSE")==LICENSE_HASH,"license changed")
     verify_sources(git,source,renderer,engine,root/"checkouts/recipe",recipe_commit,recipe_tree)
-    record=root/"candidate.json"
-    need(record.is_file(),"missing candidate record")
+    pending=root/"candidate.pending.json"
+    need(pending.is_file() and not (root/"candidate.json").exists(),"candidate record admission")
+    record=json.loads(pending.read_bytes())
+    need(record["archive_sha256"]==sha(root/"companion-local.zip") and
+         record["manifest_sha256"]==sha(root/"candidate-manifest.json") and
+         record["installed_seal_sha256"]==sha(root/record["slot_relative_path"]/"installed.json"),
+         "post-install record integrity")
+    pending.rename(root/"candidate.json")
+    emit("FER_CANDIDATE_JSON",json.dumps(record,sort_keys=True,separators=(",",":")))
     emit("LOCAL_CANDIDATE_PREPARED","PASS; NO_RENDER; NO_PAIRING; NO_AUTOSTART")
 
 def assemble(root,recipe_commit,recipe_tree):
@@ -208,9 +215,8 @@ def assemble(root,recipe_commit,recipe_tree):
         "archive_sha256":h,"archive_bytes":archive.stat().st_size,"manifest_sha256":digest(raw),
         "slot_relative_path":"slots/"+h,"installed_seal_sha256":sha(slot/"installed.json"),
         "profile":"h37-windows-x64-lab","preflight":"installed-no-render","runtime":"runtime","state":"state","experiment":"experiment"}
-    with (root/"candidate.json").open("xb") as f:f.write(pkg.encoded(record))
-    native.own_new(root/"candidate.json")
-    emit("FER_CANDIDATE_JSON",json.dumps(record,sort_keys=True,separators=(",",":")))
+    with (root/"candidate.pending.json").open("xb") as f:f.write(pkg.encoded(record))
+    native.own_new(root/"candidate.pending.json")
 
 if __name__=="__main__":
     need(os.name=="nt" and sys.flags.isolated and sys.flags.dont_write_bytecode,"Windows isolated Python only")
