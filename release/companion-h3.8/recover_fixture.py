@@ -55,6 +55,13 @@ def plain(path):
     return path
 
 
+def sha_plain(path):
+    plain(path)
+    need(path.is_file() and path.stat().st_size<=LIMIT,"file size")
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream,"sha256").hexdigest()
+
+
 def file_info(path):
     from local import file_identity
     plain(path)
@@ -84,7 +91,7 @@ def optional(root, name):
         return None
 
 
-def ro_database(path, scope, other, record, *, names=("H38-A","H38-B")):
+def ro_database(path, scope, other, record, fingerprints, *, names=("H38-A","H38-B")):
     """Read-only admission; exact fixture schema and authority, no migration.
 
     Hash the complete logical DB, masking only the three permitted state
@@ -114,13 +121,13 @@ def ro_database(path, scope, other, record, *, names=("H38-A","H38-B")):
         need(db.execute("SELECT origin,environment FROM pairing_scope WHERE singleton=1").fetchone()==(ORIGIN,ENV),
              "pairing scope")
         for table,count in (("accounts",2),("projects",2),("oidc_identities",2),("channel_devices",2),
-                            ("jobs",1),("tasks",1),("attempts",1),("companion_tasks",1),
+                            ("jobs",1),("tasks",1),("attempts",1),("companion_tasks",1),("channel_credentials",2),
                             ("channel_assignments",1),("companion_deliveries",1),("export_snapshots",1),
                             ("lifecycle_originals",len(env["sources"])),("media_locations",0),
                             ("artifact_publications",0)):
             need(db.execute("SELECT count(*) FROM "+table).fetchone()==(count,),"fixture cardinality")
         issuers=[]
-        for item,subject,project_name in zip((scope,other),("owner-a","owner-b"),names):
+        for item,subject,project_name,cert in zip((scope,other),("owner-a","owner-b"),names,fingerprints):
             identity=db.execute("SELECT issuer,subject FROM oidc_identities WHERE account_id=?",(item["owner"],)).fetchone()
             need(identity is not None and identity[1]==subject,"fixture owner")
             url=urlsplit(identity[0])
@@ -131,6 +138,8 @@ def ro_database(path, scope, other, record, *, names=("H38-A","H38-B")):
                  ==(item["owner"],project_name),"fixture project")
             need(db.execute("SELECT owner_id,project_id,origin,environment,revoked FROM channel_devices WHERE id=?",
                 (item["device"],)).fetchone()==(item["owner"],item["project"],ORIGIN,ENV,0),"fixture device")
+            need(db.execute("SELECT fingerprint,revoked FROM channel_credentials WHERE device_id=?",
+                            (item["device"],)).fetchone()==(cert,0),"fixture credential")
         need(issuers[0]==issuers[1],"fixture issuer mismatch")
         row=db.execute("SELECT j.project_id,j.request_key,j.state,j.generation,j.result,t.id,t.kind,t.recipe_id,t.state,"
             "a.id,a.job_id,a.task_id,a.generation,a.state FROM jobs j JOIN tasks t ON t.job_id=j.id "
@@ -192,6 +201,9 @@ def boot_observation():
         raw=subprocess.check_output([str(exe),"qe","System","/q:"+query,"/rd:true","/c:1","/f:xml","/uni:true"],
                                     executable=str(exe),stderr=subprocess.DEVNULL,timeout=15)
         node=ET.fromstring(raw.decode("utf-16-le").lstrip("\ufeff").strip())
+        if node.tag.rsplit("}",1)[-1]=="Events":
+            need(len(node)==1,"one boot event required")
+            node=node[0]
         system=node.find("e:System",ns)
         need(system is not None and system.find("e:Provider",ns).attrib["Name"]==provider and
              int(system.findtext("e:EventID",namespaces=ns))==event_id,"boot event identity")
@@ -209,8 +221,10 @@ def boot_observation():
     tick.restype=ctypes.c_ulonglong
     now=int(time.time())
     estimate=now-int(tick()/1000)
-    need(abs(general["utc"]-estimate)<=300 and abs(boot["utc"]-general["utc"])<=300 and
-         boot["record"]>0 and general["record"]>0,"boot corroboration unavailable")
+    # A hybrid/uncorroborated CURRENT session can be recorded for preparation;
+    # only boot_after may certify a later full boot.
+    need(boot["record"]>0 and general["record"]>0 and max(general["utc"],boot["utc"])<=now,
+         "boot observations unavailable")
     return {"general":general,"boot":boot,"uptime_epoch":estimate,"observed_utc":now}
 
 
@@ -235,7 +249,7 @@ def boot_after(plan, observation):
     return "prepared-full-restart"
 
 
-def settle(state, run_root, db_path, scope, other, record, plan, observation, evidence, *, names=("H38-A","H38-B")):
+def settle(state, run_root, db_path, scope, other, record, fingerprints, plan, observation, evidence, *, names=("H38-A","H38-B")):
     """Caller holds existing installation lock and has verified candidate/fixture.
 
     Crash-resumable: proof -> domain cancel -> park -> release -> complete.
@@ -248,12 +262,12 @@ def settle(state, run_root, db_path, scope, other, record, plan, observation, ev
     ref=record["ref"]["id"]
     marker=ref+".fixture-retirement"
     mode=boot_after(plan,observation)
-    view=ro_database(db_path,scope,other,record,names=names)
+    view=ro_database(db_path,scope,other,record,fingerprints,names=names)
     need(plan["evidence_sha256"]==digest(evidence) and plan["db_identity"]==view["physical"]["identity"]
          and plan["db_logical_sha256"]==view["logical_sha256"],"prepared evidence mismatch")
     proof=optional(state.attempts,marker)
     if proof is None:
-        need(view["status"]=="running" and view["physical"]["sha256"]==plan["db_sha256"],
+        need(view["status"]==plan["initial_status"] and view["physical"]["sha256"]==plan["db_sha256"],
              "unexpected pre-maintenance terminal/DB change")
         proof={"schema":1,"plan_sha256":digest(plan),"ref":record["ref"],"scope":record["envelope"]["scope"],
                "request_id":record["request_id"],"envelope_sha256":record["envelope_sha256"],
@@ -279,12 +293,15 @@ def settle(state, run_root, db_path, scope, other, record, plan, observation, ev
     need(existing_release is None or (existing_park==expected_park and existing_release=={"reason":"parked"}),
          "release conflict")
     need(view["status"]=="cancelled" or (existing_park is None and existing_release is None),"premature local retirement")
+    previous_complete=optional(run_root,COMPLETE)
+    if previous_complete is not None:
+        return verify_complete(state,run_root,db_path,scope,other,record,fingerprints,plan,evidence,names=names)
     # Exact, prevalidated schema9. No IdP or network, no SQL mutating command.
     store=SQLiteCoreStore(db_path,enable_companion=True,enable_channel=True,
                           pairing_scope=(ORIGIN,ENV),enable_lifecycle=True)
     job=JobService(store).cancel(scope["owner"],record["ref"]["job_id"],record["ref"]["generation"],ref)
     need(job.state.value=="cancelled","Core cancellation")
-    terminal=ro_database(db_path,scope,other,record,names=names)
+    terminal=ro_database(db_path,scope,other,record,fingerprints,names=names)
     need(terminal["status"]=="cancelled" and terminal["logical_sha256"]==plan["db_logical_sha256"] and
          terminal["physical"]["identity"]==plan["db_identity"],"Core terminal verification")
     write(state.attempts,ref+".parked",expected_park)
@@ -296,6 +313,30 @@ def settle(state, run_root, db_path, scope, other, record, plan, observation, ev
     need(read(run_root,COMPLETE)==complete and read(state.attempts,ref+".parked")==expected_park and
          read(state.reservations,ref+".released")=={"reason":"parked"},"retirement readback")
     return complete
+
+
+def verify_complete(state,run_root,db_path,scope,other,record,fingerprints,plan,evidence,*,names=("H38-A","H38-B")):
+    """Read-only gate consumed by a future managed successor."""
+    from lifecycle import read
+    ref=record["ref"]["id"]
+    proof=read(state.attempts,ref+".fixture-retirement")
+    mode=boot_after(plan,proof["boot"])
+    need(proof=={"schema":1,"plan_sha256":digest(plan),"ref":record["ref"],"scope":record["envelope"]["scope"],
+          "request_id":record["request_id"],"envelope_sha256":record["envelope_sha256"],
+          "boot":proof["boot"],"mode":mode,"db_identity":plan["db_identity"],
+          "workspace_identity":read(state.attempts,ref+".staged")["identity"],
+          "evidence_sha256":plan["evidence_sha256"]},"retirement proof conflict")
+    view=ro_database(db_path,scope,other,record,fingerprints,names=names)
+    park={"ref":record["ref"],"outcome":OUTCOME,"future_bytes":0,"retained_bytes":"accounted-in-volume-free"}
+    released={"reason":"parked"}
+    expected={"schema":1,"plan_sha256":digest(plan),"proof_sha256":digest(proof),
+              "ref":record["ref"],"core":"cancelled","park":park,"release":released,
+              "db_logical_sha256":view["logical_sha256"]}
+    need(digest(evidence)==plan["evidence_sha256"] and view["status"]=="cancelled" and
+         view["physical"]["identity"]==plan["db_identity"] and view["logical_sha256"]==plan["db_logical_sha256"] and
+         read(state.attempts,ref+".parked")==park and read(state.reservations,ref+".released")==released and
+         read(run_root,COMPLETE)==expected,"incomplete retirement")
+    return expected
 
 
 def verify_install(root):
@@ -316,7 +357,7 @@ def verify_install(root):
          (CANDIDATE,MANIFEST,SEAL,RECIPE,RECIPE_TREE,CORE,"slots/"+CANDIDATE),"original candidate")
     recipe=plain(root/"checkouts/recipe")
     git=plain(root/"git/cmd/git.exe")
-    need(file_info(git)["sha256"]==record["git_exe_sha256"]==
+    need(sha_plain(git)==record["git_exe_sha256"]==
          "177bc8a9af84fa3a400c694c975fda731d048279c074e1a93947ce8b067ebb48","Git identity")
     # Fixed environment prior to running Git; no global config, no credentials.
     system=Path(os.environ["SystemRoot"])
@@ -339,19 +380,25 @@ def verify_install(root):
         checkout(root/"checkouts"/name,record[name+"_commit"],record[name+"_tree"])
     for name,expected in record["recipe_files"].items():
         need(name in ("prepare-fer.ps1","provision.py","wheel-lock.json","experiment.py","ENSAYO-FER.md","README.md")
-             and file_info(recipe/"release/companion-h3.8"/name)["sha256"]==expected,"recipe file")
+             and sha_plain(recipe/"release/companion-h3.8"/name)==expected,"recipe file")
     need(len(record["recipe_files"])==6,"recipe closure")
     sys.path.insert(0,str(recipe/"release/companion-h3.7"))
     import package as pkg
     import test_installed_lifecycle as installed
-    from zipfile import ZipFile
+    import successor
     archive=plain(root/"companion-local.zip")
     # ZIP and slot verification are bounded by the original package verifier.
     args=SimpleNamespace(archive=archive,sha256=CANDIDATE,root=root/"slots",
                          renderer=root/"checkouts/renderer",engine=root/"checkouts/engine")
-    need(file_info(root/"candidate-manifest.json")["sha256"]==MANIFEST and
-         file_info(slot/"installed.json")["sha256"]==SEAL and pkg.verify_installed(args)==slot,"original slot seal")
+    need(sha_plain(root/"candidate-manifest.json")==MANIFEST and
+         sha_plain(slot/"installed.json")==SEAL and pkg.verify_installed(args)==slot,"original slot seal")
     installed.installed(slot)
+    installed.profile(slot,full=True)
+    need(successor.tree_hash(successor.inventory(root/"runtime"))==record["runtime_tree_sha256"]==
+         "b878bbedc91c97430f5e97323f6b81fc366d83799a9426999db05c6b7274e5eb" and
+         successor.tree_hash(successor.inventory(root/"git"))==record["git_tree_sha256"] and
+         sha_plain(root/"mingit.zip")==record["git_archive_sha256"]==
+         "4a92850b6e917da4fd010669b614b55dccf5b0ec333a534cc4be4700dfefdafd","runtime/Git integrity")
     from native_fs import verify_private
     for p in (root,root/"candidate.json",archive,root/"state",root/"experiment",root/"home",root/"tmp"):
         verify_private(p)
@@ -361,11 +408,11 @@ def verify_install(root):
 def inspect_fixture(root):
     """No State() creator. Only the exact existing one-run synthetic evidence."""
     from lifecycle import private,read,binding_id
-    from pairing import load_scope
+    from pairing import load_scope,cert_fingerprint
     from client import uuid4_value
     install=private(root/"state"); experiment=private(root/"experiment")
     marker=experiment.path/"first-run.marker"
-    need(marker.read_bytes()==b"one authorized experiment; do not remove to retry","first-run marker")
+    need(plain(marker).read_bytes()==b"one authorized experiment; do not remove to retry","first-run marker")
     runs=[p for p in experiment.path.iterdir() if p.name!="first-run.marker"]
     need(len(runs)==1 and re.fullmatch(r"[a-f0-9]{32}",runs[0].name),"original run only")
     run=private(runs[0]); report=read(run,"report.json")
@@ -377,6 +424,8 @@ def inspect_fixture(root):
     scopes=[load_scope(run.path/("credential-"+label),run.path/("credential-"+label)/"device.crt")
             for label in ("a","b")]
     a,b=scopes
+    fingerprints=tuple(cert_fingerprint(run.path/("credential-"+label)/"device.crt") for label in ("a","b"))
+    need({p.name for p in install.path.iterdir()}<={binding_id(a),binding_id(b),"companion.lock",FENCE},"unexpected state root entry")
     states=[]
     for scope in scopes:
         folder=private(install.path/binding_id(scope))
@@ -386,7 +435,8 @@ def inspect_fixture(root):
     state,other=states
     refs=list(state.attempts.path.glob("*.json"))
     need(len(refs)==1 and uuid4_value(refs[0].stem) and not list(other.attempts.path.iterdir())
-         and not list(other.reservations.path.iterdir()),"single original attempt")
+         and not list(other.reservations.path.iterdir()) and not list(other.work.path.iterdir())
+         and not list(other.selections.path.iterdir()),"single original attempt")
     ref=refs[0].stem; record=read(state.attempts,ref+".json")
     need(record["ref"]["id"]==ref and re.fullmatch(r"h38-[a-f0-9]{32}",record["request_id"]),"fixture ref")
     need(read(state.attempts,ref+".pre-engine")=={"attempt":ref} and
@@ -416,7 +466,6 @@ def inspect_fixture(root):
         actual=file_info(bank.path/item["path"])
         need((actual["sha256"],actual["bytes"])==(item["sha256"],item["bytes"]),"original fixture bytes")
     need(len(record["envelope"]["sources"])==3,"three original sources")
-    from local import Root
     for src in record["envelope"]["sources"]:
         matches=[]
         for p in state.selections.path.glob("*.registered"):
@@ -430,6 +479,8 @@ def inspect_fixture(root):
              (sel["sha256"],sel["size_bytes"])==(src["sha256"],src["size_bytes"]) and
              registered["revision"]==src["revision"] and registered["sha256"]==src["sha256"] and
              registered["location_id"]==src["catalog_location_ids"][0],"source binding")
+        original=file_info(bank.path/sel["filename"])
+        need((original["sha256"],original["bytes"])==(src["sha256"],src["size_bytes"]),"selected original bytes")
         staged_file=workspace.path/(src["representation_id"]+Path(sel["filename"]).suffix)
         actual=file_info(staged_file)
         need((actual["sha256"],actual["bytes"])==(src["sha256"],src["size_bytes"]),"staged original bytes")
@@ -454,12 +505,12 @@ def inspect_fixture(root):
     need(len(paths)<=1024,"evidence file count")
     evidence={p.relative_to(root).as_posix():file_info(p) for p in paths}
     need(sum(v["bytes"] for v in evidence.values())<=LIMIT,"evidence bytes")
-    return state,run,db_path,a,b,record,evidence
+    return state,run,db_path,a,b,record,fingerprints,evidence
 
 
 def main():
     parser=argparse.ArgumentParser(description="Únicamente retiro del primer fixture sintético FER H3.8")
-    parser.add_argument("action",choices=("inspect","prepare","resolve"))
+    parser.add_argument("action",choices=("inspect","prepare","resolve","verify"))
     parser.add_argument("--root",type=Path,required=True)
     parser.add_argument("--candidate",required=True)
     parser.add_argument("--approve")
@@ -471,13 +522,19 @@ def main():
     install=private(root/"state")
     need((install.path/"companion.lock").is_file(),"existing installation lock required")
     with installation_lock(install):
-        state,run,db,a,b,record,evidence=inspect_fixture(root)
-        view=ro_database(db,a,b,record)
+        state,run,db,a,b,record,fingerprints,evidence=inspect_fixture(root)
+        view=ro_database(db,a,b,record,fingerprints)
         existing=optional(run,PLAN)
         fence=optional(install,FENCE)
         if args.action=="inspect":
             print("FIXTURE_INSPECT=PASS; CORE="+view["status"]+"; PREPARED="+str(existing is not None)+
                   "; FENCE="+str(fence is not None)+"; NO_MUTATION")
+            return
+        if args.action=="verify":
+            need(existing is not None and fence=={"schema":1,"candidate":CANDIDATE,"recipe":RECIPE,
+                 "run":run.path.name,"ref":record["ref"],"plan_sha256":digest(existing)},"recovery fence")
+            verify_complete(state,run,db,a,b,record,fingerprints,existing,evidence)
+            print("FIXTURE_RETIREMENT_VERIFIED=PASS; NO_MUTATION")
             return
         need(args.approve==APPROVAL and sys.stdin.isatty(),"explicit human authority")
         need(input("¿Autorizar este mantenimiento exacto del fixture sintético, sin borrar archivos? [s/N] ").strip().lower()=="s",
@@ -485,10 +542,13 @@ def main():
         observation=boot_observation()
         if args.action=="prepare":
             if existing is None:
-                need(fence is None and view["status"]=="running","unexpected existing recovery state")
+                need(fence is None and all(optional(state.attempts,record["ref"]["id"]+suffix) is None
+                     for suffix in (".fixture-retirement",".parked")) and
+                     optional(state.reservations,record["ref"]["id"]+".released") is None,
+                     "unexpected existing recovery state")
                 plan={"schema":1,"candidate":CANDIDATE,"recipe":RECIPE,"run":run.path.name,
                     "ref":record["ref"],"request_id":record["request_id"],"envelope_sha256":record["envelope_sha256"],
-                    "evidence_sha256":digest(evidence),"db_identity":view["physical"]["identity"],
+                    "evidence_sha256":digest(evidence),"initial_status":view["status"],"db_identity":view["physical"]["identity"],
                     "db_sha256":view["physical"]["sha256"],"db_logical_sha256":view["logical_sha256"],
                     "last_evidence_utc":max([v["mtime_ns"] for v in evidence.values()]+
                                             [view["physical"]["mtime_ns"]])//10**9,
@@ -496,7 +556,7 @@ def main():
                 write(run,PLAN,plan)
             else:
                 plan=existing
-                need(view["status"]=="running" and plan["evidence_sha256"]==digest(evidence)
+                need(view["status"]==plan["initial_status"] and plan["evidence_sha256"]==digest(evidence)
                      and plan["db_sha256"]==view["physical"]["sha256"],"prepared state changed")
             expected={"schema":1,"candidate":CANDIDATE,"recipe":RECIPE,"run":run.path.name,
                       "ref":record["ref"],"plan_sha256":digest(plan)}
@@ -513,9 +573,9 @@ def main():
         need(existing["candidate"]==CANDIDATE and existing["recipe"]==RECIPE and existing["run"]==run.path.name and
              existing["ref"]==record["ref"] and existing["request_id"]==record["request_id"] and
              existing["envelope_sha256"]==record["envelope_sha256"],"prepared identity")
-        complete=settle(state,run,db,a,b,record,existing,observation,evidence)
+        complete=settle(state,run,db,a,b,record,fingerprints,existing,observation,evidence)
         # Re-read physical evidence after exact domain transition.
-        _,_,_,_,_,_,after=inspect_fixture(root)
+        _,_,_,_,_,_,_,after=inspect_fixture(root)
         need(after==evidence,"fixture evidence changed")
         print("FIXTURE_RETIREMENT=PASS; CORE_CANCELLED; PARKED; RESERVATION_RELEASED; EVIDENCE_RETAINED; NO_RENDER")
 
