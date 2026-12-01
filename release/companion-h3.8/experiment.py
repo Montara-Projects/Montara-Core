@@ -147,6 +147,10 @@ def admit(root, expected):
     need(root.name == "MontaraV2Lab" and re.fullmatch(r"[a-f0-9]{64}", expected), "candidate identity")
     plain(root)
     need(ctypes.windll.kernel32.GetDriveTypeW(str(root.anchor)) == 3, "local fixed volume")
+    filesystem = ctypes.create_unicode_buffer(32)
+    need(ctypes.windll.kernel32.GetVolumeInformationW(str(root.anchor), None, 0, None, None, None,
+                                                     filesystem, len(filesystem)) and
+         filesystem.value.upper() == "NTFS", "NTFS required")
     record = json_read(root / "candidate.json")
     slot = plain(root / "slots" / expected)
     need(record["format"] == 1 and record["scope"] == "FER-synthetic-laboratory-only" and
@@ -172,7 +176,7 @@ def admit(root, expected):
                                      (source, CORE, TREE), (renderer, RENDERER, RENDERER_TREE),
                                      (engine, ENGINE, ENGINE_TREE)):
         checkout(git, directory, commit, tree)
-    for name in ("prepare-fer.ps1", "provision.py", "wheel-lock.json", "experiment.py", "ENSAYO-FER.md"):
+    for name in ("prepare-fer.ps1", "provision.py", "wheel-lock.json", "experiment.py", "ENSAYO-FER.md", "README.md"):
         need(record["recipe_files"].get(name) == sha(plain(HERE / name)), "recipe file mismatch")
     # Only tooling from the verified recipe; no Core source on sys.path.
     sys.path.insert(0, str(HERE.parent / "companion-h3.7"))
@@ -196,7 +200,9 @@ def admit(root, expected):
               root / "experiment", root / "home", root / "tmp", recipe, source, renderer, engine):
         verify_private(p)
     runtime = successor.inventory(root / "runtime")
-    need(len(runtime) == 1322 and successor.tree_hash(runtime) == RUNTIME_TREE, "runtime tree")
+    need(len(runtime) == 1322 and successor.tree_hash(runtime) == record["runtime_tree_sha256"] == RUNTIME_TREE,
+         "runtime tree")
+    need(successor.tree_hash(successor.inventory(root / "git")) == record["git_tree_sha256"], "private Git tree")
     need(not list((root / "state").iterdir()) and not list((root / "experiment").iterdir()),
          "prior experimental state; preserve and stop")
     need(shutil.disk_usage(root).free >= 1024**3, "insufficient initial space")
@@ -228,6 +234,11 @@ def idp_certificate(root):
                   .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
                   .add_extension(x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address("127.0.0.1")),
                                                             x509.DNSName("localhost")]), critical=False)
+                  .add_extension(x509.KeyUsage(digital_signature=True, content_commitment=False,
+                      key_encipherment=True, data_encipherment=False, key_agreement=False,
+                      key_cert_sign=True, crl_sign=True, encipher_only=False, decipher_only=False), critical=True)
+                  .add_extension(x509.SubjectKeyIdentifier.from_public_key(private.public_key()), critical=False)
+                  .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(private.public_key()), critical=False)
                   .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
                   .sign(private, hashes.SHA256()))
         private_bytes(key, private.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
@@ -240,7 +251,11 @@ def idp_certificate(root):
     # Replace module binding, never subprocess.run globally or SSL verification.
     with patch.object(module, "subprocess", SimpleNamespace(run=fixture_run)):
         idp = module.TestIdP(root)
-    need(created == [True] and idp.server.server_address[0] == "127.0.0.1", "fixture IdP admission")
+    try:
+        need(created == [True] and idp.server.server_address[0] == "127.0.0.1", "fixture IdP admission")
+    except BaseException:
+        idp.close()
+        raise
     idp.browser_enabled = True
     return idp
 
@@ -292,6 +307,7 @@ def authority(run, stack, source):
     lab.auth = AuthenticationService(lab.core.identity, lab.provider,
               admitted={(lab.idp.issuer, subject) for subject in ("owner-a", "owner-b")})
     lab.browser = create_authenticated_server(0, lab.settings.public_origin, lab.core, lab.auth)
+    stack.callback(lab.browser.server_close)
     need(lab.browser.server_address[0] == "127.0.0.1", "browser listener must be loopback")
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     tls.load_cert_chain(*lab.server_cert[:2])
@@ -407,7 +423,7 @@ def bytes_in(root):
 def flow(root, run, launch, source, renderer, engine, lab, report):
     from h3_av_oracle import load_fixture, verify_candidate
     from client import LifecycleClient, ChannelRejected
-    from lifecycle import State, read
+    from lifecycle import State, read, budget_for
     from local import Registry, Publication, verify_portable_receipt
     from native_fs import own_new
     from montara_core.adapters import zucker_engine as av
@@ -491,6 +507,10 @@ def flow(root, run, launch, source, renderer, engine, lab, report):
     else:
         raise RuntimeError("cross-link status admitted")
     report["isolation"] = "PASS"
+    record = read(sa.attempts, ref["id"] + ".json")
+    metrics["logical_reservation_budget_bytes"] = budget_for(record["envelope"])
+    need(shutil.disk_usage(root).free >= metrics["logical_reservation_budget_bytes"] + 128 * 1024**2,
+         "insufficient attempt headroom")
 
     original_execute = av.ZuckerEngineAdapter.execute
     original_preflight = av.ZuckerEngineAdapter.preflight_native
@@ -602,7 +622,7 @@ def flow(root, run, launch, source, renderer, engine, lab, report):
          not (sa.work.path / ref["id"]).exists(), "reservation/workspace")
     grant = pa.issue_receipt(ref, request)
     receipt = pa.read_receipt(ref, grant)
-    intent = sa.publication(512 * 1024**2).read_intent(ref["id"])
+    intent = sa.publication(record["envelope"]["max_candidate_bytes"]).read_intent(ref["id"])
     need(verify_portable_receipt(intent, receipt), "receipt identity")
     with closing(sqlite3.connect(lab.config.sqlite_path)) as db:
         for query, count in (("SELECT count(*) FROM companion_deliveries WHERE receipt IS NOT NULL", 1),
@@ -638,6 +658,7 @@ def main():
     root = args.root.absolute()
     record, slot, launch, source, renderer, engine, pkg, pkg_args = admit(root, args.candidate)
     consent("Candidato verificado. ¿Preparar exclusivamente el laboratorio sintético local?")
+    private_bytes(root / "experiment" / "first-run.marker", b"one authorized experiment; do not remove to retry")
     run = private_dir(root / "experiment" / uuid4().hex)
     private_dir(run / "home"); private_dir(run / "tmp")
     environment(root, run)
@@ -660,7 +681,12 @@ def main():
         report["phase"] = "post_verify"
         need(pkg.verify_installed(pkg_args) == slot and sha(slot / "installed.json") == record["installed_seal_sha256"],
              "post-run slot integrity")
+        import successor
+        need(successor.tree_hash(successor.inventory(root / "runtime")) == RUNTIME_TREE and
+             successor.tree_hash(successor.inventory(root / "git")) == record["git_tree_sha256"],
+             "post-run runtime/Git tree")
         report["slot_integrity"] = "PASS"
+        report["runtime_git_integrity"] = "PASS"
         report["status"] = "PASS" if ok else "PLAYBACK_PENDING_OR_FAIL"
         report["phase"] = "complete"
     except (Exception, KeyboardInterrupt, SystemExit) as exc:
