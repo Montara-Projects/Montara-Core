@@ -29,6 +29,9 @@ from montara_core.domain.execution import canonical_json
 
 MAX_FILE=32*1024*1024
 MAX_RECORD=1024*1024
+LEGACY_LAYOUT="legacy"
+SHORT_LAYOUT="short-v1"
+LAYOUT_FENCE="workspace-layout-v1.json"
 
 
 def private(path):
@@ -82,7 +85,9 @@ def binding_id(scope):
 
 class State:
     """One installation root, independent association state keyed by full scope."""
-    def __init__(self,root,scope):
+    def __init__(self,root,scope,*,workspace_layout=LEGACY_LAYOUT):
+        require(workspace_layout in (LEGACY_LAYOUT,SHORT_LAYOUT),"unknown workspace layout")
+        self.workspace_layout=workspace_layout
         self.scope=validate_scope(scope)
         self.install=private(root)
         self.root=child(self.install,binding_id(self.scope))
@@ -140,7 +145,7 @@ class State:
         require(consent is True,"explicit destination consent required")
         root=private(path)
         # H3.4 publication uses a hardlink. No cross-volume overwrite fallback.
-        require(root.identity[0]==self.work.identity[0],"destination must share workspace volume")
+        require(root.identity[0]==self.install.identity[0],"destination must share workspace volume")
         record={"root":str(root.path),"identity":list(root.identity)}
         write(self.root,"destination.json",record)
         return root
@@ -148,7 +153,7 @@ class State:
     def publication(self,limit):
         row=read(self.root,"destination.json")
         root=private(row["root"])
-        require(list(root.identity)==row["identity"],"destination changed")
+        require(list(root.identity)==row["identity"] and root.identity[0]==self.install.identity[0],"destination changed")
         return Publication(root.path,max_candidate=limit)
 
     def attempt(self,assignment):
@@ -163,6 +168,94 @@ class State:
                 "envelope_sha256":digest}
         write(self.attempts,ref["id"]+".json",record)
         return record
+
+
+def exact_record(state,ref):
+    require(uuid4_value(ref),"invalid attempt identity")
+    record=read(state.attempts,ref+".json")
+    actual=validated_ref(record["ref"])
+    require(actual["id"]==ref,"attempt identity mismatch")
+    scope={**state.scope,"job":actual["job_id"],"task":actual["task_id"],
+           "attempt":ref,"generation":actual["generation"],"operation":"export"}
+    validate_envelope(record["envelope"],record["envelope_sha256"],scope,record["request_id"])
+    return record
+
+
+def layout_parent(state,layout,*,create=False):
+    require(layout in (LEGACY_LAYOUT,SHORT_LAYOUT),"unknown workspace layout")
+    parent=(child(state.install,"w") if create else private(state.install.path/"w")) if layout==SHORT_LAYOUT else state.work
+    require(parent.identity[0]==state.install.identity[0],"workspace volume mismatch")
+    return parent
+
+
+def staged_record(state,ref):
+    """The journal, not directory discovery, is the sole layout authority."""
+    record=exact_record(state,ref)
+    row=read(state.attempts,ref+".staged")
+    require(isinstance(row,dict) and isinstance(row.get("identity"),list)
+            and len(row["identity"])==2 and all(type(x) is int for x in row["identity"])
+            and row["identity"][0]==state.install.identity[0],"invalid workspace identity")
+    try:
+        phase=read(state.attempts,ref+".pre-engine")
+    except FileNotFoundError:
+        phase=None
+    if set(row)=={"identity"}:
+        require(phase is None or phase=={"attempt":ref},"legacy layout mismatch")
+        layout=LEGACY_LAYOUT
+    else:
+        layout=SHORT_LAYOUT
+        require(phase=={"attempt":ref,"layout":SHORT_LAYOUT} and row=={
+            "layout":SHORT_LAYOUT,"identity":row["identity"],"ref":record["ref"],
+            "scope":record["envelope"]["scope"],"request_id":record["request_id"],
+            "envelope_sha256":record["envelope_sha256"]},"workspace journal mismatch")
+        require(read(state.install,LAYOUT_FENCE)=={"layout":SHORT_LAYOUT},"layout fence missing")
+    return row,layout_parent(state,layout)
+
+
+def workspace_path(state,ref,*,allow_cleaned=False):
+    row,parent=staged_record(state,ref)
+    path=parent.path/ref
+    try:
+        workspace=private(path)
+    except FileNotFoundError:
+        require(allow_cleaned and read(state.attempts,ref+".cleanup")==row,"workspace disappeared")
+        return path
+    require(list(workspace.identity)==row["identity"],"attempt workspace changed")
+    return workspace.path
+
+
+def preflight_workspace(state,record,registry,publication,location_id):
+    """New layout requires the corresponding Engine path-budget capability."""
+    from montara_core.adapters import zucker_engine
+    ref=record["ref"]["id"]
+    layout=state.workspace_layout
+    require(uuid4_value(ref),"invalid attempt identity")
+    parent_path=state.install.path/"w" if layout==SHORT_LAYOUT else state.work.path
+    workspace=parent_path/ref
+    guard=getattr(zucker_engine,"check_workspace_path_budget",None)
+    auxiliary=getattr(zucker_engine,"check_windows_path_budget",None)
+    if layout==LEGACY_LAYOUT:
+        require(not os.path.lexists(state.install.path/LAYOUT_FENCE),"short layout requires managed invocation")
+    if layout==SHORT_LAYOUT:
+        require(callable(guard) and callable(auxiliary),"short workspace requires compatible Engine")
+    if callable(guard):
+        guard(workspace)
+    if callable(auxiliary):
+        for folder in (state.attempts.path,state.reservations.path):
+            auxiliary(folder/(ref+".engine-started"))
+            auxiliary(folder/("state-"+"0"*32+".partial"))
+        for filename in (location_id+".mp4",ref+"."+"0"*16+".partial",ref+".confirmed."+"0"*16+".tmp"):
+            auxiliary(publication.root.path/filename)
+        for binding in registry.bindings.values():
+            auxiliary(binding.root.path/binding.filename)
+    if layout==SHORT_LAYOUT:
+        # Fence is durable before first short allocation. A managed older slot
+        # must refuse this state; old binaries invoked directly cannot know it.
+        write(state.install,LAYOUT_FENCE,{"layout":SHORT_LAYOUT})
+    parent=layout_parent(state,layout,create=True)
+    if layout==SHORT_LAYOUT:
+        require(not os.path.lexists(workspace),"attempt workspace already exists")
+    return parent,workspace
 
 
 def same_running(record,status):
@@ -222,12 +315,13 @@ def recover(client,state,record):
     intent=pub.read_intent(ref["id"])
     require((intent["scope"],intent["request_id"],intent["envelope_sha256"])==
             (env["scope"],record["request_id"],record["envelope_sha256"]),"intent mismatch")
-    workspace=state.work.path/ref["id"]
+    workspace=workspace_path(state,ref["id"],allow_cleaned=True)
     reservation=read(state.reservations,ref["id"]+".json")
     require(within_budget(state,ref["id"],reservation["bytes"]),"insufficient recovery headroom")
     status=client.status(ref)
     require(status["ref"]==ref and status["request_id"]==record["request_id"],"status identity mismatch")
     if status["state"]=="running":
+        require(workspace.is_dir(),"running attempt workspace missing")
         require(same_running(record,status),"assignment changed")
         pub._candidate(workspace,intent["manifest"]["candidate"])
         lease=Lease(client,record)
@@ -299,7 +393,7 @@ def reserve(state,record,budget):
             require((reservations.path==state.reservations.path and file.stem==ref)
                     or (reservations.path/(file.stem+".released")).exists(),
                     "previous reservation unresolved")
-    require(shutil.disk_usage(state.work.path).free>=budget,"insufficient free disk")
+    require(shutil.disk_usage(state.install.path).free>=budget,"insufficient free disk")
     write(state.reservations,ref+".json",{"ref":record["ref"],"bytes":budget})
 
 
@@ -326,11 +420,23 @@ def budget_for(envelope):
     return staged+scratch+FREE_FLOOR
 
 
-def within_budget(state,ref,budget):
-    # Runs on heartbeat thread, never the encoder supervisor callback.
-    if shutil.disk_usage(state.work.path).free<FREE_FLOOR:
+def within_budget(state,ref,budget,*,pending=None):
+    # Before the exclusive-create callback, never inspect a foreign workspace.
+    # After .staged, verify identity and journal on every scan, including recovery.
+    if shutil.disk_usage(state.install.path).free<FREE_FLOOR:
         return False
-    path=state.work.path/ref
+    try:
+        path=workspace_path(state,ref,allow_cleaned=True)
+    except FileNotFoundError:
+        if pending is None:
+            return False
+        # The staging thread may be between exclusive mkdir and durable record.
+        # No scanning/authority until the callback has persisted the identity.
+        return not os.path.lexists(state.attempts.path/(ref+".staged"))
+    except (LocalError,ValueError,KeyError,TypeError,OSError):
+        return False
+    if pending is not None and path!=pending:
+        return False
     if not path.exists():
         return True
     total=0
@@ -344,7 +450,7 @@ def within_budget(state,ref,budget):
                 info=(Path(parent)/entry).lstat()
             except FileNotFoundError:
                 continue # concurrent engine temp rename
-            if getattr(info,"st_file_attributes",0)&0x400:
+            if stat.S_ISLNK(info.st_mode) or getattr(info,"st_file_attributes",0)&0x400:
                 return False
             if stat.S_ISREG(info.st_mode):
                 total+=info.st_size
@@ -367,7 +473,7 @@ class Watch:
                 try:
                     if not self.check_resources():
                         self.lease.denied=True
-                except OSError:
+                except (OSError,LocalError,ValueError,KeyError,TypeError):
                     self.lease.denied=True
                 if self.should_stop():
                     return
@@ -405,7 +511,7 @@ def no_engine(state,ref):
         phase=read(state.attempts,ref+".pre-engine")
     except FileNotFoundError:
         return False
-    return phase=={"attempt":ref} and not (state.attempts.path/(ref+".engine-started")).exists()
+    return phase in ({"attempt":ref},{"attempt":ref,"layout":SHORT_LAYOUT}) and not (state.attempts.path/(ref+".engine-started")).exists()
 
 
 def confirmed_stop(state,ref):
@@ -414,7 +520,7 @@ def confirmed_stop(state,ref):
     except FileNotFoundError:
         return False
     return stopped in ({"reason":"engine-drained"},{"reason":"before-engine"},
-                       {"reason":"engine-timeout-drained"})
+                       {"reason":"engine-timeout-drained"},{"reason":"engine-failed-drained"})
 
 
 def safe_outcome(state,record):
@@ -479,10 +585,7 @@ def resolve_pre_engine(state,record):
 
 
 def staged_identity(state,ref):
-    row=read(state.attempts,ref+".staged")
-    workspace=private(state.work.path/ref)
-    require(list(workspace.identity)==row["identity"],"attempt workspace changed")
-    return workspace
+    return private(workspace_path(state,ref))
 
 
 def clean_workspace(state,record):
@@ -493,10 +596,9 @@ def clean_workspace(state,record):
     ref=record["ref"]["id"]
     require((state.attempts.path/(ref+".verified")).exists() or
             no_engine(state,ref) or confirmed_stop(state,ref),"local process outcome unknown")
-    row=read(state.attempts,ref+".staged")
-    path=state.work.path/ref
+    row,parent=staged_record(state,ref)
+    path=workspace_path(state,ref,allow_cleaned=True)
     if not path.exists():
-        require((state.attempts.path/(ref+".cleanup")).exists(),"workspace disappeared")
         return
     root=staged_identity(state,ref)
     write(state.attempts,ref+".cleanup",row)
@@ -510,7 +612,7 @@ def clean_workspace(state,record):
         shutil.rmtree(root.path)
     else:
         require(shutil.rmtree.avoids_symlink_attacks,"safe cleanup unavailable")
-        with state.work.open() as fd:
+        with parent.open() as fd:
             shutil.rmtree(ref,dir_fd=fd)
             sync_dir(fd)
 
@@ -547,6 +649,7 @@ def finish(state,client,record):
 def record_verified(state,record,spec,location_id,candidate):
     """Only called after the Engine has verified all bytes and returned."""
     ref=record["ref"]["id"]
+    require(spec.workspace==workspace_path(state,ref),"candidate workspace mismatch")
     engine=spec.workspace/"engine"
     if os.name=="nt":
         from native_fs import own_new
@@ -574,23 +677,33 @@ def execute_new(client,state,record,execute):
     require(not parked(state,ref) and not (state.attempts.path/(ref+".started")).exists(),
             "attempt already started or retired")
     registry=state.registry(env["sources"])
-    state.publication(env["max_candidate_bytes"])
+    publication=state.publication(env["max_candidate_bytes"])
+    location_id=str(uuid4())
+    parent,workspace=preflight_workspace(state,record,registry,publication,location_id)
     lease=Lease(client,record)
     require(lease.refresh(),"no current authorization")
     budget=budget_for(env)
-    write(state.attempts,ref+".pre-engine",{"attempt":ref})
+    phase={"attempt":ref}
+    if state.workspace_layout==SHORT_LAYOUT:
+        phase["layout"]=SHORT_LAYOUT
+    write(state.attempts,ref+".pre-engine",phase)
     reserve(state,record,budget)
-    location_id=str(uuid4())
     write(state.attempts,ref+".started",{"ref":record["ref"],"location_id":location_id})
     context=tuple(state.scope[k] for k in ("environment","owner","project","device"))
     # Check free headroom at each heartbeat as an additional fail-closed guard;
     # never promise a physical reservation or prevent unrelated apps writing.
     try:
-        with Watch(lease,check_resources=lambda:within_budget(state,ref,budget)) as watch:
-            def created(workspace):
-                write(state.attempts,ref+".staged",{"identity":list(workspace.identity)})
+        with Watch(lease,check_resources=lambda:within_budget(state,ref,budget,pending=workspace)) as watch:
+            def created(created_root):
+                require(created_root.path==workspace and created_root.identity[0]==parent.identity[0],
+                        "unexpected staged workspace")
+                row={"identity":list(created_root.identity)}
+                if state.workspace_layout==SHORT_LAYOUT:
+                    row.update(layout=SHORT_LAYOUT,ref=record["ref"],scope=env["scope"],
+                               request_id=record["request_id"],envelope_sha256=record["envelope_sha256"])
+                write(state.attempts,ref+".staged",row)
             spec,_=registry.stage(context,env["sources"],env["snapshot"],env["snapshot_sha256"],
-                                  env["scope"],state.work.path,on_created=created)
+                                  env["scope"],parent.path,on_created=created)
             if watch.should_stop() or not within_budget(state,ref,budget):
                 raise LocalError("authorization lost before execution")
             # Durable boundary immediately before adapter invocation. A crash
@@ -604,7 +717,10 @@ def execute_new(client,state,record,execute):
                 # WORK-004. Never infer drainage from TimeoutExpired or text.
                 timeout_drained=getattr(zucker_engine,"EngineTimeoutDrained",())
                 stopped=getattr(zucker_engine,"EngineStopped",())
-                if isinstance(exc,timeout_drained):
+                failed_drained=getattr(zucker_engine,"EngineFailedDrained",())
+                if isinstance(exc,failed_drained):
+                    write(state.attempts,ref+".stopped",{"reason":"engine-failed-drained"})
+                elif isinstance(exc,timeout_drained):
                     write(state.attempts,ref+".stopped",{"reason":"engine-timeout-drained"})
                 elif isinstance(exc,stopped):
                     write(state.attempts,ref+".stopped",{"reason":"engine-drained"})
@@ -626,6 +742,8 @@ def run_once(client,state,execute):
         if (state.reservations.path/(ref+".released")).exists():
             continue
         if parked(state,ref):
+            require(not (state.attempts.path/(ref+".fixture-retirement")).exists(),
+                    "fixture retirement requires explicit maintenance continuation")
             retire_local(state,ref,consent=True)
             continue
         if no_engine(state,ref) and (state.reservations.path/(ref+".json")).exists():
@@ -670,6 +788,7 @@ def main():
     parser.add_argument("--host")
     parser.add_argument("--port",type=int)
     parser.add_argument("--remote-lab",action="store_true")
+    parser.add_argument("--short-workspace",action="store_true",help="managed compatible slot only")
     sub=parser.add_subparsers(dest="command",required=True)
     select=sub.add_parser("select")
     select.add_argument("source",type=Path)
@@ -704,7 +823,7 @@ def main():
     require(all(v is not None for v in (args.credential_dir,args.ca,args.host,args.port)),"channel configuration required")
     credential=private(args.credential_dir)
     scope=load_scope(credential.path,credential.path/"device.crt")
-    state=State(args.state,scope)
+    state=State(args.state,scope,workspace_layout=SHORT_LAYOUT if args.short_workspace else LEGACY_LAYOUT)
     if args.command=="select":
         require(sys.stdin.isatty(),"interactive consent required")
         require(input("¿Autorizar este original para el proyecto vinculado? [s/N] ").strip().lower()=="s",
@@ -775,7 +894,13 @@ if __name__=="__main__":
         from montara_core.adapters import zucker_engine
         timeout_drained=getattr(zucker_engine,"EngineTimeoutDrained",())
         uncertain=getattr(zucker_engine,"EngineStopUnconfirmed",())
-        if isinstance(exc,timeout_drained):
+        failed_drained=getattr(zucker_engine,"EngineFailedDrained",())
+        path_budget=getattr(zucker_engine,"EnginePathBudgetError",())
+        if isinstance(exc,failed_drained):
+            print("Fallo de Engine con parada confirmada. Resolver el intento en Core antes de reconciliar.",file=sys.stderr)
+        elif isinstance(exc,path_budget):
+            print("Presupuesto de rutas Windows excedido; revisar raíz privada. No repetir automáticamente.",file=sys.stderr)
+        elif isinstance(exc,timeout_drained):
             print("Tiempo de ejecución agotado; parada confirmada. Resolver el intento en Core antes de reconciliar.",file=sys.stderr)
         elif isinstance(exc,uncertain):
             print("Parada no confirmada; conservar reserva y workspace. No repetir ejecución.",file=sys.stderr)
