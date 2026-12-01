@@ -1,6 +1,6 @@
 # H3.8 incremental — laboratorio FER (NO ejecutar sin autorización específica)
 
-BRAIN #62, ADR #415 y WORK-004. Receta separada; no integra ni modifica PR41 original, no parche in-place ni distribución. Candidato runtime PR45 8116fbab2e24e3b9f7ff7649fb7a22d47cb98405/tree d32d60cdf1d5838502e053c573b8b0e82e46412b (pin de preparación, no ejecutar/construir antes de CI/merge y aceptación Alfred). No repetir gate conjunto 46716937664 ni AV. Donantes fixture PR44 exactos salvo extensión explícita admit-continuation de Compi. No equipo FER durante preparación.
+BRAIN #62, ADR #415 y WORK-004. Receta separada; no integra ni modifica PR41 original, no parche in-place ni distribución. Runtime MAIN integrado bad138dd5dce19999530a14908dfab5ccd36b70d/tree 59d8f6f08aea880f3834a5e993da08344d9bcfdd, CI46730004282 PASS, autorizado gate de runner por Alfred7323515232. No ejecutar en FER. No repetir gate conjunto 46716937664 ni AV. Donantes fixture PR44 exactos salvo extensión explícita admit-continuation de Compi. No equipo FER durante preparación.
 
 ## Una intervención futura, tres modos
 
