@@ -106,7 +106,7 @@ def clean_env():
     for k in tuple(env):
         if k.startswith(("PYTHON","PIP_","GIT_CONFIG","GIT_DIR","GIT_WORK_TREE")):
             env.pop(k)
-    env.update(PIP_CONFIG_FILE=os.devnull,PIP_DISABLE_PIP_VERSION_CHECK="1",PIP_NO_INDEX="1",
+    env.update(PYTHONDONTWRITEBYTECODE="1",PIP_CONFIG_FILE=os.devnull,PIP_DISABLE_PIP_VERSION_CHECK="1",PIP_NO_INDEX="1",
                GIT_CONFIG_NOSYSTEM="1",GIT_CONFIG_GLOBAL=os.devnull,GIT_OPTIONAL_LOCKS="0",
                GIT_CONFIG_COUNT="1",GIT_CONFIG_KEY_0="core.autocrlf",GIT_CONFIG_VALUE_0="false")
     return env
@@ -333,7 +333,8 @@ def install(a):
         require(sha(release/n)==v["sha256"],"extracted digest mismatch")
     # Final path from the start. Never relocate a venv.
     phase("install_venv")
-    venv.EnvBuilder(with_pip=True,symlinks=False).create(release/"venv")
+    # ensurepip and wheel backend children must never write bytecode into the shared base.
+    command([Path(sys._base_executable).resolve(),"-I","-B","-m","venv","--copies",release/"venv"])
     py=python_at(release)
     actual=command([py,"-I","-B","-c","import sys;from pathlib import Path;print(Path(sys._base_executable).resolve())"])
     require(Path(actual)==Path(sys._base_executable).resolve(),"slot venv base mismatch")
