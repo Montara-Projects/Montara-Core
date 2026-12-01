@@ -10,6 +10,7 @@ param(
 )
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
+if($MyInvocation.InvocationName -eq '.'){throw 'Launch in a separate PowerShell process; do not dot-source'}
 function Need($ok,[string]$why){if(!$ok){throw $why}}
 function Hash([string]$p){(Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash.ToLowerInvariant()}
 function Plain([string]$p){
@@ -47,7 +48,7 @@ function New-Private([string]$p){
 }
 function Download([string]$uri,[string]$p,[long]$limit,[string]$expected,[long]$size=0){
  Need (!(Test-Path -LiteralPath $p)) 'exclusive download required'
- & $curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 240 --max-filesize $limit --output $p $uri
+ & $curl --disable --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 240 --max-filesize $limit --output $p $uri
  Need ($LASTEXITCODE -eq 0) 'provider download failed'
  $n=(Get-Item -LiteralPath $p).Length
  Need ($n -gt 0 -and $n -le $limit -and ($size -eq 0 -or $n -eq $size) -and (Hash $p) -eq $expected) 'provider archive identity'
@@ -131,8 +132,9 @@ Need ((Hash $copy) -eq '45eef0942b43380f7d5ba250ddbe9aa01b9aa72671ceb86b53584f05
 # Child process only. Caller launches a separate PowerShell, not dot-sourced.
 foreach($v in @(Get-ChildItem Env: | Where-Object {$_.Name -match '^(PYTHON|PIP_|GIT_)'})){Remove-Item ("Env:"+$v.Name)}
 $env:PATH=(Split-Path -Parent $git)+';'+(Join-Path $root 'runtime')+';'+(Join-Path $env:SystemRoot 'System32')+';'+$env:SystemRoot
-foreach($n in @('home','tmp','checkouts')){New-Private (Join-Path $root $n)}
+foreach($n in @('home','tmp','checkouts','localdata','appdata')){New-Private (Join-Path $root $n)}
 $env:HOME=Join-Path $root 'home';$env:USERPROFILE=$env:HOME;$env:TEMP=Join-Path $root 'tmp';$env:TMP=$env:TEMP
+$env:LOCALAPPDATA=Join-Path $root 'localdata';$env:APPDATA=Join-Path $root 'appdata'
 $env:GIT_CONFIG_NOSYSTEM='1';$env:GIT_CONFIG_GLOBAL='NUL';$env:GIT_TERMINAL_PROMPT='0';$env:GIT_OPTIONAL_LOCKS='0'
 $env:GIT_CONFIG_COUNT='1';$env:GIT_CONFIG_KEY_0='core.autocrlf';$env:GIT_CONFIG_VALUE_0='false'
 $env:PIP_CONFIG_FILE='NUL';$env:PIP_DISABLE_PIP_VERSION_CHECK='1';$env:PYTHONDONTWRITEBYTECODE='1'
