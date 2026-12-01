@@ -1,0 +1,66 @@
+name: H3.9b experimental issuer focal (no Core or AV)
+on:
+  push:
+    branches: [efrain-003/h39b-issuer-lab]
+    paths:
+      - 'experiments/remote_h39_credentials/activate.json'
+permissions:
+  contents: read
+jobs:
+  issuer:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Verify authorized exact delta
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python -I -B - <<'PY'
+          import json,subprocess
+          from pathlib import Path
+          p="experiments/remote_h39_credentials/activate.json"
+          a=json.loads(Path(p).read_text())
+          assert a["base"]=="0116437989bb0f7f31b2d698cfec3fda93dbef06"
+          assert a["authorization"]=="https://github.com/Montara-Projects/MONTARA-BRAIN/issues/66#issuecomment-7329802054"
+          assert a["scope"]=="issuer-focal-only"
+          assert set(subprocess.check_output(["git","diff","--name-only",a["base"],"HEAD"],text=True).splitlines())==set(a["files"])|{p}
+          for path,blob in a["files"].items():
+              assert path.startswith("experiments/remote_h39_credentials/") or path==".github/workflows/h39b-issuer-focal.yml"
+              assert subprocess.check_output(["git","hash-object","--no-filters","--",path],text=True).strip()==blob
+          print("H39B_EXACT_SCOPE=PASS")
+          PY
+          git rev-parse HEAD
+          git rev-parse 'HEAD^{tree}'
+      - name: Reuse accredited cryptography dependency
+        run: python -m pip install --disable-pip-version-check 'cryptography==50.0.2'
+      - name: Run issuer focal in isolated loopback namespace
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test "${GITHUB_ACTIONS:-}" = true
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          test "$RUNNER_OS" = Linux
+          ns="h39b-issuer-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          owned=0
+          cleanup(){ if [ "$owned" = 1 ]; then sudo -n ip netns del "$ns"; fi; }
+          trap cleanup EXIT
+          sudo -n ip netns add "$ns"
+          owned=1
+          sudo -n ip -n "$ns" link set lo up
+          test "$(sudo -n ip -n "$ns" -o link show | wc -l)" = 1
+          test -z "$(sudo -n ip -n "$ns" route show default)"
+          test -z "$(sudo -n ip -n "$ns" -6 route show default)"
+          echo 'H39B_NETWORK=PASS; NAMESPACE_LOOPBACK_ONLY; NO_DEFAULT_ROUTE'
+          py="$(command -v python)"
+          sudo -n ip netns exec "$ns" runuser -u "$(id -un)" -- env PATH="$PATH" GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted RUNNER_OS=Linux "$py" -I -B -c 'import runpy,sys; from pathlib import Path; p=Path(sys.argv[1]).resolve(); sys.path.insert(0,str(p.parent)); runpy.run_path(str(p),run_name="__main__")' "$GITHUB_WORKSPACE/experiments/remote_h39_credentials/focal.py"
+          cleanup
+          owned=0
+          echo 'H39B_NAMESPACE_TEARDOWN=PASS'
+      # No artifact upload, cache, real credentials or server operations.
