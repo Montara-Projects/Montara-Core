@@ -22,6 +22,10 @@ class ChannelService:
         self._pairing=pairing
         self._lifecycle=lifecycle
 
+    @property
+    def lifecycle_enabled(self):
+        return self._lifecycle
+
     @staticmethod
     def _expiry(expires_at, consent):
         now=int(time.time())
