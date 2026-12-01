@@ -4,6 +4,7 @@ on:
     branches: [eugenia-002/h38-path-probe]
     paths:
       - '.github/workflows/h38-path-probe.yml'
+      - 'release/diagnostics/h38-path-probe.py'
 permissions:
   contents: read
 jobs:

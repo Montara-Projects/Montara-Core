@@ -8,13 +8,19 @@ import os
 from pathlib import Path
 import platform
 import sys
+import subprocess
 import tempfile
 from typing import Any
 import winreg
 
 assert sys.platform == "win32" and sys.version_info[:3] == (3, 12, 10)
 assert os.environ.get("GITHUB_ACTIONS") == "true"
-source = Path(sys.argv[1]).read_bytes()
+# Read the exact Git object, independently of Windows checkout line endings.
+engine = Path(sys.argv[1]).resolve().parent.parent
+assert subprocess.check_output(["git", "-C", str(engine), "rev-parse", "HEAD"], text=True).strip() == "9af275b18535005e36bd289a68ceb4a1d2f6c506"
+object_id = subprocess.check_output(["git", "-C", str(engine), "rev-parse", "HEAD:core/project.py"], text=True).strip()
+assert object_id == "b656aa22e6e94c93227c2dfc559efe1a4422fc2e"
+source = subprocess.check_output(["git", "-C", str(engine), "cat-file", "blob", object_id])
 blob = hashlib.sha1(b"blob " + str(len(source)).encode() + b"\0" + source).hexdigest()
 assert blob == "b656aa22e6e94c93227c2dfc559efe1a4422fc2e", blob
 node = next(n for n in ast.parse(source).body
