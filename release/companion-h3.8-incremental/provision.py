@@ -96,6 +96,7 @@ def install(root,u,recipe,rev,tree,old,old_slot,old_py,native,wheels,tools,initi
     need(sys.stdin.isatty(),"interactive update required")
     print("INCREMENTAL_BUDGET_JSON="+json.dumps(initial,sort_keys=True),flush=True)
     need(initial["admissible"] and input("¿Autorizar la actualización incremental con este presupuesto, sin borrar ni renderizar? [s/N] ").strip().lower()=="s","update refused")
+    need(shutil.disk_usage(root).free>=initial["peak_budget_bytes"]+FLOOR,"free space changed after consent")
     # Exclusive durable start marker; preserve partial state, no automatic retry.
     marker=u/"build-started.json"
     need(not any(os.path.lexists(u/n) for n in ("build-started.json","candidate.json","candidate.pending.json","src","build","build-venv","companion.zip")),"existing update; preserve, no retry")
@@ -180,6 +181,7 @@ def main():
     if mode=="plan":
         print(sel.fixture(root,"inspect"),flush=True)
         print("INCREMENTAL_BUDGET_JSON="+json.dumps(initial,sort_keys=True),flush=True)
+        need(initial["admissible"],"insufficient space before recovery")
         return
     install(root,u,recipe,rev,tree,old,old_slot,old_py,native,wheels,tools,initial)
 
