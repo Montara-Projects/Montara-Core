@@ -1,0 +1,13 @@
+{
+  "core": "8acd735d5699cdbfa1917437bb158bbec8bae2f5",
+  "compi": "https://github.com/Montara-Projects/MONTARA-BRAIN/issues/61#issuecomment-7296480114",
+  "alfred": "https://github.com/Montara-Projects/MONTARA-BRAIN/issues/61#issuecomment-7296573582",
+  "custody": "scratch-only-recipe-and-metadata",
+  "files": {
+    "package.py": "c029248f1c812b66f264304187b5fef052df4ca4",
+    "launch.py": "354fff3eb23ac1c1d14d2911d05993316ba9116f",
+    "prepare-successor.ps1": "18492d6c1d1f3cdda9023bccb43926c18556e478",
+    "successor.py": "c9a0db4f0f986b7acf205f859ae18b28d9fb0496",
+    "test_installed_lifecycle.py": "aebd886c7b87e4be3a1711080e71392719af1a71"
+  }
+}
