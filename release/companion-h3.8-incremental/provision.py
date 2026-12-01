@@ -130,6 +130,9 @@ def install(root,u,recipe,rev,tree,old,old_slot,old_py,native,wheels,tools,initi
         build_run="FER-H38-INCREMENTAL-"+rev[:12],historical_manifest=root/"historical-manifest.json",
         renderer=root/"checkouts/renderer",engine=root/"checkouts/engine")
     pkg.build(a)
+    # This file was created exclusively by this build; establish owner/DACL
+    # before any installed candidate can reference it.
+    native.own_new(archive)
     a.archive=archive;a.sha256=sha(archive);a.root=root/"slots"
     need(a.sha256!=sel.OLD and not os.path.lexists(a.root/a.sha256),"new slot identity");checkpoint()
     pkg.install(a)
@@ -160,7 +163,15 @@ def install(root,u,recipe,rev,tree,old,old_slot,old_py,native,wheels,tools,initi
         "installed_seal_sha256":sha(slot/"installed.json"),"slot_relative_path":"slots/"+a.sha256}
     # All newly generated files retained. No cleanup authorization.
     durable(u/"candidate.pending.json",pkg.encoded(record),native)
+    # Fail before admitting a candidate if any object required by the
+    # installed selector lacks private custody. Never normalize old objects.
+    for label,path in (("root",root),("update",u),("recipe",recipe),("source",source),
+        ("state",root/"state"),("experiment",root/"experiment"),("archive",archive),
+        ("manifest",u/"manifest.json"),("pending_record",u/"candidate.pending.json")):
+        try:native.verify_private(path)
+        except OSError as exc:raise RuntimeError("private admission custody: "+label) from exc
     os.rename(u/"candidate.pending.json",u/"candidate.json")
+    native.verify_private(u/"candidate.json")
     print("INCREMENTAL_INSTALLED_PREFLIGHT=PASS; AV_RENDERS=0",flush=True)
     print("INCREMENTAL_CANDIDATE_JSON="+json.dumps(record,sort_keys=True),flush=True)
     print("INCREMENTAL_SPACE_JSON="+json.dumps({"before_free_bytes":free_start,"after_free_bytes":shutil.disk_usage(root).free,
