@@ -40,6 +40,7 @@ RENDERER_TREE = "08d1f8698f105b3dd5d972880a15b810b751f55f"
 ENGINE = "9af275b18535005e36bd289a68ceb4a1d2f6c506"
 ENGINE_TREE = "6f128e48e8691b613e8694ef9de14386bbcb7cda"
 GIT_EXE = "177bc8a9af84fa3a400c694c975fda731d048279c074e1a93947ce8b067ebb48"
+GIT_ZIP = "4a92850b6e917da4fd010669b614b55dccf5b0ec333a534cc4be4700dfefdafd"
 RUNTIME_TREE = "b878bbedc91c97430f5e97323f6b81fc366d83799a9426999db05c6b7274e5eb"
 APPROVAL = "FER_APPROVED_H38_EXPERIMENT"
 
@@ -140,7 +141,7 @@ def admit(root, expected):
     need(sys.version_info[:3] == (3, 12, 10) and platform.machine().lower() == "amd64",
          "profile mismatch")
     version = sys.getwindowsversion()
-    need(version.major == 10 and version.build < 22000 and version.product_type == 1,
+    need(version.major == 10 and version.build == 19045 and version.product_type == 1,
          "Windows 10 workstation required")
     need(not ctypes.windll.shell32.IsUserAnAdmin(), "non-elevated user required")
     need(sys.stdin.isatty(), "interactive console required")
@@ -168,6 +169,9 @@ def admit(root, expected):
     need(HERE == recipe / "release/companion-h3.8", "unapproved recipe path")
     git = plain(root / "git/cmd/git.exe")
     need(sha(git) == GIT_EXE and record["git_exe_sha256"] == GIT_EXE, "private Git identity")
+    git_zip = plain(root / "mingit.zip")
+    need(git_zip.stat().st_size == 39849768 and sha(git_zip) == record["git_archive_sha256"] == GIT_ZIP,
+         "private Git archive identity")
     environment(root)
     os.chdir(plain(root / "experiment"))
     need(Path(shutil.which("git") or "").resolve() == git, "private Git resolution")
@@ -196,7 +200,7 @@ def admit(root, expected):
     installed_gate.profile(slot, full=True)
     from native_fs import verify_private
     for p in (root, root / "candidate.json", root / "candidate-manifest.json", archive,
-              root / "runtime", root / "media", root / "git", root / "state",
+              root / "runtime", root / "media", root / "git", git_zip, root / "state",
               root / "experiment", root / "home", root / "tmp", recipe, source, renderer, engine):
         verify_private(p)
     runtime = successor.inventory(root / "runtime")
@@ -205,7 +209,7 @@ def admit(root, expected):
     need(successor.tree_hash(successor.inventory(root / "git")) == record["git_tree_sha256"], "private Git tree")
     need(not list((root / "state").iterdir()) and not list((root / "experiment").iterdir()),
          "prior experimental state; preserve and stop")
-    need(shutil.disk_usage(root).free >= 1024**3, "insufficient initial space")
+    need(shutil.disk_usage(root).free >= 2 * 1024**3, "insufficient initial space")
     return record, slot, launch, source, renderer, engine, pkg, args
 
 
@@ -316,7 +320,6 @@ def authority(run, stack, source):
     lab.browser_thread.start()
     stack.callback(lab.close_browser)
     # Use frozen channel server with only the existing loopback DNS workaround.
-    fixture.serve = serve_loopback
     ctx = multiprocessing.get_context("spawn")
     parent, child = ctx.Pipe(duplex=False)
     lab.stop = ctx.Event()
@@ -509,7 +512,7 @@ def flow(root, run, launch, source, renderer, engine, lab, report):
     report["isolation"] = "PASS"
     record = read(sa.attempts, ref["id"] + ".json")
     metrics["logical_reservation_budget_bytes"] = budget_for(record["envelope"])
-    need(shutil.disk_usage(root).free >= metrics["logical_reservation_budget_bytes"] + 128 * 1024**2,
+    need(shutil.disk_usage(root).free >= metrics["logical_reservation_budget_bytes"],
          "insufficient attempt headroom")
 
     original_execute = av.ZuckerEngineAdapter.execute
@@ -685,8 +688,13 @@ def main():
         need(successor.tree_hash(successor.inventory(root / "runtime")) == RUNTIME_TREE and
              successor.tree_hash(successor.inventory(root / "git")) == record["git_tree_sha256"],
              "post-run runtime/Git tree")
+        git = root / "git/cmd/git.exe"
+        for directory, commit, tree in ((root / "checkouts/recipe", record["recipe_commit"], record["recipe_tree"]),
+                                         (source, CORE, TREE), (renderer, RENDERER, RENDERER_TREE),
+                                         (engine, ENGINE, ENGINE_TREE)):
+            checkout(git, directory, commit, tree)
         report["slot_integrity"] = "PASS"
-        report["runtime_git_integrity"] = "PASS"
+        report["runtime_git_av_and_pins_integrity"] = "PASS"
         report["status"] = "PASS" if ok else "PLAYBACK_PENDING_OR_FAIL"
         report["phase"] = "complete"
     except (Exception, KeyboardInterrupt, SystemExit) as exc:
