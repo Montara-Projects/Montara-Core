@@ -1,0 +1,20 @@
+{
+  "scope": "syntax and focal plan logic only",
+  "runtime": "8116fbab2e24e3b9f7ff7649fb7a22d47cb98405",
+  "files": {
+    "release/companion-h3.8-incremental/CONTINUACION.md": "f1cab985c68662f2c542ce7e796a09a5f2114171",
+    "release/companion-h3.8-incremental/README.md": "3207dfa1244310dd281678cbb4a4553a27387afc",
+    "release/companion-h3.8-incremental/continue_experiment.py": "dcf4a7524fb199e2c203b5fcd6f87d88a8a22113",
+    "release/companion-h3.8-incremental/launch.py": "354fff3eb23ac1c1d14d2911d05993316ba9116f",
+    "release/companion-h3.8-incremental/package.py": "e7bea85a5538e57ce2c5bbd4493821eebe6b5146",
+    "release/companion-h3.8-incremental/provision.py": "1a4db9e3b524b84985039e6f5f44fea909a22232",
+    "release/companion-h3.8-incremental/selector.py": "6c8aab2ee5333ec84b0b17aecd1631e9240d71b6",
+    "release/companion-h3.8-incremental/test_continuation.py": "b8a22bdc7f4f8169af1d090d16be9abf7efd3d24",
+    "release/companion-h3.8-incremental/test_incremental_plan.py": "bc7254aac945c92ae91b9a066d1b1f7661138bfe",
+    "release/companion-h3.8-incremental/update.ps1": "6e23648efa75523211dfb3b41449b114c07f9f81",
+    "release/companion-h3.8-incremental/wheel-lock.json": "22cedda3c41e3b7094a5c00a84b9acc65844d652",
+    "release/companion-h3.8/RECUPERACION-FER.md": "edeccd444b28adebdd9b9b6ada2137af3008700d",
+    "release/companion-h3.8/recover_fixture.py": "c0fc1419d7be039bc03a3df0ddf4774fc82d8080",
+    "release/companion-h3.8/test_recover_fixture.py": "481227f8f1dd4f4847fab221a36c54bf57b50cd0"
+  }
+}
