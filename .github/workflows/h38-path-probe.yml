@@ -1,0 +1,30 @@
+name: H3.8 focal Windows path diagnosis (no render)
+on:
+  push:
+    branches: [eugenia-002/h38-path-probe]
+    paths:
+      - '.github/workflows/h38-path-probe.yml'
+permissions:
+  contents: read
+jobs:
+  path-probe:
+    runs-on: windows-2022
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: amehcgracia-byte/zucker_videos
+          ref: 9af275b18535005e36bd289a68ceb4a1d2f6c506
+          path: pinned-engine
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12.10'
+          architecture: x64
+      - name: Pinned atomic JSON and legacy path boundary (scratch only)
+        shell: pwsh
+        run: |
+          python -I -B release/diagnostics/h38-path-probe.py pinned-engine/core/project.py
