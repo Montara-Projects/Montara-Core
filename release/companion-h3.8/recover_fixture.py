@@ -20,6 +20,7 @@ import sys
 import time
 from types import SimpleNamespace
 from urllib.parse import urlsplit
+from uuid import uuid4
 import xml.etree.ElementTree as ET
 
 CANDIDATE = "2efb70c7368ebf6b5df29a4f3a85c7e11731b3fa8f5461d24927239bf3abb1a4"
@@ -36,6 +37,8 @@ COMPLETE = "recovery-complete.json"
 OUTCOME = "fixture-boot-drained-v1"
 LIMIT = 128 * 1024**2
 APPROVAL = "FER_APPROVED_H38_FIXTURE_RETIREMENT"
+CONTINUATION = "continuation-v1.json"
+CONTINUATION_APPROVAL = "FER_APPROVED_H38_CONTINUATION"
 
 
 def need(ok, message):
@@ -518,14 +521,66 @@ def inspect_fixture(root):
     return state,run,db_path,a,b,record,fingerprints,evidence
 
 
+def continuation_handoff(root, state, run, db, record, evidence, complete, next_candidate, next_recipe, *, consent):
+    """Called ONLY under the original installation lock after verify_complete.
+
+    The new selector independently verifies the installed successor. This
+    historical process binds its exact immutable candidate record to the
+    already verified retirement and consumes the one-shot continuation.
+    No new DB, scope, process or media is created here.
+    """
+    from lifecycle import read, write, private, binding_id
+    need(consent is True and re.fullmatch(r"[a-f0-9]{64}",next_candidate or "") and
+         next_candidate!=CANDIDATE and re.fullmatch(r"[a-f0-9]{40}",next_recipe or "") and
+         next_recipe!=RECIPE,"exact successor and consent required")
+    install=state.install
+    need(not os.path.lexists(install.path/CONTINUATION),"continuation already consumed")
+    candidate_path=root/"updates"/next_recipe/"candidate.json"
+    successor=read_json(candidate_path)
+    recovery={"fence_sha256":sha_plain(install.path/FENCE),"plan_sha256":sha_plain(run.path/PLAN),
+              "complete_sha256":sha_plain(run.path/COMPLETE)}
+    need(successor["format"]==1 and successor["scope"]=="FER-synthetic-laboratory-incremental" and
+         successor["old_candidate_sha256"]==CANDIDATE and successor["archive_sha256"]==next_candidate and
+         successor["recipe_commit"]==next_recipe and successor["layout"]=="short-v1" and
+         successor["slot_relative_path"]=="slots/"+next_candidate and successor["recovery"]==recovery,
+         "successor retirement binding")
+    # Keep a bounded, private digest inventory of exactly the historical
+    # evidence already admitted, plus the terminal DB and recovery markers.
+    history=dict(evidence)
+    ref=record["ref"]["id"]
+    additional=(db,install.path/FENCE,run.path/PLAN,run.path/COMPLETE,
+                state.attempts.path/(ref+".fixture-retirement"),state.attempts.path/(ref+".parked"),
+                state.reservations.path/(ref+".released"),root/"candidate.json")
+    for path in additional:
+        history[path.relative_to(root).as_posix()]=file_info(path)
+    need(complete==read(run,COMPLETE) and len(history)<=1040 and
+         sum(v["bytes"] for v in history.values())<=2*LIMIT,"historical evidence bound")
+    next_run=uuid4().hex
+    need(not os.path.lexists(root/"experiment"/next_run),"continuation run collision")
+    row={"schema":1,"old_candidate":CANDIDATE,"old_recipe":RECIPE,"old_run":run.path.name,
+         "old_ref":record["ref"],"new_candidate":next_candidate,"new_recipe":next_recipe,
+         "new_run":next_run,"candidate_record_sha256":sha_plain(candidate_path),
+         "recovery":recovery,"history":history,"history_sha256":digest(history),
+         "old_scope_ids":sorted(p.name for p in install.path.iterdir()
+                                if re.fullmatch(r"[a-f0-9]{64}",p.name))}
+    need(len(row["old_scope_ids"])==2,"historical scope count")
+    write(install,CONTINUATION,row)
+    need(read(install,CONTINUATION)==row,"continuation handoff readback")
+    return row
+
+
 def main():
     parser=argparse.ArgumentParser(description="Únicamente retiro del primer fixture sintético FER H3.8")
-    parser.add_argument("action",choices=("inspect","prepare","resolve","verify"))
+    parser.add_argument("action",choices=("inspect","prepare","resolve","verify","admit-continuation"))
     parser.add_argument("--root",type=Path,required=True)
     parser.add_argument("--candidate",required=True)
     parser.add_argument("--approve")
+    parser.add_argument("--next-candidate")
+    parser.add_argument("--next-recipe")
     args=parser.parse_args()
     need(args.candidate==CANDIDATE,"original candidate required")
+    need(args.action=="admit-continuation" or (args.next_candidate is None and args.next_recipe is None),
+         "successor arguments restricted to continuation")
     root=args.root.absolute()
     verify_install(root)
     from lifecycle import private,read,write,installation_lock
@@ -540,14 +595,24 @@ def main():
             print("FIXTURE_INSPECT=PASS; CORE="+view["status"]+"; PREPARED="+str(existing is not None)+
                   "; FENCE="+str(fence is not None)+"; NO_MUTATION")
             return
-        if args.action=="verify":
+        if args.action in ("verify","admit-continuation"):
             need(existing is not None and fence=={"schema":1,"candidate":CANDIDATE,"recipe":RECIPE,
                  "run":run.path.name,"ref":record["ref"],"plan_sha256":digest(existing)},"recovery fence")
             need(existing["candidate"]==CANDIDATE and existing["recipe"]==RECIPE and existing["run"]==run.path.name and
                  existing["ref"]==record["ref"] and existing["request_id"]==record["request_id"] and
                  existing["envelope_sha256"]==record["envelope_sha256"],"prepared identity")
-            verify_complete(state,run,db,a,b,record,fingerprints,existing,evidence)
-            print("FIXTURE_RETIREMENT_VERIFIED=PASS; NO_MUTATION")
+            complete=verify_complete(state,run,db,a,b,record,fingerprints,existing,evidence)
+            if args.action=="verify":
+                print("FIXTURE_RETIREMENT_VERIFIED=PASS; NO_MUTATION")
+                return
+            # Explicit, one-shot consent in the continuation CLI. No operator
+            # supplied boot proof, DB, ref, evidence or authority.
+            need(args.approve==CONTINUATION_APPROVAL and sys.stdin.isatty(),"continuation authority")
+            need(input("¿Autorizar una única continuación del ensayo sintético con el nuevo candidato? [s/N] ").strip().lower()=="s",
+                 "continuation denied")
+            continuation_handoff(root,state,run,db,record,evidence,complete,
+                                 args.next_candidate,args.next_recipe,consent=True)
+            print("FIXTURE_CONTINUATION_ADMITTED=PASS; ONE_SHOT; NO_RENDER")
             return
         need(args.approve==APPROVAL and sys.stdin.isatty(),"explicit human authority")
         need(input("¿Autorizar este mantenimiento exacto del fixture sintético, sin borrar archivos? [s/N] ").strip().lower()=="s",
