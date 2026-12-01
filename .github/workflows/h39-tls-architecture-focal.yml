@@ -1,0 +1,57 @@
+name: H3.9a TLS architecture focal (no AV)
+on:
+  push:
+    branches: ['archi-002/h39a-tls-architecture']
+permissions:
+  contents: read
+jobs:
+  focal:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Base wheel, no optional dependencies
+        shell: bash
+        run: |
+          set -eu
+          git rev-parse HEAD
+          python -m pip wheel --no-deps --wheel-dir "$RUNNER_TEMP/wheels" .
+          python -m venv "$RUNNER_TEMP/tls"
+          "$RUNNER_TEMP/tls/bin/python" -I -m pip install --no-index --no-deps "$RUNNER_TEMP"/wheels/*.whl
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/tls/bin/python" -I -m pip check
+          "$RUNNER_TEMP/tls/bin/python" -I -m unittest discover -s "$GITHUB_WORKSPACE/tests" -p test_architecture.py -v
+          "$RUNNER_TEMP/tls/bin/python" -I - <<'PY'
+          import importlib.util
+          import pathlib
+          import sys
+          import montara_core
+          from montara_core.adapters.tls_certificate import require_service_dns_san
+          from montara_core.bootstrap.remote_channel import _server_context
+          from montara_core.application.ports import StorageError
+          assert pathlib.Path(montara_core.__file__).resolve().is_relative_to(pathlib.Path(sys.prefix).resolve())
+          assert importlib.util.find_spec("cryptography") is None
+          assert "cryptography" not in sys.modules
+          try:
+              _server_context("unused.pem","unused.key","unused-ca.pem","companion.montara.test")
+          except StorageError as exc:
+              assert str(exc) == "OIDC cryptography extra required"
+          else:
+              raise AssertionError("remote context must fail closed without extra")
+          print("INSTALLED_BASE_NO_CRYPTO_FAIL_CLOSED=PASS")
+          PY
+      - name: Installed architecture and leaf SAN seam with existing extra
+        shell: bash
+        run: |
+          set -eu
+          "$RUNNER_TEMP/tls/bin/python" -I -m pip install 'PyJWT[crypto]==2.15.1'
+          "$RUNNER_TEMP/tls/bin/python" -I -m pip check
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/tls/bin/python" -I -m unittest discover -s "$GITHUB_WORKSPACE/tests" -p test_architecture.py -v
+          "$RUNNER_TEMP/tls/bin/python" -I -m unittest discover -s "$GITHUB_WORKSPACE/tests" -p test_remote_tls_certificate.py -v
+          echo H39_TLS_ARCHITECTURE_FOCAL_PASS_RENDER_CALLS=0

@@ -1,0 +1,9 @@
+# H3.9a — corrección focal de frontera criptográfica
+
+Base PR51 5a6765d8babb4b61fac767235c2f5bd4a03503e1, mandato [BRAIN #65](https://github.com/Montara-Projects/MONTARA-BRAIN/issues/65#issuecomment-7328464995). La CI ordinaria de PR50 detectó una infracción de importación en bootstrap/remote_channel.py. No se toca PR50 ni su guard global.
+
+- Únicamente `adapters/tls_certificate.py` analiza el SAN DNS literal de la primera hoja PEM mediante el import diferido `from cryptography import x509`. Excepción estática por ruta relativa exacta, capa adapters y forma exacta del import; no autoriza otros módulos, capas, imports de cryptography, alias ni componentes de la librería. La regla JWT preexistente queda intacta. No API privada de SSL ni parser DER propio.
+- `pyproject.toml` sin cambios: wheel base sin dependencias; crypto procede del extra OIDC existente. Importar Core, adaptador y bootstrap funciona sin el extra; solicitar contexto remoto falla cerrado con StorageError. No nueva dependencia obligatoria ni instalación automática.
+- Bootstrap conserva SSLContext TLS>=1.2, CERT_REQUIRED, CA privada, SNI exacto, rechazo de certificados/llaves incompatibles, tickets deshabilitados y toda admisión. La validación SAN no valida por sí sola la cadena: mTLS existente mantiene esa responsabilidad. CN, wildcard, SAN ajeno o en otro cert del PEM no sustituyen el literal de la hoja.
+- No se cambia FIFO, max_dispatch=1, default0, wait opt-in<=1s, DB, API, cliente, relay, autorizaciones ni plazos. Evidencia previa PR51 de ráfagas/renovación/recibo permanece aplicable al código idéntico. Gate focal instalado: arquitectura con/sin extra, negativos de import y seam SAN; sin repetir AV, matriz, carga ni lifecycle.
+- Workflow temporal de rama sucesora, no llevar a integración por rutina. Alfred ensambla candidato y coordina CI ordinaria; no merge propio ni producción.

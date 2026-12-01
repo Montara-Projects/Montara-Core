@@ -16,8 +16,8 @@ from socketserver import TCPServer, ThreadingMixIn
 import ssl
 import threading
 import time
-from pathlib import Path
 
+from montara_core.adapters.tls_certificate import require_service_dns_san
 from montara_core.api.channel import channel_handler
 from montara_core.application.ports import StorageError
 
@@ -76,16 +76,8 @@ def _private_ipv4(host):
 
 
 def _server_context(certfile,keyfile,cafile,service_name):
-    # cryptography is already provided by the OIDC extra required for H3.5+.
+    require_service_dns_san(certfile,service_name)
     try:
-        from cryptography import x509
-    except ImportError:
-        raise StorageError("OIDC cryptography extra required") from None
-    try:
-        leaf=x509.load_pem_x509_certificate(Path(certfile).read_bytes())
-        sans=leaf.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
-        if service_name not in sans.get_values_for_type(x509.DNSName):
-            raise ValueError()
         context=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.minimum_version=ssl.TLSVersion.TLSv1_2
         context.verify_mode=ssl.CERT_REQUIRED
@@ -100,7 +92,7 @@ def _server_context(certfile,keyfile,cafile,service_name):
             return None
         context.sni_callback=sni
         return context
-    except (OSError,ValueError,x509.ExtensionNotFound):
+    except (OSError,ValueError):
         raise StorageError("invalid laboratory TLS service credential") from None
 
 
