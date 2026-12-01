@@ -1,0 +1,23 @@
+name: QA-H38-01 POSIX accounting focal
+on:
+  push:
+    branches: ['compi-002/qa-h38-01-focal']
+permissions:
+  contents: read
+jobs:
+  focal:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: test "$(git rev-parse HEAD^)" = eb79a0888667981d70534f92433c18274cb15559
+      - run: python -m pip install --no-deps .
+      - name: Only differential regression (no AV)
+        run: |
+          python -I -B -c "import sys,unittest; from pathlib import Path; root=Path.cwd(); sys.path[:0]=[str(root/p) for p in ('experiments/companion_h3_3','experiments/companion_h3_2')]; from test_lifecycle import Tests; result=unittest.TextTestRunner(verbosity=2).run(unittest.TestSuite([Tests('test_qa_h38_01_linux_runner_links_not_followed_or_counted')])); sys.exit(not result.wasSuccessful())"
