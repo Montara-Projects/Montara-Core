@@ -1,0 +1,36 @@
+name: H3.8 Darwin group confirmation focal (no AV)
+on:
+  push:
+    branches: [eugenia-002/h38-mac-drain]
+    paths:
+      - '.github/workflows/h38-darwin-group-focal.yml'
+permissions:
+  contents: read
+jobs:
+  mac-group-focal:
+    runs-on: macos-26
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12.10'
+      - name: Install exact donor wheel, no audiovisual dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = "953a45b74dd792dcd2a3b21ebffacb60f9067b3f"
+          test "$(git diff --name-only HEAD^ HEAD)" = '.github/workflows/h38-darwin-group-focal.yml'
+          python -m pip wheel --no-deps . -w "$RUNNER_TEMP/wheels"
+          python -m pip install --no-deps "$RUNNER_TEMP"/wheels/montara_core-*.whl
+      - name: Focal Darwin evidence, no media tools or render
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          sw_vers
+          python -I -B -c 'import montara_core.adapters.native_engine_process as m; print("INSTALLED_MODULE="+m.__file__)'
+          python -I -B -c 'import sys,unittest; sys.path.insert(0,sys.argv[1]); suite=unittest.TestLoader().loadTestsFromNames(["test_native_engine.DarwinGroupConfirmationTests", "test_native_engine.NativeBoundaryTests.test_native_process_success_and_renderer_timeout_drained", "test_native_engine.NativeBoundaryTests.test_unconfirmed_is_not_reported_as_stopped"]); result=unittest.TextTestRunner(verbosity=2).run(suite); assert result.testsRun==6 and not result.skipped and result.wasSuccessful()' "$GITHUB_WORKSPACE/tests"
+          echo "DARWIN_FOCAL=PASS; AV_RENDERS=0; MATRIX_REPEATS=0"
