@@ -1,0 +1,100 @@
+# Temporary QA gate: exact corrected candidate, no AV and no host operations.
+name: H3.8 joint differential QA (no AV)
+on:
+  push:
+    branches: ['quasimodo-002/h38-joint-harness-fixed']
+    paths:
+      - '.github/workflows/h38-joint-focal.yml'
+permissions:
+  contents: read
+concurrency:
+  group: h38-joint-focal
+  cancel-in-progress: false
+env:
+  FINAL_COMMIT: 220ff0f55de99c721ccc4998adf4c357d595d6a3
+  FINAL_TREE: c87f8af13bc49072e7af1edf31db951b2819b395
+  QA_GATE_BLOB: 6a4f80f9254cecec9c278f3761e2d9de9e1c5cd0
+  ORIGINAL_COMMIT: 8acd735d5699cdbfa1917437bb158bbec8bae2f5
+  ORIGINAL_TREE: b529cf5e5b6e3b630fff3f7104250a0cb0e4b516
+  GIT_CONFIG_COUNT: '1'
+  GIT_CONFIG_KEY_0: core.autocrlf
+  GIT_CONFIG_VALUE_0: 'false'
+jobs:
+  focused:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2022
+            python: '3.12.10'
+            mode: windows
+          - os: ubuntu-24.04
+            python: '3.12.12'
+            mode: historical
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Require authorized final candidate and only QA additions
+        shell: bash
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD^)" = "$FINAL_COMMIT"
+          test "$(git rev-parse HEAD^1^{tree})" = "$FINAL_TREE"
+          test "$(git rev-parse HEAD:qa/h38_joint_gate.py)" = "$QA_GATE_BLOB"
+          test "$(git diff --name-only HEAD^ HEAD | sort)" = "$(printf '%s\n' .github/workflows/h38-joint-focal.yml qa/h38_joint_gate.py | sort)"
+          echo EXACT_FINAL_AND_QA_ONLY=PASS
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.FINAL_COMMIT }}
+          path: candidate-source
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        if: matrix.mode == 'historical'
+        with:
+          ref: ${{ env.ORIGINAL_COMMIT }}
+          path: original-source
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install only ephemeral exact Core test environments
+        shell: bash
+        run: |
+          set -eu
+          test "$(git -C candidate-source rev-parse HEAD)" = "$FINAL_COMMIT"
+          test "$(git -C candidate-source rev-parse HEAD^{tree})" = "$FINAL_TREE"
+          python -m venv "$RUNNER_TEMP/h38-new"
+          if [ "$RUNNER_OS" = Windows ]; then
+            newpy="$RUNNER_TEMP/h38-new/Scripts/python.exe"
+          else
+            newpy="$RUNNER_TEMP/h38-new/bin/python"
+          fi
+          "$newpy" -I -B -m pip install setuptools==75.8.2 wheel==0.45.1
+          "$newpy" -I -B -m pip install --no-build-isolation ./candidate-source 'PyJWT==2.15.1' 'cryptography==50.0.2' 'cffi==2.1.1' 'pycparser==3.12'
+          if [ "$RUNNER_OS" = Windows ]; then
+            "$newpy" -I -B -m pip install pywin32==311
+          else
+            test "$(git -C original-source rev-parse HEAD)" = "$ORIGINAL_COMMIT"
+            test "$(git -C original-source rev-parse HEAD^{tree})" = "$ORIGINAL_TREE"
+            python -m venv "$RUNNER_TEMP/h38-old"
+            oldpy="$RUNNER_TEMP/h38-old/bin/python"
+            "$oldpy" -I -B -m pip install setuptools==75.8.2 wheel==0.45.1
+            "$oldpy" -I -B -m pip install --no-build-isolation ./original-source 'PyJWT==2.15.1' 'cryptography==50.0.2' 'cffi==2.1.1' 'pycparser==3.12'
+            "$oldpy" -I -B -m pip check
+          fi
+          "$newpy" -I -B -m pip check
+      - name: Single complementary delta gate, no historical suites
+        shell: bash
+        run: |
+          set -eu
+          cd "$RUNNER_TEMP"
+          if [ "$RUNNER_OS" = Windows ]; then
+            "$RUNNER_TEMP/h38-new/Scripts/python.exe" -I -B "$GITHUB_WORKSPACE/qa/h38_joint_gate.py" windows "$GITHUB_WORKSPACE/candidate-source"
+          else
+            "$RUNNER_TEMP/h38-old/bin/python" -I -B "$GITHUB_WORKSPACE/qa/h38_joint_gate.py" historical "$GITHUB_WORKSPACE/original-source" "$GITHUB_WORKSPACE/candidate-source" "$RUNNER_TEMP/h38-new/bin/python"
+          fi
+      # No AV, artifacts, deployment, package or physical host operations.
