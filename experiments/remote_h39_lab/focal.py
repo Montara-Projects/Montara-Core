@@ -15,6 +15,7 @@ import socketserver
 import sqlite3
 import ssl
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -74,6 +75,7 @@ class EchoServer(socketserver.ThreadingTCPServer):
     daemon_threads=False
     block_on_close=True
     allow_reuse_address=False
+    request_queue_size=16
     def __init__(self,root):
         self.ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         self.ctx.minimum_version=ssl.TLSVersion.TLSv1_2
@@ -128,7 +130,8 @@ def echo(root):
         need(not thread.is_alive(),"echo teardown")
 
 def tls_connect(route,ctx,metrics,expected,hostname=None):
-    raw=socket.create_connection((route.host,route.port),timeout=4)
+    with metrics.measure("tcp_connect"):
+        raw=socket.create_connection((route.host,route.port),timeout=4)
     tls=None
     try:
         tls=ctx.wrap_socket(raw,server_hostname=hostname or route.service_name,do_handshake_on_connect=False)
@@ -163,9 +166,9 @@ def drain(relay):
 def delta(before,after):
     return {k:after[k]-before[k] for k in before}
 
-def bursts(root,server):
+def bursts(root,server,workers_values=(1,4,12),include_delay=True):
     results=[]
-    for workers in (1,4,12):
+    for workers in workers_values:
         for mode in ("direct","relay"):
             with route_lab(server.server_address,max_connections=16) as (direct,relayed,relay):
                 route=direct if mode=="direct" else relayed
@@ -184,6 +187,7 @@ def bursts(root,server):
             result.update(mode=mode,echo_server=sd,relay=rs if mode=="relay" else None,
                 scope="synthetic echo; CPU whole process; TCP bytes relay only; not Core capacity")
             results.append(result)
+    if not include_delay:return results
     with route_lab(server.server_address,delay_ms=25) as (_,route,relay):
         before=server.snapshot()
         result=run_burst(route,worker_factory(root),workers=4,requests_per_worker=4)
@@ -270,11 +274,18 @@ def sqlite_probe(root):
 def main():
     need(os.environ.get("GITHUB_ACTIONS")=="true" and os.environ.get("RUNNER_ENVIRONMENT")=="github-hosted"
         and os.environ.get("RUNNER_OS")=="Linux" and os.geteuid()!=0,"hosted unprivileged Linux only")
+    need(sys.argv[1:] in ([],["--capacity12"]),"explicit focal scope")
+    capacity_only=sys.argv[1:]==["--capacity12"]
     os.umask(0o077)
     with tempfile.TemporaryDirectory(prefix="h39-transport-") as d:
         root=certs(Path(d))
         with echo(root) as server:
-            for result in bursts(root,server):emit("H39_BURST_JSON",result)
+            emit("H39_BACKLOG_JSON",{"socketserver_default":socketserver.TCPServer.request_queue_size,"echo":server.request_queue_size,"relay":16,"scope":"synthetic fixture only"})
+            for result in bursts(root,server,(12,) if capacity_only else (1,4,12),not capacity_only):emit("H39_BURST_JSON",result)
+            if capacity_only:
+                need(not server.snapshot()["peer_mismatch"],"unexpected peer/echo")
+                print("H39_CAPACITY12_PASS; CORE_STARTS=0; AV_RENDERS=0; PUBLIC_PORTS=0; HOST_ACTIONS=0",flush=True)
+                return
             emit("H39_BOUNDARY_JSON",boundaries(root,server))
             need(not server.snapshot()["peer_mismatch"],"unexpected peer/echo")
         emit("H39_SQLITE_CALIBRATION_JSON",sqlite_probe(root))
