@@ -1,12 +1,12 @@
 {
   "base": "0ceb9b3f6ecf71ca3f2f8c85a9c3d3804a117ad0",
   "authorization": "https://github.com/Montara-Projects/MONTARA-BRAIN/issues/65",
-  "scope": "focal-echo-only-no-core-no-av",
+  "scope": "capacity12-control-no-core-no-av",
   "files": {
-    ".github/workflows/h39-transport-focal.yml": "88085b32037883e553757b3afa1f07c363d98395",
-    "experiments/remote_h39_lab/README.md": "978c410b566cc9424419e4421d1becfde35e1e3f",
-    "experiments/remote_h39_lab/focal.py": "804969743576aef5e41e63c0b05cab823aa3a8cc",
-    "experiments/remote_h39_lab/metrics.py": "a9f095ba3bae73cb5c6e57133ac2c33959ea51c4",
+    ".github/workflows/h39-transport-focal.yml": "d72dff9e108c84414161aaf5f4c0b1024bd68624",
+    "experiments/remote_h39_lab/README.md": "fe5caf9b0f8f68cafbbee6e3ee691a4d7f456291",
+    "experiments/remote_h39_lab/focal.py": "bb55c238218a94fa1561d94054ef049ac3721b23",
+    "experiments/remote_h39_lab/metrics.py": "bc51cfdf31db1f709603ce7441d37a3468861e64",
     "experiments/remote_h39_lab/relay.py": "ac79163615367f6534f30cda5295832574c6f0c6",
     "experiments/remote_h39_lab/route_lab.py": "6578e8fdd5d812226638fb044071407f519791eb"
   }
