@@ -6,7 +6,7 @@ from fractions import Fraction
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import shutil
 import signal
 import subprocess
@@ -31,16 +31,92 @@ class EngineExecutionError(RuntimeError):
     """The attempt did not yield a usable private candidate."""
 
 
+class EnginePathBudgetError(EngineExecutionError):
+    """The local Windows path budget was exceeded before rendering."""
+
+
 class EngineStopped(EngineExecutionError):
-    """Local stop observed and owned audiovisual processes stopped."""
+    """Owned audiovisual processes are confirmed stopped."""
 
 
 class EngineTimeoutDrained(EngineStopped):
     """Renderer deadline expired; owned processes confirmed stopped."""
 
 
+class EngineFailedDrained(EngineStopped):
+    """Supervised renderer returned nonzero with its owned tree drained."""
+
+    def __init__(self, returncode: int):
+        self.returncode = returncode
+        super().__init__(f"Engine failed (exit {returncode}); renderer drained")
+
+
 class EngineStopUnconfirmed(EngineExecutionError):
     """Do not release workspace/reservation until termination is established."""
+
+
+# Windows admission policy, not an NTFS limit or a proof for arbitrary profiles.
+# 240 visible UTF-16 units + NUL leaves margin below classic MAX_PATH (260)
+# and the classic directory creation limit (248). Each component also fits
+# within 255 units. No reliance on LongPathsEnabled or extended-path aliases.
+_WINDOWS_PATH_BUDGET = 240
+
+# Exact pinned planar stage profile: local_video.py creates a fixed project
+# name, export.py adds the 25-character run ID, atomic_write_json adds 14
+# characters, and the per-export segment folder contains concat sidecars.
+# Longest known suffix including separator: 133 (1000 shots, 4-digit index).
+# Revisit whenever the renderer, engine or accepted profile changes.
+_EXPORT_STEM = "Montara original quality-youtube-20000101-000000-000000000"
+_EXPORT_DIR = "engine/work/edit.zuckervid/exports/"
+_STAGE_WORKSPACE_PATHS = (
+    _EXPORT_DIR + _EXPORT_STEM + ".recipe.json",
+    _EXPORT_DIR + "." + _EXPORT_STEM + ".recipe.json.aaaaaaaa.tmp",
+    _EXPORT_DIR + "." + _EXPORT_STEM + ".partial.mp4",
+    _EXPORT_DIR + "." + _EXPORT_STEM + "-segments/segment-1000-concat.mp4.json",
+    _EXPORT_DIR + "." + _EXPORT_STEM + "-segments/segment-1000.sendcmd.txt",
+    _EXPORT_DIR + "." + _EXPORT_STEM + "-segments/joined-video-cfr.mp4",
+    "engine/work/edit.zuckervid/artifacts/.export_link_audit.json.aaaaaaaa.tmp",
+    "engine/work/state/Cache/segments/" + "a" * 24 + ".mp4.json.tmp",
+    "engine/work/state/Cache/color/" + "a" * 64 + ".json",
+    "engine/work/state/Cache/temporary/4294967295/tmpaaaaaaaa",
+    "engine/.progress.json.aaaaaaaa.tmp",
+    "engine/candidate-manifest.json",
+    "engine/runner/brand/montara-watermark.png",
+    "engine/home/Local",
+    "engine/tmp/tmpaaaaaaaa",
+    "00000000-0000-4000-8000-000000000000.mp4",
+)
+
+
+def _check_windows_path_budget(path):
+    value = PureWindowsPath(path)
+    # This is a lexical admission check for local canonical drive paths.
+    # Ownership, reparse, identity, volume and existence remain caller checks.
+    if not value.is_absolute() or value.drive.startswith("\\\\") or ".." in value.parts:
+        raise EnginePathBudgetError("Engine requires a local absolute Windows path")
+    length = len(str(value).encode("utf-16-le", errors="surrogatepass")) // 2
+    if length > _WINDOWS_PATH_BUDGET:
+        raise EnginePathBudgetError(
+            f"Engine Windows path budget exceeded ({length}>{_WINDOWS_PATH_BUDGET} UTF-16 units)")
+
+
+def check_windows_path_budget(path: Path) -> None:
+    """Check a concrete local path on Windows, without touching the filesystem."""
+    if sys.platform == "win32":
+        _check_windows_path_budget(path)
+
+
+def _check_workspace_path_budget(workspace):
+    root = PureWindowsPath(workspace)
+    _check_windows_path_budget(root)
+    for relative in _STAGE_WORKSPACE_PATHS:
+        _check_windows_path_budget(root / relative)
+
+
+def check_workspace_path_budget(workspace: Path) -> None:
+    """Admit a proposed Windows workspace before staging, for the pinned profile."""
+    if sys.platform == "win32":
+        _check_workspace_path_budget(workspace)
 
 
 # Optional local lifecycle observer. Scoped to one synchronous execute, not
@@ -55,14 +131,19 @@ def _observe_stop():
 
 
 def _run_renderer_supervised(argv, *, cwd, env, log, timeout, stop_requested=None):
-    """Translate only the supervised renderer deadline into a drained outcome."""
+    """Translate only confirmed supervised renderer outcomes."""
     try:
-        return run_native(argv, cwd=cwd, env=env, log=log, timeout=timeout,
+        code = run_native(argv, cwd=cwd, env=env, log=log, timeout=timeout,
                           stop_requested=stop_requested)
     except NativeTimeoutDrained as exc:
         raise EngineTimeoutDrained("Engine timeout; renderer drained") from exc
     except subprocess.TimeoutExpired:
         raise EngineExecutionError("Engine timeout") from None
+    # Normal run_native return guarantees zero live members of its owned tree.
+    # Do not infer this from exceptions, probe status or the legacy Linux wait.
+    if code:
+        raise EngineFailedDrained(code)
+    return code
 
 
 def _media_capture(argv, *, timeout, text=False, cwd=None, env=None):
@@ -288,21 +369,33 @@ class ZuckerEngineAdapter:
         self.timeout = timeout
         self._native_ready = None
 
+    def _check_runtime_path_budget(self, tools):
+        if sys.platform == "win32":
+            for path in (sys.executable, *tools,
+                         self.renderer_root / "companion" / "local_video.py",
+                         self.renderer_root / "companion" / "video_recipe.py",
+                         self.renderer_root / "web" / "brand" / "montara-watermark.png",
+                         self.engine_root / "core" / "stages" / "export.py",
+                         self.engine_root / "core" / "project.py"):
+                check_windows_path_budget(path)
+
     def preflight_native(self):
         """Native QA admission, no media, no export and no product capability claim."""
         self._native_ready = None
         if sys.platform not in ('win32', 'darwin'):
             raise EngineExecutionError('Native preflight requires Windows or macOS')
         try:
+            tools = tuple(_tool(name) for name in ('ffmpeg', 'ffprobe'))
+            self._check_runtime_path_budget(tools)
             _checked_checkout(self.renderer_root, RENDERER_REVISION)
             _checked_checkout(self.engine_root, ENGINE_REVISION)
-            tools = tuple(_tool(name) for name in ('ffmpeg', 'ffprobe'))
             with tempfile.TemporaryDirectory(prefix='montara-native-preflight-') as scratch:
                 root = Path(scratch).resolve()
                 home, temp = root / 'home', root / 'tmp'
                 home.mkdir(); temp.mkdir()
                 env = native_env(home, temp)
                 log_path = root / 'preflight.log'
+                check_windows_path_budget(log_path)
                 code = ('import json,sys; sys.path.insert(0,sys.argv[1]); '
                         'from core.ffmpeg import tool_status; from core.stages.export import ExportStage; '
                         'print(json.dumps(tool_status()))')
@@ -359,9 +452,14 @@ class ZuckerEngineAdapter:
         if sys.platform != 'linux' and (not native or self._native_ready !=
                 (sys.platform, tuple(_tool(name) for name in ('ffmpeg', 'ffprobe')))):
             raise EngineExecutionError('Native execution requires successful preflight on this instance')
+        check_workspace_path_budget(spec.workspace)
         inputs, cameras, recipe, duration_ms = _plan(spec)
+        for item in inputs.values():
+            check_windows_path_budget(item.path)
         if not spec.snapshot_sha256 or snapshot_digest(spec_document(spec)) != spec.snapshot_sha256:
             raise EngineExecutionError("Execution snapshot fingerprint mismatch")
+        if native:
+            self._check_runtime_path_budget(tuple(_tool(name) for name in ("ffmpeg", "ffprobe")))
         _checked_checkout(self.renderer_root, RENDERER_REVISION)
         _checked_checkout(self.engine_root, ENGINE_REVISION)
         _observe_stop()
