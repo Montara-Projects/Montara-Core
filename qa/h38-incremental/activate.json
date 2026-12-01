@@ -1,0 +1,29 @@
+{
+  "main": "bad138dd5dce19999530a14908dfab5ccd36b70d",
+  "recipe": "2387612b0dad32e675abaa5a135e82e664079303",
+  "tree": "2da76bd4cc7c9345248f7a7f49d4a9b66017c7f2",
+  "authorization": "https://github.com/Montara-Projects/MONTARA-BRAIN/issues/62#issuecomment-7323515232",
+  "custody": "scratch-only-recipe-and-metadata",
+  "files": {
+    ".github/workflows/h38-incremental-installed.yml": "9581ce7265151197b27e86e55b7d8b1a451081d9",
+    ".github/workflows/h38-incremental-plan.yml": "c050df9563cad49a139361b9061d1d9d80c74848",
+    "qa/h38-incremental/ps51-check.ps1": "4049313da129db907f7cd263e7312ccc32e6aa55",
+    "qa/h38-incremental/runner_gate.py": "e53f5d1bfedcb96fbdaf590239b3ce1ce730e93c",
+    "qa/h38-incremental/runner_setup.ps1": "e1073267631ad9209512197c06504ed7f5fc8117",
+    "release/companion-h3.8-incremental/CONTINUACION.md": "f1cab985c68662f2c542ce7e796a09a5f2114171",
+    "release/companion-h3.8-incremental/README.md": "6663380f892fa5c71243fe684abc8d72274bc996",
+    "release/companion-h3.8-incremental/check-plan.json": "724481d87c54bba569f2fe2de5ecfc9f0506457a",
+    "release/companion-h3.8-incremental/continue_experiment.py": "dcf4a7524fb199e2c203b5fcd6f87d88a8a22113",
+    "release/companion-h3.8-incremental/launch.py": "354fff3eb23ac1c1d14d2911d05993316ba9116f",
+    "release/companion-h3.8-incremental/package.py": "0987722ce770ec125b8e1c8e8fa4e9b651f7f1ad",
+    "release/companion-h3.8-incremental/provision.py": "1a4db9e3b524b84985039e6f5f44fea909a22232",
+    "release/companion-h3.8-incremental/selector.py": "06958fbbc637da3e9fca9b1d028fbbe9fbb55850",
+    "release/companion-h3.8-incremental/test_continuation.py": "b8a22bdc7f4f8169af1d090d16be9abf7efd3d24",
+    "release/companion-h3.8-incremental/test_incremental_plan.py": "bc7254aac945c92ae91b9a066d1b1f7661138bfe",
+    "release/companion-h3.8-incremental/update.ps1": "6e23648efa75523211dfb3b41449b114c07f9f81",
+    "release/companion-h3.8-incremental/wheel-lock.json": "22cedda3c41e3b7094a5c00a84b9acc65844d652",
+    "release/companion-h3.8/RECUPERACION-FER.md": "edeccd444b28adebdd9b9b6ada2137af3008700d",
+    "release/companion-h3.8/recover_fixture.py": "c0fc1419d7be039bc03a3df0ddf4774fc82d8080",
+    "release/companion-h3.8/test_recover_fixture.py": "481227f8f1dd4f4847fab221a36c54bf57b50cd0"
+  }
+}
