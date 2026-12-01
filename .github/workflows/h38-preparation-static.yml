@@ -1,0 +1,41 @@
+name: H3.8 preparation static validation (no installation)
+on:
+  push:
+    branches: [efrain-003/h3-8-fer-preparation]
+    paths:
+      - 'release/companion-h3.8/check-preparation.json'
+permissions:
+  contents: read
+jobs:
+  syntax-only:
+    runs-on: windows-2022
+    timeout-minutes: 5
+    env:
+      GIT_CONFIG_COUNT: '1'
+      GIT_CONFIG_KEY_0: core.autocrlf
+      GIT_CONFIG_VALUE_0: 'false'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check frozen blobs, PowerShell syntax and Python syntax only
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          $r='release/companion-h3.8'
+          $m=Get-Content -Raw -LiteralPath "$r/check-preparation.json" | ConvertFrom-Json
+          foreach($n in @('prepare-fer.ps1','provision.py','experiment.py','wheel-lock.json','ENSAYO-FER.md','README.md')){
+            if((git hash-object --no-filters -- "$r/$n") -ne $m.files.$n){throw 'recipe blob mismatch'}
+          }
+          $tokens=$null;$errors=$null
+          [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path "$r/prepare-fer.ps1").Path,[ref]$tokens,[ref]$errors)
+          if($errors.Count){$errors | ForEach-Object { Write-Output ("PS_PARSE_ERROR line="+$_.Extent.StartLineNumber+" "+$_.Message) };throw 'PowerShell parse error'}
+          Write-Output 'POWERSHELL_PARSE=PASS'
+          $lock=Get-Content -Raw -LiteralPath "$r/wheel-lock.json" | ConvertFrom-Json
+          if((Get-FileHash -LiteralPath "$r/wheel-lock.json" -Algorithm SHA256).Hash.ToLowerInvariant() -ne '913ba0dbd243a171600dae6fc833e9be02acdbec376c83cbec3dd20685ec439f' -or @($lock.third_party_wheels.PSObject.Properties).Count -ne 22 -or @($lock.build_tools.PSObject.Properties).Count -ne 2){throw 'lock mismatch'}
+          Write-Output 'WHEEL_LOCK_EXACT=PASS'
+          python -I -B -c "import ast,pathlib,sys; [compile(ast.parse(pathlib.Path(p).read_text(encoding='utf-8'),filename=p),p,'exec') for p in sys.argv[1:]]; print('PYTHON_PARSE=PASS')" "$r/provision.py" "$r/experiment.py"
+          if($LASTEXITCODE -ne 0){throw 'Python parse error'}
+          git rev-parse HEAD
+          git rev-parse 'HEAD^{tree}'
+          Write-Output 'PREPARATION_STATIC_ONLY_PASS; INSTALLS=0; AV_RENDERS=0; HOST_ACTIONS=0'

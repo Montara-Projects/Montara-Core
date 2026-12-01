@@ -1,0 +1,68 @@
+name: H3.8 private Git dependency probe (no Companion)
+on:
+  push:
+    branches: [efrain-003/h3-8-fer-preparation]
+    paths:
+      - '.github/workflows/h38-git-probe.yml'
+permissions:
+  contents: read
+jobs:
+  git-only:
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - name: Pin official MinGit and test private Git only
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          $r=Join-Path $env:RUNNER_TEMP ("h38-git-"+$env:GITHUB_RUN_ID)
+          if(Test-Path -LiteralPath $r){throw 'scratch exists'}
+          $u=[Security.Principal.WindowsIdentity]::GetCurrent().User
+          $acl=New-Object Security.AccessControl.DirectorySecurity
+          $acl.SetOwner($u); $acl.SetAccessRuleProtection($true,$false)
+          foreach($sid in @($u,[Security.Principal.SecurityIdentifier]::new('S-1-5-18'))){
+            $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid,'FullControl','ContainerInherit,ObjectInherit','None','Allow'))
+          }
+          [void][IO.Directory]::CreateDirectory($r,$acl)
+          $curl=Join-Path $env:SystemRoot 'System32\curl.exe'
+          $zip=Join-Path $r 'mingit.zip'
+          & $curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 120 --max-filesize 39849768 --output $zip 'https://github.com/git-for-windows/git/releases/download/v2.56.1.windows.1/MinGit-2.56.1-64-bit.zip'
+          if($LASTEXITCODE -ne 0 -or (Get-Item -LiteralPath $zip).Length -ne 39849768 -or (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne '4a92850b6e917da4fd010669b614b55dccf5b0ec333a534cc4be4700dfefdafd'){throw 'Git archive mismatch'}
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $out=Join-Path $r 'git'
+          $z=[IO.Compression.ZipFile]::OpenRead($zip)
+          try {
+            $seen=New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+            [long]$total=0
+            foreach($e in $z.Entries){
+              $n=$e.FullName.TrimEnd('/')
+              $total+=$e.Length
+              if(!$seen.Add($n) -or $n -match '(^/|\\|:|(^|/)\.\.?(/|$))' -or ($n.Split('/') | Where-Object { !$_.Length -or $_.EndsWith('.') -or $_.EndsWith(' ') -or $_ -match '^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\.|$)' }) -or (($e.ExternalAttributes -shr 16) -band 0xF000) -notin @(0,0x8000,0x4000)){throw 'Git member denied'}
+            }
+            if($z.Entries.Count -gt 30000 -or $total -gt 500000000){throw 'Git bounds'}
+          } finally {$z.Dispose()}
+          [IO.Compression.ZipFile]::ExtractToDirectory($zip,$out)
+          $git=Join-Path $out 'cmd\git.exe'
+          $env:PATH=(Split-Path -Parent $git)+';'+(Join-Path $env:SystemRoot 'System32')+';'+$env:SystemRoot
+          $env:GIT_CONFIG_NOSYSTEM='1';$env:GIT_CONFIG_GLOBAL='NUL';$env:GIT_TERMINAL_PROMPT='0'
+          $env:GIT_CONFIG_COUNT='1';$env:GIT_CONFIG_KEY_0='core.autocrlf';$env:GIT_CONFIG_VALUE_0='false'
+          $env:GIT_OPTIONAL_LOCKS='0'
+          function G([string[]]$a){$v=& $git @a;if($LASTEXITCODE -ne 0){throw 'Git operation failed'};return ($v -join "`n").Trim()}
+          Write-Output ("PRIVATE_GIT_VERSION="+(G @('--version')))
+          Write-Output ("PRIVATE_GIT_EXE_SHA256="+(Get-FileHash -LiteralPath $git -Algorithm SHA256).Hash.ToLowerInvariant())
+          foreach($spec in @(
+            @('core','https://github.com/Montara-Projects/Montara-Core.git','8acd735d5699cdbfa1917437bb158bbec8bae2f5','b529cf5e5b6e3b630fff3f7104250a0cb0e4b516'),
+            @('renderer','https://github.com/Montara-Projects/Montara.git','1fb15f87eb8df9e1ac08123fb7a8e79ffad1c24d','08d1f8698f105b3dd5d972880a15b810b751f55f'),
+            @('engine','https://github.com/amehcgracia-byte/zucker_videos.git','9af275b18535005e36bd289a68ceb4a1d2f6c506','6f128e48e8691b613e8694ef9de14386bbcb7cda')
+          )){
+            $d=Join-Path $r $spec[0]
+            [void](G @('init','--template=',$d))
+            [void](G @('-C',$d,'-c','credential.helper=','-c','protocol.file.allow=never','fetch','--depth=1','--no-tags',$spec[1],$spec[2]))
+            [void](G @('-C',$d,'-c','core.hooksPath=NUL','checkout','--detach',$spec[2]))
+            if((G @('-C',$d,'rev-parse','HEAD')) -ne $spec[2] -or (G @('-C',$d,'rev-parse','HEAD^{tree}')) -ne $spec[3] -or (G @('-C',$d,'status','--porcelain','--untracked-files=all'))){throw 'checkout mismatch'}
+            Write-Output ("PRIVATE_CHECKOUT_PASS="+$spec[0]+';'+$spec[2]+';'+$spec[3])
+          }
+          $openssl=@(Get-ChildItem -LiteralPath $out -Filter openssl.exe -Recurse -File)
+          Write-Output ("OPENSSL_CLI_COUNT="+$openssl.Count)
+          foreach($p in $openssl){Write-Output ("OPENSSL_MEMBER="+$p.FullName.Substring($out.Length+1)+';'+(Get-FileHash -LiteralPath $p.FullName -Algorithm SHA256).Hash.ToLowerInvariant())}
+          Write-Output 'PRIVATE_GIT_PROBE_PASS; COMPANION_INSTALLS=0; AV_RENDERS=0; HOST_ACTIONS=0'
