@@ -1,0 +1,23 @@
+name: H3.8 continuation handoff focal
+on:
+  push:
+    branches: ['compi-002/h38-continuation-focal']
+permissions:
+  contents: read
+jobs:
+  focal:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12.12'
+      - run: test "$(git rev-parse HEAD^)" = c2bb2729fc40d06c6588df18dad0ae2971adbf29
+      - run: python -m pip install --no-deps .
+      - name: New continuation seam only (no Core startup or AV)
+        run: |
+          python -I -B -c "import sys,unittest; from pathlib import Path; root=Path.cwd(); sys.path[:0]=[str(root/p) for p in ('release/companion-h3.8-incremental','experiments/companion_h3_3','experiments/companion_h3_2')]; from test_continuation import ContinuationTests; result=unittest.TextTestRunner(verbosity=2).run(unittest.TestSuite([ContinuationTests('test_one_shot_handoff_and_evidence_preservation')])); sys.exit(not result.wasSuccessful())"
