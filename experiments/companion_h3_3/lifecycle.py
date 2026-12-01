@@ -253,7 +253,8 @@ def preflight_workspace(state,record,registry,publication,location_id):
         # must refuse this state; old binaries invoked directly cannot know it.
         write(state.install,LAYOUT_FENCE,{"layout":SHORT_LAYOUT})
     parent=layout_parent(state,layout,create=True)
-    require(not os.path.lexists(workspace),"attempt workspace already exists")
+    if layout==SHORT_LAYOUT:
+        require(not os.path.lexists(workspace),"attempt workspace already exists")
     return parent,workspace
 
 
