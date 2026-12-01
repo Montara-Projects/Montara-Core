@@ -1,0 +1,12 @@
+{
+  "base": "0116437989bb0f7f31b2d698cfec3fda93dbef06",
+  "authorization": "https://github.com/Montara-Projects/MONTARA-BRAIN/issues/66#issuecomment-7329802054",
+  "scope": "issuer-focal-only",
+  "files": {
+    ".github/workflows/h39b-issuer-focal.yml": "ea7c32c53ab13a446f2f12d631bcfb2d1db0ba88",
+    "experiments/remote_h39_credentials/README.md": "8f6d798194c7d01928e8c2bbbf4352457b3dbc74",
+    "experiments/remote_h39_credentials/focal.py": "f43509fd0d28cf865c3b2be185c321e40e11d36f",
+    "experiments/remote_h39_credentials/issuer.py": "fce56f86e591a7b16d6c6d3785db68478d7f6c2e",
+    "experiments/remote_h39_credentials/lab.py": "321c2f60f3b33b541a5e360c3b586d7be6e84fb1"
+  }
+}
