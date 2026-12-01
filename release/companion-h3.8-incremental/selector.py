@@ -109,7 +109,12 @@ def fixture(root,action):
 def shared(root):
     need(sys.platform=="win32" and sys.flags.isolated and sys.flags.dont_write_bytecode
          and sys.getwindowsversion().build==19045 and not ctypes.windll.shell32.IsUserAnAdmin(),"ordinary Windows 10 slot required")
-    need(root.name=="MontaraV2Lab","original root name");pkg.plain(root)
+    need(root.name=="MontaraV2Lab","original root name")
+    return verify_shared_profile(root)
+
+def verify_shared_profile(root):
+    """Read-only profile and original identity checks; admission is shared()."""
+    pkg.plain(root)
     environment(root)
     old,old_slot,old_py=original(root)
     checkout(root/"checkouts/recipe",OLD_RECIPE,OLD_TREE)
