@@ -36,7 +36,9 @@ def sha(data):
 
 def optional(root, name):
     try:
-        return read(root,name)
+        value=read(root,name)
+        check(isinstance(value,dict),"invalid credential journal")
+        return value
     except FileNotFoundError:
         return None
 
@@ -142,8 +144,8 @@ def key_and_csr(root,*,create=False):
 
 def verified_certificate(root,bundle,request,issuer_ca,now,*,allow_expired=False):
     from cryptography import x509
-    from cryptography.hazmat.primitives import hashes
-    from cryptography.x509.oid import ExtendedKeyUsageOID
+    from cryptography.hazmat.primitives import hashes,serialization
+    from cryptography.x509.oid import ExtendedKeyUsageOID,ExtensionOID
     check(exact_dict(bundle,{"certificate","certificate_sha256","expires_at","scope"}) and
           bundle["scope"]==request["scope"] and sha_value(bundle["certificate_sha256"]) and
           type(bundle["expires_at"]) is int,"issued credential scope or format")
@@ -152,6 +154,7 @@ def verified_certificate(root,bundle,request,issuer_ca,now,*,allow_expired=False
     issuers=x509.load_pem_x509_certificates(issuer_ca)
     check(len(certificates)==len(issuers)==1,"single certificate and client CA required")
     cert,issuer=certificates[0],issuers[0]
+    check(cert.public_bytes(serialization.Encoding.PEM)==raw,"noncanonical issued PEM")
     key,csr=key_and_csr(root)
     check(sha(csr)==request["csr_sha256"] and spki(cert.public_key())==spki(key.public_key()) and
           cert.fingerprint(hashes.SHA256()).hex()==bundle["certificate_sha256"],
@@ -164,7 +167,7 @@ def verified_certificate(root,bundle,request,issuer_ca,now,*,allow_expired=False
     eku=cert.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value
     check(not constraints.ca and usage.digital_signature and not usage.key_cert_sign and
           not usage.crl_sign and list(eku)==[ExtendedKeyUsageOID.CLIENT_AUTH] and
-          all(e.oid!=x509.ExtensionOID.SUBJECT_ALTERNATIVE_NAME for e in cert.extensions),
+          all(e.oid!=ExtensionOID.SUBJECT_ALTERNATIVE_NAME for e in cert.extensions),
           "unexpected issued certificate usage")
     start=int(cert.not_valid_before_utc.timestamp())
     end=int(cert.not_valid_after_utc.timestamp())
@@ -225,7 +228,7 @@ class CredentialProfile:
             req=optional(folder,"request.json")
             active=optional(folder,"active.json")
             abandoned=optional(folder,"abandoned.json")
-            check(not (active and abandoned) and pending is None,"credential history conflict")
+            check(not (active is not None and abandoned is not None) and pending is None,"credential history conflict")
             if req is None:
                 check(index==len(entries)-1 and not list(folder.path.iterdir()),"incomplete credential generation")
                 pending=(folder,None)
@@ -256,7 +259,13 @@ class CredentialProfile:
         self.configuration(scope)
         previous,pending,count=self.generations()
         if previous is not None:
-            check(scope==previous[1]["scope"],"renewal changes device or scope")
+            old_folder,old_req,old_active=previous
+            check(scope==old_req["scope"],"renewal changes device or scope")
+            old_ready=read(old_folder,"ready.json")
+            old_bundle=self.installed_bundle(old_folder,{**old_req,**old_ready},allow_expired=True)
+            check(old_bundle["certificate_sha256"]==old_active["certificate_sha256"] and
+                  load_scope(old_folder.path,old_folder.path/"device.crt")==scope,
+                  "previous credential changed")
         req={"schema":1,"invitation_sha256":sha(invitation["invitation"].encode("ascii")),
              "invitation_expires_at":invitation["expires_at"],"scope":scope,
              "previous":None if previous is None else previous[2]["certificate_sha256"]}
