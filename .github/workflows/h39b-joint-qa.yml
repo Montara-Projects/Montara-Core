@@ -1,0 +1,62 @@
+name: H3.9b pending renewal QA only (no AV)
+on:
+  push:
+    branches: ['quasimodo-002/h39b-renewal-complement']
+    paths: ['.github/workflows/h39b-joint-qa.yml']
+permissions:
+  contents: read
+jobs:
+  focal:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Exact candidate and QA-only additions
+        shell: bash
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD^)" = "be936965e460c14db48180eea94d65c2926338cf"
+          test "$(git rev-parse HEAD^1^{tree})" = "82c835fc6959d739bf762594c109c9d2d285fcdb"
+          test "$(git rev-parse HEAD:qa/h39b_joint.py)" = "aeb26cf7ae7bffd4c2264a2a876642715bc7f973"
+          test "$(git diff --name-only HEAD^ HEAD | sort)" = "$(printf '%s\n' .github/workflows/h39b-joint-qa.yml qa/h39b_joint.py | sort)"
+          echo EXACT_FINAL_AND_QA_ONLY=PASS
+      - uses: actions/checkout@v4
+        with:
+          ref: be936965e460c14db48180eea94d65c2926338cf
+          path: candidate-source
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12.12'
+      - name: Install exact Core wheel
+        shell: bash
+        run: |
+          set -eu
+          test "$(git -C candidate-source rev-parse HEAD)" = "be936965e460c14db48180eea94d65c2926338cf"
+          test "$(git -C candidate-source rev-parse HEAD^{tree})" = "82c835fc6959d739bf762594c109c9d2d285fcdb"
+          python -m venv "$RUNNER_TEMP/h39b"
+          "$RUNNER_TEMP/h39b/bin/python" -I -B -m pip install setuptools==75.8.2 wheel==0.45.1
+          "$RUNNER_TEMP/h39b/bin/python" -I -B -m pip install --no-build-isolation ./candidate-source 'PyJWT==2.15.1' 'cryptography==50.0.2' 'cffi==2.1.1' 'pycparser==3.12'
+          "$RUNNER_TEMP/h39b/bin/python" -I -B -m pip check
+      - name: Joint credential delta, isolated loopback
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          cd "$RUNNER_TEMP"
+          ns="h39b-qa-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          owned=0
+          cleanup(){ if [ "$owned" = 1 ]; then sudo -n ip netns del "$ns"; fi; }
+          trap cleanup EXIT
+          sudo -n ip netns add "$ns"; owned=1
+          sudo -n ip -n "$ns" link set lo up
+          test "$(sudo -n ip -n "$ns" -o link show | wc -l)" = 1
+          test -z "$(sudo -n ip -n "$ns" route show default)"
+          test -z "$(sudo -n ip -n "$ns" -6 route show default)"
+          echo NETWORK_LOOPBACK_ONLY=PASS
+          sudo -n ip netns exec "$ns" runuser -u "$(id -un)" -- env PATH="$PATH" GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted "$RUNNER_TEMP/h39b/bin/python" -I -B "$GITHUB_WORKSPACE/qa/h39b_joint.py" "$GITHUB_WORKSPACE/candidate-source"
+          cleanup; owned=0
+          echo NAMESPACE_TEARDOWN=PASS
