@@ -52,8 +52,12 @@ class CredentialTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root=Path(self.temp.name).resolve()
         if os.name=="nt":
-            from native_fs import own_new
-            own_new(self.root)
+            # The runner temp directory is not a private product root.
+            # Create an exclusive protected child, never normalize its ACL
+            # or relax native custody checks (same pattern as H3.6 tests).
+            from native_fs import make_private
+            self.root=self.root/"private"
+            make_private(self.root)
         self.state=directory(self.root,"state")
         self.profile_dir=directory(self.root,"profile")
         self.now=int(time.time())
