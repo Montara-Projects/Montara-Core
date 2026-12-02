@@ -6,7 +6,9 @@ set -euo pipefail
 umask 077
 export LC_ALL=C.UTF-8 PYTHONDONTWRITEBYTECODE=1 PIP_CONFIG_FILE=/dev/null PIP_NO_INDEX=1 PIP_DISABLE_PIP_VERSION_CHECK=1
 unset PYTHONPATH PYTHONHOME PIP_INDEX_URL PIP_EXTRA_INDEX_URL PIP_TRUSTED_HOST
-test "$#" = 6 && test "$(id -u)" != 0
+test "$#" = 6
+test "$(id -u)" != 0
+test "$(uname -m)" = x86_64
 bundle=$(realpath -e -- "$1"); manifest_sha=$2; pin=$3; tree=$4; py=$(realpath -e -- "$5"); slot=$(realpath -m -- "$6")
 test "$slot" = "$6" && test ! -e "$slot" && test ! -L "$slot"
 test "$("$py" -I -c 'import sys; print(sys.version.split()[0])')" = 3.12.12
