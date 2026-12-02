@@ -4,7 +4,7 @@ from uuid import uuid4
 
 from montara_core.adapters.sqlite_db import SQLiteDatabase
 from montara_core.application.pairing import secret_hash, PAIR_TTL, PAIR_CAPACITY, CREDENTIAL_TTL, MAX_DEVICES
-from montara_core.application.invitations import MAX_CERT_BYTES
+from montara_core.application.invitations import MAX_CERT_BYTES, MAX_ISSUED_KEYS
 from montara_core.application.ports import StorageError
 from montara_core.domain.channel import ChannelDenied, fingerprint
 from montara_core.domain.projects import InvalidValue
@@ -19,9 +19,10 @@ class SQLiteInvitationStore(SQLiteDatabase):
         if previous is not None:
             if self._rotation_target(db,actor,project,device)!=previous:
                 raise ChannelDenied("rotation changed")
-        elif db.execute("SELECT count(*) FROM channel_devices WHERE owner_id=? AND revoked=0",
-                        (actor,)).fetchone()[0]>=MAX_DEVICES:
-            raise ChannelDenied("device capacity")
+        elif (db.execute("SELECT 1 FROM channel_devices WHERE id=?",(device,)).fetchone()
+              or db.execute("SELECT count(*) FROM channel_devices WHERE owner_id=? AND revoked=0",
+                            (actor,)).fetchone()[0]>=MAX_DEVICES):
+            raise ChannelDenied("device capacity or identity conflict")
 
     def create_invitation(self,actor,context,project,rotate_device):
         with self._connection() as db:
@@ -32,20 +33,75 @@ class SQLiteInvitationStore(SQLiteDatabase):
             if rotate_device is not None:
                 previous=self._rotation_target(db,actor,project,rotate_device)
                 device=rotate_device
-            self._invitation_authority(db,actor,project,device,previous)
-            self._collect_pairing(db,now)
-            # Compact issued key/fingerprint ledger is retained: never let an
-            # issued but unactivated certificate use the legacy ceremony.
-            db.execute("DELETE FROM remote_invitations WHERE expires<=?",(now,))
-            if (db.execute("SELECT count(*) FROM remote_invitations").fetchone()[0]>=PAIR_CAPACITY
-                or db.execute("SELECT count(*) FROM remote_invitations WHERE owner_id=? AND confirmed=0",
-                              (actor,)).fetchone()[0]>=MAX_DEVICES):
-                raise ChannelDenied("invitation capacity")
-            invitation=secrets.token_urlsafe(32)
-            db.execute("INSERT INTO remote_invitations(code_hash,owner_id,session_hash,project_id,device_id,"
-                       "previous_fingerprint,expires) VALUES (?,?,?,?,?,?,?)",
-                       (secret_hash(invitation),actor,context,project,device,previous,now+PAIR_TTL))
-            return {"invitation":invitation,"expires_at":now+PAIR_TTL,"scope":self._pair_scope(actor,project,device)}
+            return self._create_invitation(db,actor,context,project,device,previous,now)
+
+    def _create_invitation(self,db,actor,context,project,device,previous,now):
+        self._invitation_authority(db,actor,project,device,previous)
+        self._collect_pairing(db,now)
+        # Keep issued invitation evidence, even expired/confirmed. The issued
+        # key ledger alone cannot prove the original owner/project/device.
+        db.execute("DELETE FROM remote_invitations WHERE expires<=? AND certificate_sha256 IS NULL",(now,))
+        if (db.execute("SELECT count(*) FROM remote_issued_keys").fetchone()[0]>=MAX_ISSUED_KEYS
+            or db.execute("SELECT count(*) FROM remote_invitations WHERE expires>?",(now,)).fetchone()[0]>=PAIR_CAPACITY
+            or db.execute("SELECT count(*) FROM remote_invitations WHERE owner_id=? AND confirmed=0 AND expires>?",
+                          (actor,now)).fetchone()[0]>=MAX_DEVICES):
+            raise ChannelDenied("invitation capacity")
+        invitation=secrets.token_urlsafe(32)
+        db.execute("INSERT INTO remote_invitations(code_hash,owner_id,session_hash,project_id,device_id,"
+                   "previous_fingerprint,expires) VALUES (?,?,?,?,?,?,?)",
+                   (secret_hash(invitation),actor,context,project,device,previous,now+PAIR_TTL))
+        return {"invitation":invitation,"expires_at":now+PAIR_TTL,"scope":self._pair_scope(actor,project,device)}
+
+    def recover_invitation(self,actor,context,code_hash,cert,scope,*,create):
+        """Reconcile only an exact issued invitation, never caller state.
+
+        A new invitation is fenced to the registry in this same transaction.
+        The source must have expired before issuing a successor; this prevents
+        a delayed original confirmation racing with recovery.
+        """
+        with self._connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            now=self._advance_lifecycle_clock(db)
+            row=db.execute("SELECT owner_id,project_id,device_id,previous_fingerprint,expires,confirmed "
+                           "FROM remote_invitations WHERE code_hash=? AND certificate_sha256=?",
+                           (code_hash,cert)).fetchone()
+            issued=db.execute("SELECT expires FROM remote_issued_keys WHERE fingerprint=?",(cert,)).fetchone()
+            if row is None or issued is None or row[0]!=actor:
+                raise ChannelDenied("recovery denied")
+            _,project,device,previous,deadline,confirmed=row
+            if scope!=self._pair_scope(actor,project,device):
+                raise ChannelDenied("recovery denied")
+            # Scope ownership remains live, even when the certificate expires.
+            if (not db.execute("SELECT 1 FROM oidc_identities WHERE account_id=?",(actor,)).fetchone()
+                or not db.execute("SELECT 1 FROM projects WHERE id=? AND owner_id=?",(project,actor)).fetchone()):
+                raise ChannelDenied("recovery denied")
+            registry=db.execute("SELECT device_id,expires,revoked FROM channel_credentials WHERE fingerprint=?",
+                                (cert,)).fetchone()
+            if confirmed:
+                if (registry!=(device,issued[0],0) or
+                    self._rotation_target(db,actor,project,device)!=cert):
+                    raise ChannelDenied("recovery denied")
+                state="confirmed"
+                current=cert
+            else:
+                if registry is not None:
+                    raise ChannelDenied("recovery denied")
+                if previous is not None:
+                    if self._rotation_target(db,actor,project,device)!=previous:
+                        raise ChannelDenied("recovery denied")
+                elif db.execute("SELECT 1 FROM channel_devices WHERE id=?",(device,)).fetchone():
+                    raise ChannelDenied("recovery denied")
+                state="pending" if deadline>now else "unconfirmed"
+                current=previous
+            if not create:
+                return {"scope":scope,"certificate_sha256":cert,"previous_fingerprint":previous,
+                        "state":state,"expires_at":issued[0]}
+            if deadline>now or state=="pending":
+                raise ChannelDenied("recovery invitation still pending")
+            if db.execute("SELECT 1 FROM remote_invitations WHERE device_id=? AND confirmed=0 AND expires>?",
+                          (device,now)).fetchone():
+                raise ChannelDenied("recovery invitation still pending")
+            return self._create_invitation(db,actor,context,project,device,current,now)
 
     def approve_invitation(self,actor,context,code_hash,csr,digest,confirmation_hash,issuer):
         with self._connection() as db:
@@ -68,8 +124,9 @@ class SQLiteInvitationStore(SQLiteDatabase):
                 # Exact replay by authenticated owner, no second signing.
                 return {"certificate":cert,"certificate_sha256":cert_hash,"expires_at":expires,"scope":scope}
             self._collect_pairing(db,now)
-            if db.execute("SELECT count(*) FROM pairing_requests").fetchone()[0]>=PAIR_CAPACITY:
-                raise ChannelDenied("pairing capacity")
+            if (db.execute("SELECT count(*) FROM pairing_requests").fetchone()[0]>=PAIR_CAPACITY
+                or db.execute("SELECT count(*) FROM remote_issued_keys").fetchone()[0]>=MAX_ISSUED_KEYS):
+                raise ChannelDenied("pairing or issuance capacity")
             try:
                 spki=fingerprint(issuer.inspect(csr))
             except (ValueError,TypeError,InvalidValue):
