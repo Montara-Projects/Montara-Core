@@ -1,0 +1,31 @@
+name: H3.10a installed architecture check only
+on:
+  push:
+    branches: ['archi-003/h310a-architecture']
+    paths: ['.github/workflows/h310a-architecture.yml']
+permissions:
+  contents: read
+jobs:
+  architecture:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12.12'
+      - name: Exact candidate installed architecture
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD^)" = "5ee88e53a0a88feda2dd19f5cda2f0ee356ab947"
+          test "$(git rev-parse HEAD^1^{tree})" = "c322804bd675687ccf5e90dd780f0ed2f4762719"
+          test "$(git diff --name-only HEAD^ HEAD)" = ".github/workflows/h310a-architecture.yml"
+          python -m venv "$RUNNER_TEMP/arch"
+          "$RUNNER_TEMP/arch/bin/python" -I -B -m pip install setuptools==75.8.2 wheel==0.45.1
+          "$RUNNER_TEMP/arch/bin/python" -I -B -m pip install --no-build-isolation .
+          source="$PWD"
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/arch/bin/python" -I -B -m unittest discover -s "$source/tests" -p test_architecture.py -v
