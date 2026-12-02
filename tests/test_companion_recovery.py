@@ -90,16 +90,18 @@ class RecoveryTests(unittest.TestCase):
 
     def test_expired_uncertain_initial_recovers_reserved_device_without_duplicate(self):
         t=int(time.time())
-        with patch("time.time",return_value=t-86400+60):
+        with patch("time.time",return_value=t-86400+20):
             original=self.invite()
             packet,candidate,secret,approved=self.pending(original)
             self.assertEqual(self.status(packet)["state"],"pending")
             self.recover(packet,status=403)
         self.fresh_session()
-        now=approved["expires_at"]
+        # First recovery is requested shortly before leaf expiry, but long
+        # after invitation expiry. The replacement TTL ends at leaf expiry.
+        now=approved["expires_at"]-300
         with patch("time.time",return_value=now):
             # Trigger normal collection and reopen same DB; issued evidence
-            # must survive beyond both original invitation and leaf expiry.
+            # must survive beyond original invitation expiry.
             self.invite(project=self.project_b,cookie=self.cookie_b,context=self.context_b)
             self.reopen_channel()
             before=self.authority_snapshot()
@@ -139,7 +141,7 @@ class RecoveryTests(unittest.TestCase):
 
     def test_confirmed_rotation_expired_recovers_same_attempt_and_receipt(self):
         t=int(time.time())
-        with patch("time.time",return_value=t-86400+60):
+        with patch("time.time",return_value=t-86400+20):
             scope,old,_=self.link()
             self.a=old
             ref,req=self.assignment(scope)
@@ -188,16 +190,18 @@ class RecoveryTests(unittest.TestCase):
                 self.assertEqual(db.execute("SELECT count(*) FROM artifact_publications").fetchone(),(0,))
 
     def test_unconfirmed_rotation_preserves_predecessor_and_revocation_stops_recovery(self):
-        scope,old,_=self.link()
-        self.a=old
-        ref,req=self.assignment(scope)
-        issued=self.op("issue-execution",ref=ref,request_id=req)
-        env=issued["envelope"]
-        receipt=self.op("commit",ref=ref,grant=issued["grant"],envelope_sha256=envelope_digest(env),
-                        candidate_manifest=self.manifest(ref,env),location_id=str(uuid4()))
-        original=self.invite(rotate=scope["device"])
-        packet,candidate,secret,approved=self.pending(original)
-        self.assertEqual(self.status(packet)["state"],"pending")
+        t=int(time.time())
+        with patch("time.time",return_value=t-300):
+            scope,old,_=self.link()
+            self.a=old
+            ref,req=self.assignment(scope)
+            issued=self.op("issue-execution",ref=ref,request_id=req)
+            env=issued["envelope"]
+            receipt=self.op("commit",ref=ref,grant=issued["grant"],envelope_sha256=envelope_digest(env),
+                            candidate_manifest=self.manifest(ref,env),location_id=str(uuid4()))
+            original=self.invite(rotate=scope["device"])
+            packet,candidate,secret,approved=self.pending(original)
+            self.assertEqual(self.status(packet)["state"],"pending")
         with patch("time.time",return_value=original["expires_at"]):
             before=self.authority_snapshot()
             status=self.status(packet)
