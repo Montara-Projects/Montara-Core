@@ -1,0 +1,53 @@
+name: H3.9c focal custody and isolated relay (no Core or AV)
+on:
+  push:
+    branches: [efrain-003/h39c-pilot-lab]
+    paths:
+      - 'experiments/remote_h39_pilot/activate.json'
+permissions:
+  contents: read
+jobs:
+  custody-relay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Verify authorized exact delta and reused laboratory blobs
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python -I -B - <<'PY'
+          import json,subprocess
+          from pathlib import Path
+          p="experiments/remote_h39_pilot/activate.json"
+          a=json.loads(Path(p).read_text())
+          assert a["base"]=="bbfec93e8622875baa84e5e969b5348007c80cec"
+          assert a["authorization"]=="https://github.com/Montara-Projects/MONTARA-BRAIN/issues/67#issuecomment-7330750804"
+          assert a["scope"]=="custody-relay-focal-only"
+          assert set(subprocess.check_output(["git","diff","--name-only",a["base"],"HEAD"],text=True).splitlines())==set(a["files"])|{p}
+          for path,blob in a["files"].items():
+              assert path.startswith("experiments/remote_h39_pilot/") or path==".github/workflows/h39c-pilot-focal.yml"
+              assert subprocess.check_output(["git","hash-object","--no-filters","--",path],text=True).strip()==blob
+          for path,blob in {
+              "experiments/remote_h39_credentials/issuer.py":"fce56f86e591a7b16d6c6d3785db68478d7f6c2e",
+              "experiments/remote_h39_credentials/lab.py":"321c2f60f3b33b541a5e360c3b586d7be6e84fb1",
+              "experiments/remote_h39_lab/relay.py":"ac79163615367f6534f30cda5295832574c6f0c6",
+              "experiments/remote_h39_lab/metrics.py":"bc51cfdf31db1f709603ce7441d37a3468861e64",
+              "experiments/remote_h39_lab/route_lab.py":"6578e8fdd5d812226638fb044071407f519791eb",
+          }.items():
+              assert subprocess.check_output(["git","hash-object","--no-filters","--",path],text=True).strip()==blob
+          print("H39C_EXACT_SCOPE=PASS")
+          PY
+          git rev-parse HEAD
+          git rev-parse 'HEAD^{tree}'
+      - name: Reuse accredited cryptography
+        run: python -m pip install --disable-pip-version-check 'cryptography==50.0.2'
+      - name: Actual process restart and separated UID relay under sustained TLS
+        run: bash experiments/remote_h39_pilot/runner.sh
+      # No artifact upload, cache, real credentials or server operations.
