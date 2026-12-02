@@ -1,0 +1,30 @@
+name: H3.9c local recovery focal
+on:
+  push:
+    branches: ['compi-002/h39c-recovery-focal']
+permissions:
+  contents: read
+jobs:
+  focal:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12.10'
+      - run: python -c "import subprocess; assert subprocess.check_output(['git','rev-parse','HEAD^'],text=True).strip()=='fc370ff8c62a7b787307d934bc50c13179173c58'"
+      - run: python -m pip install --no-deps .
+      - run: python -m pip install cryptography==50.0.2
+      - if: runner.os == 'Windows'
+        run: python -m pip install pywin32==311
+      - name: Only new recovery and route boundaries (no Core or AV)
+        run: |
+          python -I -B -c "import sys,unittest; from pathlib import Path; root=Path.cwd(); sys.path[:0]=[str(root/p) for p in ('experiments/companion_h3_3','experiments/companion_h3_2')]; import test_credential_recovery as t; assert t.prior.HAS_CRYPTO; result=unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromModule(t)); assert result.testsRun==5 and not result.skipped; sys.exit(not result.wasSuccessful())"
