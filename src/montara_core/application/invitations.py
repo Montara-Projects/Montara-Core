@@ -8,6 +8,8 @@ from montara_core.domain.projects import InvalidValue, validate_id
 
 MAX_CSR_BYTES = 8192
 MAX_CERT_BYTES = 8192
+# Bounded temporary pilot; do not delete issued-key tombstones to make room.
+MAX_ISSUED_KEYS = 4096
 
 
 class IssuedCertificate(TypedDict):
@@ -32,6 +34,17 @@ class CertificateIssuer(Protocol):
 def invitation_browser_request(store,issuer,actor,context,operation,body):
     if body.get("consent") is not True:
         raise ChannelDenied("consent required")
+    if operation in ("invite-recovery-status","invite-recover") and set(body)=={
+            "invitation_sha256","certificate_sha256","scope","consent"}:
+        scope=body["scope"]
+        if not isinstance(scope,dict) or set(scope)!={"owner","project","device","origin","environment"}:
+            raise InvalidValue("invalid recovery scope")
+        from montara_core.domain.channel import validate_binding
+        validate_binding(scope["owner"],scope["project"],scope["device"],scope["origin"],scope["environment"])
+        if scope["owner"]!=actor:
+            raise ChannelDenied("recovery denied")
+        return store.recover_invitation(actor,context,fingerprint(body["invitation_sha256"]),
+            fingerprint(body["certificate_sha256"]),scope,create=operation=="invite-recover")
     if operation=="invite" and set(body)=={"project_id","rotate_device_id","consent"}:
         validate_id(body["project_id"])
         if body["rotate_device_id"] is not None:
