@@ -1,0 +1,31 @@
+name: H3.10a differential predecessor guard Windows
+on:
+  push:
+    branches: [compi-003/h310a-guard-focal]
+    paths: ['.github/workflows/h310a-guard-focal.yml']
+permissions:
+  contents: read
+jobs:
+  guard:
+    runs-on: windows-2022
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12.10'
+      - name: Verify unchanged installed payload and exact guard delta
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          if((git rev-parse 'f39e213fb94c78332ab9b3b46f30bb6be80d079e^{tree}') -ne '173b8fc7a9ba48b880f9eaee1f3f0fc498890b43'){throw 'candidate tree'}
+          $delta=@(git diff --name-only b21000e4223ff7fdd96ead674ffd50c859cfe75b 'f39e213fb94c78332ab9b3b46f30bb6be80d079e')
+          $allowed=@('release/companion-h3.10-wan/README.md','release/companion-h3.10-wan/selector.py','release/companion-h3.10-wan/test_installed.py')
+          if($delta.Count -ne 3 -or @($delta | Where-Object {$_ -notin $allowed}).Count){throw 'unexpected product delta'}
+          if((git diff --name-only 'f39e213fb94c78332ab9b3b46f30bb6be80d079e' HEAD) -ne '.github/workflows/h310a-guard-focal.yml'){throw 'gate delta'}
+          python -I -B release/companion-h3.10-wan/test_installed.py Closure.test_missing_historical_lock_is_not_created
+          if($LASTEXITCODE -ne 0){throw 'guard failed'}
+          Write-Output 'H310_MISSING_LOCK_FAIL_CLOSED=PASS; NO_PACKAGE_REBUILD; AV_RENDERS=0; PUBLIC_DIALS=0'
