@@ -37,7 +37,7 @@ class SQLiteInvitationStore(SQLiteDatabase):
             # Compact issued key/fingerprint ledger is retained: never let an
             # issued but unactivated certificate use the legacy ceremony.
             db.execute("DELETE FROM remote_invitations WHERE expires<=?",(now,))
-            if (db.execute("SELECT count(*) FROM remote_invitations WHERE confirmed=0").fetchone()[0]>=PAIR_CAPACITY
+            if (db.execute("SELECT count(*) FROM remote_invitations").fetchone()[0]>=PAIR_CAPACITY
                 or db.execute("SELECT count(*) FROM remote_invitations WHERE owner_id=? AND confirmed=0",
                               (actor,)).fetchone()[0]>=MAX_DEVICES):
                 raise ChannelDenied("invitation capacity")

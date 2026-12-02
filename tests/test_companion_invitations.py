@@ -5,6 +5,8 @@ signer exercises the same trusted port with real CSR and leaf certificates.
 """
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
+from http.client import HTTPSConnection
+from urllib.parse import urlsplit
 import json
 from pathlib import Path
 import secrets
@@ -30,7 +32,8 @@ from montara_core.bootstrap.config import Config
 from montara_core.bootstrap.core import build_core
 from montara_core.domain.companion import envelope_digest
 from test_companion_channel import make_ca, make_cert, name
-from test_companion_remote_channel import RemoteChannelTests, SERVICE, service_cert, FUNCTIONAL
+import test_companion_remote_channel as transport
+from test_companion_remote_channel import SERVICE, service_cert, FUNCTIONAL
 from test_oidc_http import TestIdP
 import test_companion_lifecycle as fixture
 
@@ -65,7 +68,7 @@ class FixtureIssuer:
             raise ValueError("fixture CA expiry")
         cert=(x509.CertificateBuilder().subject_name(name("fixture-client")).issuer_name(ca.subject)
               .public_key(csr.public_key()).serial_number(x509.random_serial_number())
-              .not_valid_before(begin-timedelta(seconds=30)).not_valid_after(end)
+              .not_valid_before(max(ca.not_valid_before_utc,begin-timedelta(seconds=30))).not_valid_after(end)
               .add_extension(x509.BasicConstraints(ca=False,path_length=None),critical=True)
               .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.CLIENT_AUTH]),critical=False)
               .sign(key,hashes.SHA256()))
@@ -108,12 +111,12 @@ class InvitationTests(unittest.TestCase):
     request_browser=fixture.LifecycleTests.request_browser
     login=fixture.LifecycleTests.login
     browser_post=fixture.LifecycleTests.browser_post
-    serve=RemoteChannelTests.serve
-    stop_channel=RemoteChannelTests.stop_channel
-    context=RemoteChannelTests.context
-    post=RemoteChannelTests.post
-    channel_post=RemoteChannelTests.channel_post
-    hello_body=RemoteChannelTests.hello_body
+    serve=transport.RemoteChannelTests.serve
+    stop_channel=transport.RemoteChannelTests.stop_channel
+    context=transport.RemoteChannelTests.context
+    post=transport.RemoteChannelTests.post
+    channel_post=transport.RemoteChannelTests.channel_post
+    hello_body=transport.RemoteChannelTests.hello_body
     hello=fixture.LifecycleTests.hello
     start=fixture.LifecycleTests.start
     preview=fixture.LifecycleTests.preview
@@ -177,6 +180,31 @@ class InvitationTests(unittest.TestCase):
     def issue(self,request,**kwargs):
         return self.browser_post("invite-approve",request,**kwargs)
 
+    def discard_approval(self,request):
+        conn=HTTPSConnection("127.0.0.1",self.browser.server_port,
+                             context=ssl.create_default_context(cafile=str(self.ca)),timeout=5)
+        try:
+            conn.request("POST","/api/companion/invite-approve",
+                         json.dumps({**request,"session_context":self.context_a}).encode(),
+                         {"Host":urlsplit(self.settings.public_origin).netloc,"Cookie":self.cookie_a,
+                          "Origin":self.settings.public_origin,"Content-Type":"application/json"})
+            response=conn.getresponse()
+            self.assertEqual(response.status,200)
+            # Do not read the response body. The browser must recover exactly.
+        finally:
+            conn.close()
+
+    def discard_activation(self,invite,secret,cert):
+        conn=transport.NamedConnection(self.remote_server.server_address,SERVICE,self.context(cert))
+        try:
+            body={"nonce":str(uuid4()),"code":invite["invitation"],"confirmation":secret}
+            conn.request("POST","/companion/v1/pair-confirm",json.dumps(body).encode(),
+                         {"Host":SERVICE,"Content-Type":"application/json"})
+            response=conn.getresponse()
+            self.assertEqual(response.status,200)
+        finally:
+            conn.close()
+
     def materialize(self,approved,key):
         folder=self.root/str(uuid4())
         folder.mkdir(mode=0o700)
@@ -216,6 +244,7 @@ class InvitationTests(unittest.TestCase):
         bad="not a CSR"
         self.issue({**request,"csr":bad,"csr_sha256":sha256(bad.encode()).hexdigest()},status=400)
         self.assertEqual(self.issuer.signatures,0)
+        self.discard_approval(request)
         approved=self.issue(request)
         self.assertEqual(approved["scope"],invite["scope"])
         self.assertEqual(self.issue(request),approved)
@@ -232,8 +261,8 @@ class InvitationTests(unittest.TestCase):
         reopened=self.build()
         self.assertEqual(reopened.pairing.browser_request(
             self.auth.session(self.cookie_a.split("=",1)[1]),"invite-approve",request),approved)
-        # Discard the response deliberately, then reconcile by hello.
-        self.activate(invite,secret,cert)
+        # Drop the response body and reconcile by authenticated hello.
+        self.discard_activation(invite,secret,cert)
         self.assertEqual(self.post("hello",self.hello_body(),cert)[1]["scope"],invite["scope"])
         self.activate(invite,secret,cert,status=403)
         self.issue(request,status=403)
@@ -294,6 +323,26 @@ class InvitationTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT count(*) FROM channel_devices").fetchone(),(2,))
             self.assertEqual(db.execute("SELECT count(*) FROM companion_deliveries WHERE receipt IS NOT NULL").fetchone(),(1,))
             self.assertEqual(db.execute("SELECT count(*) FROM artifact_publications").fetchone(),(0,))
+
+    def test_renew_after_registry_expiry_with_controlled_core_clock(self):
+        # Issue a leaf whose registry expiry is 20s ahead of real wall time.
+        # Move Core's clock, not the OS/OpenSSL clock; both TLS handshakes
+        # are real, this specifically tests registry expiration/recovery.
+        t=int(time.time())
+        with patch("time.time",return_value=t-86400+20):
+            scope,old,approved=self.link()
+        expiry=approved["expires_at"]
+        self.assertEqual(expiry,t+20)
+        with patch("time.time",return_value=expiry):
+            self.assertEqual(self.post("hello",self.hello_body(),old)[0],403)
+            same,new,response=self.link(rotate=scope["device"])
+            self.assertEqual(same,scope)
+            self.assertEqual(response["expires_at"],expiry+86400)
+            self.assertEqual(self.post("hello",self.hello_body(),old)[0],403)
+            self.assertEqual(self.post("hello",self.hello_body(),new)[1]["scope"],scope)
+        with sqlite3.connect(self.config.sqlite_path) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM channel_devices").fetchone(),(1,))
+            self.assertEqual(db.execute("SELECT revoked FROM channel_credentials WHERE fingerprint=?",(old[2],)).fetchone(),(1,))
 
     def test_expiry_key_reuse_and_schema_opt_in(self):
         invite=self.invite()

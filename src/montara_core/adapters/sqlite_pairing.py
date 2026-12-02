@@ -121,7 +121,6 @@ class SQLitePairingStore(SQLiteDatabase):
             self._nonce_unused(db,cert,nonce)
             self._new_certificate(db,cert)
             actor,project,device=row["owner_id"],row["project_id"],row["device_id"]
-            origin,environment=self._pairing_scope
             expires=int(time.time())+CREDENTIAL_TTL
             if self._invitations_enabled:
                 issued=db.execute("SELECT expires FROM remote_issued_keys WHERE fingerprint=?",(cert,)).fetchone()
