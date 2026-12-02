@@ -1,0 +1,37 @@
+name: H3.10a installed managed Companion focal Windows
+on:
+  push:
+    branches: [compi-003/h310a-installed-gate]
+    paths: ['qa/h310a-installed/runner_gate.py']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  installed:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    env:
+      GIT_CONFIG_COUNT: '1'
+      GIT_CONFIG_KEY_0: core.autocrlf
+      GIT_CONFIG_VALUE_0: 'false'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Verify exact candidate and exclusive QA delta
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          if((git rev-parse 'b21000e4223ff7fdd96ead674ffd50c859cfe75b^{tree}') -ne 'dc0934fedddce10b630f5d5982313c052b355cc2'){throw 'candidate tree'}
+          git merge-base --is-ancestor 'b21000e4223ff7fdd96ead674ffd50c859cfe75b' HEAD
+          if($LASTEXITCODE -ne 0){throw 'candidate ancestry'}
+          $delta=@(git diff --name-only 'b21000e4223ff7fdd96ead674ffd50c859cfe75b' HEAD)
+          if(@($delta | Where-Object {$_ -notlike 'qa/h310a-installed/*' -and $_ -ne '.github/workflows/h310a-installed-focal.yml'}).Count){throw 'gate changed product'}
+          Write-Output 'H310_EXACT_CANDIDATE=PASS'
+      - name: Scratch profile and delta package installed only
+        shell: pwsh
+        env:
+          H37_ARTIFACT_TOKEN: ${{ github.token }}
+        run: |
+          & './qa/h310a-installed/runner_setup.ps1' -RecipeCommit 'b21000e4223ff7fdd96ead674ffd50c859cfe75b' -RecipeTree 'dc0934fedddce10b630f5d5982313c052b355cc2'
