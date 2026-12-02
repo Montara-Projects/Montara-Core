@@ -1,0 +1,48 @@
+name: H3.9c joint persistent authority and offline QA (no AV)
+on:
+  push:
+    branches: ['quasimodo-002/h39c-joint']
+    paths: ['.github/workflows/h39c-joint-qa.yml']
+permissions:
+  contents: read
+jobs:
+  focal:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Exact candidate and QA-only additions
+        shell: bash
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD^)" = "c2a252518e84f2c68e2733a9a054f9fbcce269a9"
+          test "$(git rev-parse HEAD^1^{tree})" = "8252dc8efcfc29e31b200963636ea155edd3ddaa"
+          test "$(git rev-parse HEAD:qa/h39c_joint.py)" = "4e4fc99002251d3df0b6a7c5025aa7f16d8daffb"
+          test "$(git rev-parse HEAD:qa/h39c_runner.sh)" = "abb271e1be83bd222720cec36f6bd72c532aae65"
+          test "$(git diff --name-only HEAD^ HEAD | sort)" = "$(printf '%s\n' .github/workflows/h39c-joint-qa.yml qa/h39c_joint.py qa/h39c_runner.sh | sort)"
+          echo EXACT_FINAL_AND_QA_ONLY=PASS
+      - uses: actions/checkout@v4
+        with:
+          ref: c2a252518e84f2c68e2733a9a054f9fbcce269a9
+          path: candidate-source
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12.12'
+      - name: Install exact Core wheel
+        shell: bash
+        run: |
+          set -eu
+          test "$(git -C candidate-source rev-parse HEAD)" = "c2a252518e84f2c68e2733a9a054f9fbcce269a9"
+          test "$(git -C candidate-source rev-parse HEAD^{tree})" = "8252dc8efcfc29e31b200963636ea155edd3ddaa"
+          python -m venv "$RUNNER_TEMP/h39c"
+          "$RUNNER_TEMP/h39c/bin/python" -I -B -m pip install setuptools==75.8.2 wheel==0.45.1
+          "$RUNNER_TEMP/h39c/bin/python" -I -B -m pip install --no-build-isolation ./candidate-source 'PyJWT==2.15.1' 'cryptography==50.0.2' 'cffi==2.1.1' 'pycparser==3.12'
+          "$RUNNER_TEMP/h39c/bin/python" -I -B -m pip check
+      - name: Joint restart, recovery and real offline deadline
+        shell: bash
+        run: |
+          bash qa/h39c_runner.sh
