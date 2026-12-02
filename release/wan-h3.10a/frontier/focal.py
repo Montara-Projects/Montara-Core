@@ -89,11 +89,14 @@ print('UID_PRIVATE_AND_OTHER_LISTENER_DENIED=PASS')"""
         relay=subprocess.Popen(cmd,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,text=True)
         sockets=[]
         try:
-            wait_for(lambda:(runtime/"relay.pid").exists() or relay.poll() is not None)
-            assert relay.poll() is None
-            status=pathlib.Path(f"/proc/{relay.pid}/status").read_text()
-            assert f"Uid:\t{uid}\t{uid}\t{uid}\t{uid}" in status and "NoNewPrivs:\t1" in status
-            assert "CapEff:\t0000000000000000" in status
+            def ready():
+                if relay.poll() is not None: raise AssertionError("relay exited before ready")
+                try: return (runtime/"relay.pid").read_text().strip()==str(relay.pid)
+                except FileNotFoundError: return False
+            wait_for(ready)
+            status={line.split(":",1)[0]:line.split(":",1)[1].split() for line in pathlib.Path(f"/proc/{relay.pid}/status").read_text().splitlines() if ":" in line}
+            assert status["Uid"]==[str(uid)]*4 and status["NoNewPrivs"]==["1"], (status["Uid"],status["NoNewPrivs"])
+            assert int(status["CapEff"][0],16)==0
             print("RELAY_UID_NNP_CAP0=PASS",flush=True)
             with socket.create_connection(("127.0.0.1",front),timeout=3) as raw:
                 with client.wrap_socket(raw,server_hostname="pilot.example.test") as tls:
