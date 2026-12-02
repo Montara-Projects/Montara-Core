@@ -30,12 +30,16 @@ class CoreServices:
     pairing: PairingService | None = None
 
 
-def build_core(config: Config, *, enable_companion=False, enable_channel=False, pairing_environment=None, enable_lifecycle=False) -> CoreServices:
+def build_core(config: Config, *, enable_companion=False, enable_channel=False, pairing_environment=None, enable_lifecycle=False, certificate_issuer=None) -> CoreServices:
     pairing_scope = None
     if pairing_environment is not None:
         if not (enable_companion and enable_channel and config.oidc is not None) or config.pilot is not None:
             raise StorageError("pairing requires isolated OIDC and channel")
         pairing_scope = pairing_binding(config.oidc.public_origin,pairing_environment)
+    if certificate_issuer is not None and (not enable_lifecycle or pairing_scope is None
+            or not callable(getattr(certificate_issuer,"inspect",None))
+            or not callable(getattr(certificate_issuer,"issue",None))):
+        raise StorageError("isolated lifecycle certificate issuer required")
     if enable_lifecycle and pairing_scope is None:
         raise StorageError("lifecycle requires isolated pairing")
     if enable_channel and not enable_companion:
@@ -74,9 +78,9 @@ def build_core(config: Config, *, enable_companion=False, enable_channel=False, 
         from montara_core.adapters.local_fixture import LocalFixtureBank
         fixture_bank = LocalFixtureBank(config.pilot.fixture_bank_root, config.media_root)
     store = SQLiteCoreStore(config.sqlite_path, local=local, artifact_root=config.artifact_root,
-                            pilot=config.pilot, fixture_bank=fixture_bank, enable_companion=enable_companion, enable_channel=enable_channel, pairing_scope=pairing_scope, enable_lifecycle=enable_lifecycle)
+                            pilot=config.pilot, fixture_bank=fixture_bank, enable_companion=enable_companion, enable_channel=enable_channel, pairing_scope=pairing_scope, enable_lifecycle=enable_lifecycle, enable_invitations=certificate_issuer is not None)
     media = MediaService(store)
-    pairing = PairingService(store,*pairing_scope,lifecycle=enable_lifecycle) if pairing_scope is not None else None
+    pairing = PairingService(store,*pairing_scope,lifecycle=enable_lifecycle,certificate_issuer=certificate_issuer) if pairing_scope is not None else None
     return CoreServices(ProjectService(store), JobService(store), media,
                         PublicationService(store, media), store,
                         CompanionService(store) if enable_companion else None,

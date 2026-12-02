@@ -24,7 +24,8 @@ def secret_hash(value):
 
 
 class PairingService:
-    def __init__(self,store,origin,environment,*,lifecycle=False):
+    def __init__(self,store,origin,environment,*,lifecycle=False,certificate_issuer=None):
+        self._certificate_issuer=certificate_issuer
         self._lifecycle=lifecycle
         self._store=store
         self.origin=origin
@@ -52,6 +53,9 @@ class PairingService:
         actor=session.account
         validate_id(actor)
         context=secret_hash(session.context)
+        if self._certificate_issuer is not None and operation in ("invite","invite-approve"):
+            from montara_core.application.invitations import invitation_browser_request
+            return invitation_browser_request(self._store,self._certificate_issuer,actor,context,operation,body)
         if operation=="pair-preview" and set(body)=={"code"}:
             return self._store.preview_pairing(actor,context,secret_hash(body["code"]))
         if operation=="pair-approve" and set(body)=={"code","fingerprint","project_id","consent","rotate_device_id"}:

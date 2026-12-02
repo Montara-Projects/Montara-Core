@@ -34,6 +34,9 @@ class SQLitePairingStore(SQLiteDatabase):
         with self._connection() as db:
             db.execute("BEGIN IMMEDIATE")
             self._new_certificate(db,cert)
+            if self._invitations_enabled and db.execute(
+                    "SELECT 1 FROM remote_issued_keys WHERE fingerprint=?",(cert,)).fetchone():
+                raise ChannelDenied("invitation confirmation required")
             self._nonce_unused(db,cert,nonce)
             now=int(time.time())
             if self._lifecycle_enabled:
@@ -118,16 +121,30 @@ class SQLitePairingStore(SQLiteDatabase):
             self._nonce_unused(db,cert,nonce)
             self._new_certificate(db,cert)
             actor,project,device=row["owner_id"],row["project_id"],row["device_id"]
-            origin,environment=self._pairing_scope
             expires=int(time.time())+CREDENTIAL_TTL
-            if row["previous_fingerprint"] is not None:
-                if self._rotation_target(db,actor,project,device)!=row["previous_fingerprint"]:
-                    raise ChannelDenied("rotation changed")
-                self._rotate(db,actor,device,cert,expires)
-            else:
-                if db.execute("SELECT count(*) FROM channel_devices WHERE owner_id=? AND revoked=0",
-                              (actor,)).fetchone()[0]>=MAX_DEVICES:
-                    raise ChannelDenied("device capacity")
-                self._enroll(db,actor,project,device,origin,environment,cert,expires)
+            if self._invitations_enabled:
+                issued=db.execute("SELECT expires FROM remote_issued_keys WHERE fingerprint=?",(cert,)).fetchone()
+                if issued is not None:
+                    # An issued certificate can activate ONLY its own invitation.
+                    if not db.execute("SELECT 1 FROM remote_invitations WHERE code_hash=? "
+                            "AND certificate_sha256=? AND confirmed=0 AND expires>?",
+                            (code_hash,cert,int(time.time()))).fetchone() or issued[0]<=int(time.time()):
+                        raise ChannelDenied("invitation denied")
+                    expires=issued[0]
+                    db.execute("UPDATE remote_invitations SET confirmed=1 WHERE code_hash=?",(code_hash,))
+            self._activate_pairing(db,row,cert,expires)
             db.execute("UPDATE pairing_requests SET confirm_nonce=? WHERE code_hash=?",(nonce,code_hash))
             return {"scope":self._pair_scope(actor,project,device)}
+
+    def _activate_pairing(self,db,row,cert,expires):
+        actor,project,device=row["owner_id"],row["project_id"],row["device_id"]
+        origin,environment=self._pairing_scope
+        if row["previous_fingerprint"] is not None:
+            if self._rotation_target(db,actor,project,device)!=row["previous_fingerprint"]:
+                raise ChannelDenied("rotation changed")
+            self._rotate(db,actor,device,cert,expires)
+        else:
+            if db.execute("SELECT count(*) FROM channel_devices WHERE owner_id=? AND revoked=0",
+                          (actor,)).fetchone()[0]>=MAX_DEVICES:
+                raise ChannelDenied("device capacity")
+            self._enroll(db,actor,project,device,origin,environment,cert,expires)
