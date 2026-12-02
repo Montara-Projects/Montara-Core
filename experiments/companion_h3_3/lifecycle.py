@@ -4,7 +4,7 @@ Persistent state is private, append-only, and contains no grants. Never discover
 paths from Core; never repeat an execution after an ambiguous start.
 """
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import hashlib
 import json
 import math
@@ -882,7 +882,11 @@ def main():
     client=LifecycleClient(args.host,args.port,args.ca,credential.path/"device.crt",
                            credential.path/"device.key",scope,remote_lab=args.remote_lab,timeout=5,
                            **({"remote_service":service} if service is not None else {}))
-    client.hello()
+    # A managed credential can be superseded between CLI startup and
+    # network I/O. Serialize its hello with local rotation/recovery too.
+    with installation_lock(state.install) if profile is not None else nullcontext():
+        require_current_credential()
+        client.hello()
     if args.command=="register":
         with installation_lock(state.install):
             require_current_credential()
@@ -890,24 +894,29 @@ def main():
     elif args.command in {"discover","wait"}:
         failures=0
         while True:
-            try:
-                assignments=client.discover()
-                failures=0
-            except ChannelRejected as exc:
-                if exc.status in {400,401,403,409} or args.command=="discover":
-                    raise
-                assignments=[]
-                failures+=1
-            except ChannelError:
-                if args.command=="discover":
-                    raise
-                assignments=[]
-                failures+=1
-            with installation_lock(state.install):
+            # Managed wait must not send requests with an earlier selected
+            # generation after recovery starts. Hold the same lock only for
+            # this bounded operation, never over the idle sleep. Legacy
+            # callers retain their original network/lock ordering.
+            with installation_lock(state.install) if profile is not None else nullcontext():
                 require_current_credential()
-                for assignment in assignments:
-                    record=state.attempt(assignment)
-                    print(record["ref"]["id"])
+                try:
+                    assignments=client.discover()
+                    failures=0
+                except ChannelRejected as exc:
+                    if exc.status in {400,401,403,409} or args.command=="discover":
+                        raise
+                    assignments=[]
+                    failures+=1
+                except ChannelError:
+                    if args.command=="discover":
+                        raise
+                    assignments=[]
+                    failures+=1
+                with installation_lock(state.install) if profile is None else nullcontext():
+                    for assignment in assignments:
+                        record=state.attempt(assignment)
+                        print(record["ref"]["id"])
             if assignments or args.command=="discover" or failures>=5:
                 break
             time.sleep(poll_delay(failures,idle_profile=args.idle_profile))
