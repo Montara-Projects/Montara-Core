@@ -27,7 +27,7 @@ class RecoveryTests(unittest.TestCase):
         self.addCleanup(self.lab.doCleanups)
         self.lab.setUp()
         self.current=self.lab.now
-        self.lab.now-=86400+180
+        self.lab.now-=86400+900
         # A historically issued CA, still valid for today's successor.
         # Only synthetic scratch, never changing the OS clock.
         self.lab.client_ca=self.lab.ca("historical-client-ca")
@@ -76,7 +76,7 @@ class RecoveryTests(unittest.TestCase):
             with self.assertRaises(ChannelError):
                 p.resolve_recovery(status,self.lab.invitation(),consent=True)
             self.assertFalse((old.path/"recovery.json").exists())
-            self.lab.now=self.current
+            self.lab.now=self.current-301
             self.assertLess(bundle["expires_at"],self.lab.now)
             query=p.recovery_request()
             self.assertEqual(query,{"invitation_sha256":sha(invite["invitation"].encode("ascii")),
@@ -122,8 +122,7 @@ class RecoveryTests(unittest.TestCase):
             packet=fresh.resolve_recovery(status,third,consent=True)
             self.assertEqual(read(private(fresh.root.path/"g00000003"),"request.json")["previous"],None)
             self.assertEqual(self.snapshot(old),before)
-            # Restore test issuance time to real clock for a real TLS handshake.
-            self.lab.now=self.current
+            # New certificate is issued at real current time for TLS.
             self.finish(fresh,third,packet)
             self.assertEqual(self.snapshot(old),before)
         self.assertEqual(self.lab.authority["confirm_calls"],1)
