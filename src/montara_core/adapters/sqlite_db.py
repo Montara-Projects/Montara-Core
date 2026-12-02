@@ -240,9 +240,35 @@ _LIFECYCLE_DDL = (
 )
 _SCHEMA_9 = _SCHEMA_8 + _LIFECYCLE_DDL
 
+_INVITATION_DDL = (
+    """CREATE TABLE remote_invitations (
+        code_hash TEXT PRIMARY KEY NOT NULL CHECK(length(code_hash)=64),
+        owner_id TEXT NOT NULL REFERENCES accounts(id),
+        session_hash TEXT NOT NULL CHECK(length(session_hash)=64),
+        project_id TEXT NOT NULL REFERENCES projects(id),
+        device_id TEXT NOT NULL,
+        previous_fingerprint TEXT REFERENCES channel_credentials(fingerprint),
+        expires INTEGER NOT NULL,
+        csr_sha256 TEXT,
+        confirmation_hash TEXT,
+        certificate_sha256 TEXT REFERENCES remote_issued_keys(fingerprint),
+        certificate TEXT,
+        confirmed INTEGER NOT NULL DEFAULT 0 CHECK(confirmed IN (0,1))
+    )""",
+    """CREATE TABLE remote_issued_keys (
+        fingerprint TEXT PRIMARY KEY NOT NULL CHECK(length(fingerprint)=64),
+        spki_sha256 TEXT NOT NULL UNIQUE CHECK(length(spki_sha256)=64),
+        expires INTEGER NOT NULL
+    )""",
+)
+_SCHEMA_10 = _SCHEMA_9 + _INVITATION_DDL
+
 
 class SQLiteDatabase:
-    def __init__(self, path: Path, *, enable_companion=False, enable_channel=False, pairing_scope=None, enable_lifecycle=False) -> None:
+    def __init__(self, path: Path, *, enable_companion=False, enable_channel=False, pairing_scope=None, enable_lifecycle=False, enable_invitations=False) -> None:
+        if enable_invitations and not enable_lifecycle:
+            raise StorageError("invitations require lifecycle")
+        self._invitations_enabled = enable_invitations
         if enable_lifecycle and pairing_scope is None:
             raise StorageError("lifecycle requires pairing")
         self._lifecycle_enabled = enable_lifecycle
@@ -399,7 +425,19 @@ class SQLiteDatabase:
                     connection.execute("SELECT origin,environment FROM pairing_scope WHERE singleton=1").fetchone()
                     != self._pairing_scope):
                     raise StorageError("incompatible lifecycle scope")
-            elif (version not in (SCHEMA_VERSION,6,7,8)
+                if self._invitations_enabled:
+                    for statement in _INVITATION_DDL:
+                        connection.execute(statement)
+                    connection.execute("PRAGMA user_version = 10")
+                    version = 10
+            if version == 10 and self._invitations_enabled:
+                self._validate_schema(connection, _SCHEMA_10)
+                if (connection.execute("PRAGMA foreign_key_check").fetchone() or
+                    connection.execute("SELECT origin,environment FROM pairing_scope WHERE singleton=1").fetchone()
+                    != self._pairing_scope):
+                    raise StorageError("incompatible invitation scope")
+            elif (version not in (SCHEMA_VERSION,6,7,8,9)
+                  or (version == 9 and not self._lifecycle_enabled)
                   or (version == 6 and not self._companion_enabled)
                   or (version == 7 and not self._channel_enabled)
                   or (version == 8 and self._pairing_scope is None)):
