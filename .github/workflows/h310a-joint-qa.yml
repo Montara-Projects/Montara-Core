@@ -1,0 +1,104 @@
+name: H3.10a joint installed Core and real frontal (no AV)
+on:
+  push:
+    branches: ['quasimodo-002/h310a-joint']
+    paths: ['.github/workflows/h310a-joint-qa.yml']
+permissions:
+  contents: read
+jobs:
+  focal:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Exact candidate and QA-only additions
+        shell: bash
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD^)" = "2dc1a81689d2055530a5c6c93190ee9addf40ef8"
+          test "$(git rev-parse HEAD^1^{tree})" = "b0647da1db7ce0e4c4f1f0d28ec3ca9f224b0908"
+          test "$(git rev-parse HEAD:qa/h310a_joint.py)" = "e3719fd51635f0bbc98dac90f8e1741de20c445e"
+          test "$(git diff --name-only HEAD^ HEAD | sort)" = "$(printf '%s\n' .github/workflows/h310a-joint-qa.yml qa/h310a_joint.py | sort)"
+          echo EXACT_FINAL_AND_QA_ONLY=PASS
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 2dc1a81689d2055530a5c6c93190ee9addf40ef8
+          path: candidate-source
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12.12'
+      - name: Six authenticated locked wheels and Ubuntu NGINX packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C candidate-source rev-parse HEAD)" = "2dc1a81689d2055530a5c6c93190ee9addf40ef8"
+          test "$(git -C candidate-source rev-parse HEAD^{tree})" = "b0647da1db7ce0e4c4f1f0d28ec3ca9f224b0908"
+          d=$(mktemp -d "$RUNNER_TEMP/h310a-package.XXXXXXXX")
+          mkdir "$d/wheels"
+          python -I -c 'import json,sys; from pathlib import Path; lock=json.loads(Path(sys.argv[1]).read_text()); Path(sys.argv[2]).write_text(lock["build_lock"]+lock["oidc_lock"])' candidate-source/release/manifests/h2.7-python-lock.json "$d/locks"
+          python -I -m pip --isolated download --require-hashes --only-binary=:all: --no-deps -r "$d/locks" -d "$d/wheels"
+          test "$(find "$d/wheels" -maxdepth 1 -name '*.whl' | wc -l)" = 6
+          echo "PACKAGE_SCRATCH=$d" >> "$GITHUB_ENV"
+          sudo apt-get update -qq
+          n=$(mktemp -d /tmp/h310a-nginx.XXXXXXXX)
+          chmod 755 "$n"
+          cd "$n"
+          apt-get download nginx libnginx-mod-stream
+          for pkg in *.deb; do dpkg-deb -f "$pkg" Package Version; dpkg-deb -x "$pkg" "$n/root"; done
+          test -x "$n/root/usr/sbin/nginx"
+          test -f "$n/root/usr/lib/nginx/modules/ngx_stream_module.so"
+          echo "H310A_NGINX=$n" >> "$GITHUB_ENV"
+      - name: Build only exact final Linux control wheel and install via recipe offline
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          py=$(realpath "$(command -v python)")
+          d="$PACKAGE_SCRATCH"
+          script="$PWD/candidate-source/release/wan-h3.10a/core-package"
+          pin=2dc1a81689d2055530a5c6c93190ee9addf40ef8
+          tree=b0647da1db7ce0e4c4f1f0d28ec3ca9f224b0908
+          bash "$script/prepare.sh" "$PWD/candidate-source" "$pin" "$tree" "$py" "$d/wheels" "$d/bundle"
+          sha=$(sha256sum "$d/bundle/manifest.json" | cut -d' ' -f1)
+          bash "$script/install.sh" "$d/bundle" "$sha" "$pin" "$tree" "$py" "$d/slot"
+          for f in experiments/remote_h39_pilot/core_start.py experiments/remote_h39_pilot/persistent_issuer.py experiments/remote_h39_credentials/issuer.py; do cmp "$d/slot/$f" "candidate-source/$f"; done
+          echo INSTALLED_SCRIPTS_EXACT=PASS
+      - name: Joint actual Core behind NGINX in isolated namespace
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          ns="h310a-qa-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          stage=$(mktemp -d /tmp/h310a-qa.XXXXXXXX)
+          chmod 0711 "$stage"
+          owned=0
+          cleanup(){
+            if [ "$owned" = 1 ]; then
+              pids=$(sudo -n ip netns pids "$ns")
+              if [ -n "$pids" ]; then
+                echo NAMESPACE_HAS_PROCESSES=FAIL
+                for p in $pids; do sudo -n kill -TERM "$p" 2>/dev/null || true; done
+                sleep 1
+                for p in $(sudo -n ip netns pids "$ns"); do sudo -n kill -KILL "$p" 2>/dev/null || true; done
+                sudo -n ip netns del "$ns"; owned=0
+                return 1
+              fi
+              sudo -n ip netns del "$ns"; owned=0
+            fi
+          }
+          trap cleanup EXIT
+          sudo -n ip netns add "$ns"; owned=1
+          sudo -n ip -n "$ns" link set lo up
+          test "$(sudo -n ip -n "$ns" -o link show | wc -l)" = 1
+          test -z "$(sudo -n ip -n "$ns" route show default)"
+          test -z "$(sudo -n ip -n "$ns" -6 route show default)"
+          echo NETWORK_LOOPBACK_ONLY=PASS
+          sudo -n ip netns exec "$ns" runuser -u "$(id -un)" -- env PATH="$PATH" GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted "$PACKAGE_SCRATCH/slot/venv/bin/python" -I -B "$GITHUB_WORKSPACE/qa/h310a_joint.py" "$GITHUB_WORKSPACE/candidate-source" "$PACKAGE_SCRATCH/slot" "$stage" "$H310A_NGINX/root/usr/sbin/nginx" "$H310A_NGINX/root/usr/lib/nginx/modules/ngx_stream_module.so"
+          cleanup
+          trap - EXIT
+          sudo -n rm -rf -- "$stage"
+          echo NAMESPACE_TEARDOWN=PASS
