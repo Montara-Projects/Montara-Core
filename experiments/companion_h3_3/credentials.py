@@ -19,7 +19,7 @@ from uuid import uuid4
 
 from client import (ChannelError, LifecycleClient, RemoteService, ALL_CAPS,
                     LIFECYCLE, check, exact_dict, sha_value, validate_scope,
-                    validate_remote_endpoint, private_key, _unique)
+                    validate_remote_endpoint, remote_service_option, private_key, _unique)
 from pairing import PairingClient, load_scope, persist_scope, secret
 from lifecycle import private, installation_lock, read, write
 from local import exclusive, regular, link_at, unlink_at, mkdir_at, sync_dir
@@ -366,7 +366,7 @@ class CredentialProfile:
         return bundle
 
     def hello(self,folder,scope,host,port):
-        validate_remote_endpoint(host,port)
+        validate_remote_endpoint(host,port,service=self.service)
         self.configuration(scope)
         check(sha(trusted_pem(self.ca))==self.config["server_ca_sha256"],"server CA changed")
         client=LifecycleClient(host,port,self.ca,folder.path/"device.crt",folder.path/"device.key",
@@ -525,13 +525,14 @@ def main():
     parser.add_argument("--issuer-ca",required=True,type=Path)
     parser.add_argument("--service-name",required=True)
     parser.add_argument("--service-port",type=int,default=443)
+    parser.add_argument("--pilot-endpoint",help="explicit fixed public IPv4:port, future authorized pilot only")
     parser.add_argument("--host",required=True)
     parser.add_argument("--port",required=True,type=int)
     parser.add_argument("action",choices=("prepare","complete","recover","abandon","recovery-request","resolve"))
     args=parser.parse_args()
     check(sys.stdin.isatty() and sys.stdout.isatty(),"interactive terminal required")
-    validate_remote_endpoint(args.host,args.port)
-    service=RemoteService(args.service_name,args.service_port)
+    service=remote_service_option(args.service_name,args.service_port,args.pilot_endpoint)
+    validate_remote_endpoint(args.host,args.port,service=service)
     profile=CredentialProfile(args.credential_profile,args.state,args.ca,args.issuer_ca,service)
     with installation_lock(profile.state):
         if args.action=="prepare":

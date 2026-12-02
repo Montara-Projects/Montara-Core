@@ -156,13 +156,14 @@ def validate_endpoint(host, port, remote_lab):
 
 @dataclass(frozen=True)
 class RemoteService:
-    """Trusted, explicit laboratory service identity, independent of dial route.
+    """Trusted, explicit service identity, independent of dial route.
 
     The operator supplies this configuration and the product CA separately
     from the peer/relay. It is not inferred from a URL, response or scope.
     """
     name: str
     port: int = 443
+    pilot_endpoint: tuple[str,int] | None = None
 
     def __post_init__(self):
         check(isinstance(self.name,str) and self.name.isascii() and len(self.name)<=253,
@@ -172,18 +173,56 @@ class RemoteService:
                                      for v in labels) and not labels[-1].isdigit(),
               "invalid remote service identity")
         check(type(self.port) is int and 1<=self.port<=65535,"invalid remote service port")
+        if self.pilot_endpoint is not None:
+            check(type(self.pilot_endpoint) is tuple and len(self.pilot_endpoint)==2,"invalid pilot endpoint")
+            validate_pilot_endpoint(*self.pilot_endpoint)
 
     @property
     def authority(self):
         return self.name if self.port==443 else f"{self.name}:{self.port}"
 
 
-def remote_service_option(name, port):
-    check(name is not None or port is None,"service port requires service name")
-    return None if name is None else RemoteService(name,443 if port is None else port)
+def validate_pilot_endpoint(host,port):
+    """Fixed numeric public-unicast route; not authorization to deploy WAN."""
+    check(isinstance(host,str) and type(port) is int and 1<=port<=65535,
+          "invalid pilot endpoint")
+    try:
+        addr=ipaddress.IPv4Address(host)
+        # Be conservative across Python versions: explicitly exclude IANA
+        # protocol/benchmark/documentation and transition networks too.
+        excluded=("0.0.0.0/8","100.64.0.0/10","192.0.0.0/24","192.0.2.0/24",
+                  "192.88.99.0/24","198.18.0.0/15","198.51.100.0/24","203.0.113.0/24",
+                  "224.0.0.0/4","240.0.0.0/4")
+        check(str(addr)==host and addr.is_global and not
+              (addr.is_private or addr.is_reserved or addr.is_multicast or addr.is_loopback or
+               addr.is_link_local or addr.is_unspecified) and
+              not any(addr in ipaddress.IPv4Network(net) for net in excluded),
+              "public unicast IPv4 required for pilot")
+    except (ValueError,TypeError):
+        raise ChannelError("invalid pilot endpoint") from None
 
 
-def validate_remote_endpoint(host,port):
+def remote_service_option(name,port,pilot_endpoint=None):
+    check(name is not None or (port is None and pilot_endpoint is None),
+          "service options require service name")
+    endpoint=None
+    if pilot_endpoint is not None:
+        check(isinstance(pilot_endpoint,str) and pilot_endpoint.count(":")==1,
+              "pilot endpoint must be numeric IPv4:port")
+        host,raw=pilot_endpoint.split(":")
+        check(raw.isascii() and raw.isdecimal() and 1<=len(raw)<=5 and
+              str(int(raw))==raw,"invalid pilot port")
+        endpoint=(host,int(raw))
+    return None if name is None else RemoteService(name,443 if port is None else port,endpoint)
+
+
+def validate_remote_endpoint(host,port,*,service=None):
+    if service is not None:
+        check(type(service) is RemoteService,"invalid remote profile")
+        if service.pilot_endpoint is not None:
+            validate_pilot_endpoint(host,port)
+            check((host,port)==service.pilot_endpoint,"dial does not match explicit pilot endpoint")
+            return
     # No resolver, public address, IPv6, URL, proxy, wildcard or implicit route.
     check(isinstance(host,str),"numeric laboratory endpoint required")
     try:
@@ -234,7 +273,7 @@ class TLSMetadataTransport:
         else:
             check(type(remote_service) is RemoteService and remote_lab is False,
                   "remote service and legacy remote lab are mutually exclusive")
-            validate_remote_endpoint(host,port)
+            validate_remote_endpoint(host,port,service=remote_service)
         self.remote_service=remote_service
         check(type(timeout) in {int,float} and 0 < timeout <= 60, "invalid timeout")
         self.host, self.port, self.timeout = host, port, timeout

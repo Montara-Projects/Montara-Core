@@ -800,6 +800,7 @@ def main():
     parser.add_argument("--remote-lab",action="store_true")
     parser.add_argument("--service-name",help="explicit laboratory DNS service identity")
     parser.add_argument("--service-port",type=int,help="logical HTTPS service port (default 443)")
+    parser.add_argument("--pilot-endpoint",help="explicit fixed public IPv4:port, future authorized pilot only")
     parser.add_argument("--idle-profile",choices=("legacy","attended"),default="legacy",
                         help="experimental remote wait cadence only")
     parser.add_argument("--short-workspace",action="store_true",help="managed compatible slot only")
@@ -822,11 +823,13 @@ def main():
     retire.add_argument("binding")
     retire.add_argument("attempt")
     args=parser.parse_args()
-    service=remote_service_option(args.service_name,args.service_port)
+    service=remote_service_option(args.service_name,args.service_port,args.pilot_endpoint)
     require(service is None or not args.remote_lab,"conflicting laboratory profiles")
     require(args.credential_profile is None or (args.credential_dir is None and service is not None and args.issuer_ca is not None),
             "managed profile requires remote service and client CA, no legacy directory")
     require(args.issuer_ca is None or args.credential_profile is not None,"client CA requires managed profile")
+    require(args.pilot_endpoint is None or args.credential_profile is not None,
+            "pilot requires managed credential profile")
     require(args.idle_profile=="legacy" or (service is not None and args.command=="wait"),
             "attended profile is only for explicit remote wait")
     if args.command=="retire-local":
