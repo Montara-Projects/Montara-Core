@@ -5,8 +5,9 @@ tests. Old historical confirmation outcomes are fixtures, not a Core test.
 Only successor activation uses real TLS; no WAN dial, Core, Engine or AV.
 """
 import json
-import os
-from pathlib import Path
+import io
+import sys
+from contextlib import redirect_stdout
 import unittest
 from unittest.mock import MagicMock, patch
 from uuid import uuid4
@@ -164,7 +165,34 @@ class RecoveryTests(unittest.TestCase):
             self.assertEqual(self.snapshot(old),snapshot)
             self.assertEqual((old_active.path/"device.key").read_bytes(),active_key)
         self.assertEqual(self.lab.authority["confirm_calls"],1)
+        if outcome=="confirmed":
+            self.managed_wait_fence(reopened)
         print("H39C_ROTATION_"+outcome.upper()+"=PASS; PREDECESSOR=PASS; NO_FALLBACK=PASS; REAL_NEW_TLS=PASS",flush=True)
+
+    def managed_wait_fence(self,profile):
+        # Reuse the newly active TLS credential. During idle sleep (outside
+        # the lock) prepare a successor. Old wait must stop BEFORE another
+        # network discover, not merely before recording its response.
+        import lifecycle
+        calls=[]
+        original=LifecycleClient.discover
+        def observed(client):
+            calls.append(1)
+            return original(client)
+        def rotate_while_idle(_):
+            with installation_lock(profile.state):
+                profile.prepare(self.lab.invitation())
+        with self.lab.server() as port:
+            argv=["lifecycle.py","--state",str(self.lab.state),"--credential-profile",str(self.lab.profile_dir),
+                  "--ca",str(self.lab.server_ca[2]),"--issuer-ca",str(self.lab.client_ca[2]),
+                  "--service-name",prior.SERVICE.name,"--host","127.0.0.1","--port",str(port),
+                  "--idle-profile","attended","wait"]
+            with patch.object(sys,"argv",argv),redirect_stdout(io.StringIO()), \
+                 patch.object(LifecycleClient,"discover",observed),patch("lifecycle.time.sleep",side_effect=rotate_while_idle):
+                with self.assertRaises(ChannelError):
+                    lifecycle.main()
+        self.assertEqual(calls,[1])
+        print("H39C_MANAGED_IDLE_FENCE=PASS; STALE_DISCOVER=0",flush=True)
 
     def test_pilot_route_keeps_profile_identity(self):
         with installation_lock(self.profile.state):
