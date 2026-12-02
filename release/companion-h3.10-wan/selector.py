@@ -105,6 +105,13 @@ def recovery(root):
     return {"handoff_sha256":sha(marker),"report_sha256":sha(report),
             "predecessor_record_sha256":sha(predecessor_record(root))}
 
+def completed_predecessor(root):
+    # The accepted physical run already created this stable installation lock.
+    # Never let the historical verifier silently recreate a missing lock.
+    lock=pkg.plain(root/"state/companion.lock")
+    need(lock.is_file() and lock.stat().st_size==1,"historical lock missing or invalid")
+    return recovery(root)
+
 def shared(root):
     need(sys.platform=="win32" and sys.flags.isolated and sys.flags.dont_write_bytecode
          and sys.getwindowsversion().build==19045 and not ctypes.windll.shell32.IsUserAnAdmin(),
@@ -112,6 +119,7 @@ def shared(root):
     need(root.name=="MontaraV2Lab","original root name")
     pkg.plain(root);environment(root)
     old,slot,py=original(root)
+    completed_predecessor(root)
     recipe=root/"updates"/OLD_RECIPE/"recipe"
     checkout(recipe,OLD_RECIPE,OLD_TREE)
     # Run the accredited predecessor verifier in its own sealed interpreter;
@@ -185,10 +193,15 @@ def verify_installed_candidate(root,expected):
 def admit(root,expected):
     return verify_installed_candidate(root,expected)
 
-if __name__=="__main__":
-    if len(sys.argv)!=5 or sys.argv[1]!="verify":
-        raise SystemExit("verify ROOT CANDIDATE RECIPE_COMMIT only")
+def main():
+    need(len(sys.argv)==5 and sys.argv[1]=="verify","verify ROOT CANDIDATE RECIPE_COMMIT only")
     root=Path(sys.argv[2]).absolute()
     need(recipe_identity(root)[1]==sys.argv[4],"reviewed recipe pin")
     admit(root,sys.argv[3])
     print("WAN_INSTALLED_SELECTOR=PASS; NO_NETWORK; NO_RENDER")
+
+if __name__=="__main__":
+    try:main()
+    except (Exception,KeyboardInterrupt) as exc:
+        print("WAN_SELECTOR_STOP="+type(exc).__name__+"; PRESERVE; NO_RETRY",file=sys.stderr,flush=True)
+        raise SystemExit(1) from None

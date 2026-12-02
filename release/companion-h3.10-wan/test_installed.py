@@ -60,6 +60,21 @@ class Closure(unittest.TestCase):
             (root/"state/continuation-v1.json").write_text(json.dumps({"new_candidate":sel.OLD,"new_recipe":sel.OLD_RECIPE,"new_run":"a"*32}))
             with self.assertRaises((OSError,pkg.PackageRefused)):
                 sel.recovery(root)
+    def test_missing_historical_lock_is_not_created(self):
+        from tempfile import TemporaryDirectory
+        with TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve()
+            (root/"state").mkdir()
+            lock=root/"state/companion.lock"
+            with patch.object(sel,"recovery",side_effect=AssertionError("must stop before closure")):
+                with self.assertRaises((OSError,pkg.PackageRefused)):
+                    sel.completed_predecessor(root)
+            self.assertFalse(lock.exists())
+            lock.write_bytes(b"")
+            with patch.object(sel,"recovery",side_effect=AssertionError("must stop before closure")):
+                with self.assertRaises(pkg.PackageRefused):
+                    sel.completed_predecessor(root)
+            self.assertEqual(lock.read_bytes(),b"")
     def test_old_digest_refused_before_profile(self):
         with patch.object(sel,"shared",side_effect=AssertionError("must not reach profile")):
             with self.assertRaises(pkg.PackageRefused):
