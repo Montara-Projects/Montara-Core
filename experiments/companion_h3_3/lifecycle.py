@@ -4,7 +4,7 @@ Persistent state is private, append-only, and contains no grants. Never discover
 paths from Core; never repeat an execution after an ambiguous start.
 """
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import hashlib
 import json
 import math
@@ -800,6 +800,7 @@ def main():
     parser.add_argument("--remote-lab",action="store_true")
     parser.add_argument("--service-name",help="explicit laboratory DNS service identity")
     parser.add_argument("--service-port",type=int,help="logical HTTPS service port (default 443)")
+    parser.add_argument("--pilot-endpoint",help="explicit fixed public IPv4:port, future authorized pilot only")
     parser.add_argument("--idle-profile",choices=("legacy","attended"),default="legacy",
                         help="experimental remote wait cadence only")
     parser.add_argument("--short-workspace",action="store_true",help="managed compatible slot only")
@@ -822,11 +823,13 @@ def main():
     retire.add_argument("binding")
     retire.add_argument("attempt")
     args=parser.parse_args()
-    service=remote_service_option(args.service_name,args.service_port)
+    service=remote_service_option(args.service_name,args.service_port,args.pilot_endpoint)
     require(service is None or not args.remote_lab,"conflicting laboratory profiles")
     require(args.credential_profile is None or (args.credential_dir is None and service is not None and args.issuer_ca is not None),
             "managed profile requires remote service and client CA, no legacy directory")
     require(args.issuer_ca is None or args.credential_profile is not None,"client CA requires managed profile")
+    require(args.pilot_endpoint is None or args.credential_profile is not None,
+            "pilot requires managed credential profile")
     require(args.idle_profile=="legacy" or (service is not None and args.command=="wait"),
             "attended profile is only for explicit remote wait")
     if args.command=="retire-local":
@@ -879,7 +882,11 @@ def main():
     client=LifecycleClient(args.host,args.port,args.ca,credential.path/"device.crt",
                            credential.path/"device.key",scope,remote_lab=args.remote_lab,timeout=5,
                            **({"remote_service":service} if service is not None else {}))
-    client.hello()
+    # A managed credential can be superseded between CLI startup and
+    # network I/O. Serialize its hello with local rotation/recovery too.
+    with installation_lock(state.install) if profile is not None else nullcontext():
+        require_current_credential()
+        client.hello()
     if args.command=="register":
         with installation_lock(state.install):
             require_current_credential()
@@ -887,24 +894,29 @@ def main():
     elif args.command in {"discover","wait"}:
         failures=0
         while True:
-            try:
-                assignments=client.discover()
-                failures=0
-            except ChannelRejected as exc:
-                if exc.status in {400,401,403,409} or args.command=="discover":
-                    raise
-                assignments=[]
-                failures+=1
-            except ChannelError:
-                if args.command=="discover":
-                    raise
-                assignments=[]
-                failures+=1
-            with installation_lock(state.install):
+            # Managed wait must not send requests with an earlier selected
+            # generation after recovery starts. Hold the same lock only for
+            # this bounded operation, never over the idle sleep. Legacy
+            # callers retain their original network/lock ordering.
+            with installation_lock(state.install) if profile is not None else nullcontext():
                 require_current_credential()
-                for assignment in assignments:
-                    record=state.attempt(assignment)
-                    print(record["ref"]["id"])
+                try:
+                    assignments=client.discover()
+                    failures=0
+                except ChannelRejected as exc:
+                    if exc.status in {400,401,403,409} or args.command=="discover":
+                        raise
+                    assignments=[]
+                    failures+=1
+                except ChannelError:
+                    if args.command=="discover":
+                        raise
+                    assignments=[]
+                    failures+=1
+                with installation_lock(state.install) if profile is None else nullcontext():
+                    for assignment in assignments:
+                        record=state.attempt(assignment)
+                        print(record["ref"]["id"])
             if assignments or args.command=="discover" or failures>=5:
                 break
             time.sleep(poll_delay(failures,idle_profile=args.idle_profile))
