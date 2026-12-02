@@ -4,7 +4,10 @@ The synthetic peer fixture models an already-authorized invitation and
 atomic confirmation. Real CSR/key/cert/private storage and TLS are used;
 Core's authority, ledger and relay are reserved for the combined gate.
 """
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stdout
+import io
+import sys
+from unittest.mock import patch
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import hashlib
@@ -145,6 +148,8 @@ class CredentialTests(unittest.TestCase):
                     authority["hello_calls"]+=1
                     if fp==authority["active"]:
                         result={"protocol":1,"capabilities":body["capabilities"],"scope":owner.scope}
+                elif self.path=="/companion/v1/discover" and fp==authority["active"]:
+                    result={"assignments":[]}
                 status=200 if result is not None else 403
                 raw=json.dumps(result).encode("ascii") if result is not None else b""
                 self.send_response(status)
@@ -253,8 +258,48 @@ class CredentialTests(unittest.TestCase):
             self.assertEqual((folder/"device.crt").read_bytes(),old_cert)
             self.assertFalse((second/"confirmation.secret").exists())
         self.assertEqual(self.authority["confirm_calls"],2)
+        # Actual managed lifecycle CLI selects the new generation, preserving
+        # the same local state and scope; no render and no manual slot path.
+        import lifecycle
+        with self.server() as port:
+            argv=["lifecycle.py","--state",str(self.state),"--credential-profile",str(self.profile_dir),
+                  "--ca",str(self.server_ca[2]),"--issuer-ca",str(self.client_ca[2]),
+                  "--service-name",SERVICE.name,"--host","127.0.0.1","--port",str(port),"discover"]
+            with patch.object(sys,"argv",argv),redirect_stdout(io.StringIO()):
+                lifecycle.main()
+        # Expiration prevents operational selection, but an approved new
+        # invitation can prepare a renewal of the same stable scope.
+        self.now+=86401
+        with installation_lock(fresh.state):
+            with self.assertRaises(ChannelError):
+                fresh.selected()
+            expired_renewal=fresh.prepare(self.invitation())
+            self.assertTrue(expired_renewal["csr"])
+            fresh.abandon_unconfirmed(consent=True)
         print("H39B_CSR_KEY_INSTALL=PASS; ACK_RECOVER_HELLO_ONLY=PASS; ROTATION_SCOPE=PASS; "
               "OLD_PEER_DENIED=PASS; CUSTODY=PASS; AV_RENDERS=0",flush=True)
+
+    def test_uncertain_confirmation_cannot_replay_or_fallback(self):
+        profile=self.profile()
+        invite=self.invitation()
+        with installation_lock(profile.state):
+            packet=profile.prepare(invite)
+            profile.install(self.approve(packet,invite))
+        # The server deliberately has no authorization for this synthetic
+        # invitation. A negative confirm and later hello cannot activate it.
+        with self.server() as port,installation_lock(profile.state):
+            with self.assertRaises(ChannelError):
+                profile.confirm(invite,"127.0.0.1",port,consent=True)
+            with self.assertRaises(ChannelError):
+                self.profile().recover("127.0.0.1",port)
+            with self.assertRaises(ChannelError):
+                profile.selected()
+            with self.assertRaises(ChannelError):
+                profile.prepare(self.invitation())
+            self.assertTrue((profile.root.path/"g00000001/confirm-intent.json").exists())
+            self.assertFalse((profile.root.path/"g00000001/active.json").exists())
+        self.assertEqual(self.authority["confirm_calls"],1)
+        print("H39B_UNCERTAIN_FAIL_CLOSED=PASS; NO_REPLAY=PASS; AV_RENDERS=0",flush=True)
 
     def test_expired_unconfirmed_abandon_and_trust_binding(self):
         profile=self.profile()
