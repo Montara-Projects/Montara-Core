@@ -216,19 +216,40 @@ class CredentialProfile:
                   "invitation owner/project context changed")
         return config
 
-    def generations(self):
+    @staticmethod
+    def check_resolution(status,req,issued):
+        check(exact_dict(status,{"scope","certificate_sha256","previous_fingerprint","state","expires_at"})
+              and status["scope"]==req["scope"] and
+              status["certificate_sha256"]==issued["certificate_sha256"] and
+              status["previous_fingerprint"]==req["previous"] and
+              type(status["expires_at"]) is int and status["expires_at"]==issued["expires_at"] and
+              status["state"] in ("confirmed","unconfirmed"),"recovery status does not match local intent")
+        return status["certificate_sha256"] if status["state"]=="confirmed" else req["previous"]
+
+    def _history(self):
+        """Read the entire append-only chain without treating a resolution as active.
+
+        The anchor is correlation for the next owner-authorized invitation,
+        never a selectable credential. A recovery fence survives interruption
+        and abandonment of subsequent unconfirmed generations.
+        """
         cfg=self.configuration()
         entries=sorted(p.name for p in self.root.path.iterdir() if p.name!=PROFILE)
         check(len(entries)<=MAX_GENERATIONS and
               entries==[f"g{i:08d}" for i in range(1,len(entries)+1)],"credential generation sequence")
         previous=None
         pending=None
+        anchor=None
+        required_scope=None
+        resolution=None
         for index,name in enumerate(entries):
             folder=private(self.root.path/name)
             req=optional(folder,"request.json")
             active=optional(folder,"active.json")
             abandoned=optional(folder,"abandoned.json")
-            check(not (active is not None and abandoned is not None) and pending is None,"credential history conflict")
+            resolved=optional(folder,"recovery.json")
+            check(sum(x is not None for x in (active,abandoned,resolved))<=1 and pending is None,
+                  "credential history conflict")
             if req is None:
                 check(index==len(entries)-1 and not list(folder.path.iterdir()),"incomplete credential generation")
                 pending=(folder,None)
@@ -238,11 +259,23 @@ class CredentialProfile:
                   type(req["invitation_expires_at"]) is int,"invalid generation request")
             scope=validate_scope(req["scope"])
             check(cfg["owner_context"]=={k:scope[k] for k in ("owner","project","origin","environment")} and
-                  req["previous"]==(None if previous is None else previous[2]["certificate_sha256"]) and
-                  (previous is None or scope==previous[1]["scope"]),"credential predecessor or scope changed")
+                  req["previous"]==anchor and (required_scope is None or scope==required_scope),
+                  "credential predecessor or scope changed")
             if abandoned is not None:
                 check(abandoned=={"reason":"never-confirmed"} and optional(folder,"confirm-intent.json") is None,
                       "ambiguous abandoned credential")
+            elif resolved is not None:
+                issued=read(folder,"issued.json")
+                check(exact_dict(issued,{"certificate_sha256","expires_at","scope"}) and
+                      issued["scope"]==scope and sha_value(issued["certificate_sha256"]) and
+                      read(folder,"confirm-intent.json")=={"certificate_sha256":issued["certificate_sha256"]},
+                      "invalid resolved intent")
+                check(exact_dict(resolved,{"schema","invitation_sha256","status"}) and
+                      type(resolved["schema"]) is int and resolved["schema"]==1 and
+                      resolved["invitation_sha256"]==req["invitation_sha256"],"invalid recovery marker")
+                anchor=self.check_resolution(resolved["status"],req,issued)
+                required_scope=scope
+                resolution=(folder,req,resolved["status"])
             elif active is not None:
                 issued=read(folder,"issued.json")
                 check(exact_dict(active,{"certificate_sha256","scope"}) and
@@ -250,14 +283,21 @@ class CredentialProfile:
                       read(folder,"confirm-intent.json")=={"certificate_sha256":active["certificate_sha256"]},
                       "invalid activation record")
                 previous=(folder,req,active)
+                anchor=active["certificate_sha256"]
+                required_scope=scope
+                resolution=None
             else:
                 pending=(folder,req)
-        return previous,pending,len(entries)
+        return previous,pending,len(entries),anchor,required_scope,resolution
+
+    def generations(self):
+        return self._history()[:3]
 
     def prepare(self,invitation):
         scope=checked_invitation(invitation,self.now())
         self.configuration(scope)
-        previous,pending,count=self.generations()
+        previous,pending,count,anchor,required_scope,resolution=self._history()
+        check(required_scope is None or scope==required_scope,"recovery or renewal changes device or scope")
         if previous is not None:
             old_folder,old_req,old_active=previous
             check(scope==old_req["scope"],"renewal changes device or scope")
@@ -268,7 +308,7 @@ class CredentialProfile:
                   "previous credential changed")
         req={"schema":1,"invitation_sha256":sha(invitation["invitation"].encode("ascii")),
              "invitation_expires_at":invitation["expires_at"],"scope":scope,
-             "previous":None if previous is None else previous[2]["certificate_sha256"]}
+             "previous":anchor}
         if pending is None:
             # Never reuse an earlier invitation with a different key.
             for i in range(1,count+1):
@@ -391,9 +431,72 @@ class CredentialProfile:
         write(folder,"abandoned.json",{"reason":"never-confirmed"})
         erase_confirmation(folder)
 
+    def _recovery_source(self):
+        """Current uncertain intent, or last resolution awaiting continuation."""
+        _,pending,_,_,_,resolution=self._history()
+        if pending is not None and pending[1] is not None:
+            folder,req=pending
+            if optional(folder,"confirm-intent.json") is not None:
+                return folder,req,None
+        check(resolution is not None,"no uncertain confirmation to resolve")
+        return resolution
+
+    def _recovery_evidence(self):
+        folder,req,existing=self._recovery_source()
+        ready=read(folder,"ready.json")
+        check(exact_dict(ready,{"csr_sha256","confirmation_sha256"}) and
+              all(sha_value(v) for v in ready.values()),"invalid CSR journal")
+        # Expired candidate still must match its original private key, CSR,
+        # explicit CA and issuance journal. Expiration is not an outcome.
+        bundle=self.installed_bundle(folder,{**req,**ready},allow_expired=True)
+        check(read(folder,"confirm-intent.json")=={"certificate_sha256":bundle["certificate_sha256"]},
+              "recovery requires exact confirmation intent")
+        return folder,req,bundle,existing
+
+    def recovery_request(self):
+        _,req,bundle,_=self._recovery_evidence()
+        return {"invitation_sha256":req["invitation_sha256"],
+                "certificate_sha256":bundle["certificate_sha256"],"scope":req["scope"],"consent":True}
+
+    def resolve_recovery(self,status,invitation,*,consent):
+        """Consume explicit owner-supplied correlation; NEVER activate from it.
+
+        Core alone determines whether the old invitation can be recovered
+        and whether a successor confirmation is authorized. A copied status
+        is not signed proof; even a forged status cannot select old keys.
+        """
+        check(consent is True,"local recovery consent required")
+        folder,req,bundle,existing=self._recovery_evidence()
+        self.check_resolution(status,req,bundle)
+        check(self.now()>=req["invitation_expires_at"],"original invitation still within TTL")
+        scope=checked_invitation(invitation,self.now())
+        check(scope==req["scope"] and
+              sha(invitation["invitation"].encode("ascii"))!=req["invitation_sha256"],
+              "recovery requires new invitation for the same device")
+        # Before recording resolution, reject reuse of any historical invite
+        # and a competing partially prepared generation. Same fresh invite
+        # resumes after interruption without generating another key.
+        _,pending,count,_,_,_=self._history()
+        digest=sha(invitation["invitation"].encode("ascii"))
+        for index in range(1,count+1):
+            entry=private(self.root.path/f"g{index:08d}")
+            old=optional(entry,"request.json")
+            if old is not None and old["invitation_sha256"]==digest:
+                check(existing is not None and pending is not None and entry.path==pending[0].path and
+                      old["scope"]==scope and old["invitation_expires_at"]==invitation["expires_at"] and
+                      optional(entry,"confirm-intent.json") is None,"recovery invitation already used")
+        if existing is None:
+            write(folder,"recovery.json",{"schema":1,"invitation_sha256":req["invitation_sha256"],"status":status})
+        else:
+            check(existing==status,"recovery status conflict; preserve history")
+        # No deletion, no active marker, no old scope adoption. A crash here
+        # leaves an explicit fence, and prepare/resolve may continue later.
+        return self.prepare(invitation)
+
     def selected(self):
-        previous,pending,_=self.generations()
-        check(previous is not None and pending is None,"no unambiguous active credential; complete or recover")
+        previous,pending,_,_,_,resolution=self._history()
+        check(previous is not None and pending is None and resolution is None,
+              "no unambiguous active credential; complete or recover")
         folder,req,active=previous
         ready=read(folder,"ready.json")
         bundle=self.installed_bundle(folder,{**req,**ready})
@@ -424,7 +527,7 @@ def main():
     parser.add_argument("--service-port",type=int,default=443)
     parser.add_argument("--host",required=True)
     parser.add_argument("--port",required=True,type=int)
-    parser.add_argument("action",choices=("prepare","complete","recover","abandon"))
+    parser.add_argument("action",choices=("prepare","complete","recover","abandon","recovery-request","resolve"))
     args=parser.parse_args()
     check(sys.stdin.isatty() and sys.stdout.isatty(),"interactive terminal required")
     validate_remote_endpoint(args.host,args.port)
@@ -457,6 +560,18 @@ def main():
             ask("¿Consultar la credencial sin repetir la confirmación?")
             profile.recover(args.host,args.port)
             print("Vínculo verificado; credencial seleccionada.")
+        elif args.action=="recovery-request":
+            ask("¿Preparar la consulta de recuperación para el propietario en Montara?")
+            print("Copia esta consulta al navegador de Montara autenticado; no contiene claves.")
+            print(json.dumps(profile.recovery_request(),sort_keys=True,ensure_ascii=True))
+        elif args.action=="resolve":
+            status=get_bundle("Pega el estado de recuperación devuelto por Montara (oculto): ")
+            invite=get_bundle("Pega la nueva invitación de recuperación de Montara (oculta): ")
+            ask("¿Continuar la recuperación del mismo dispositivo con una clave nueva?")
+            packet=profile.resolve_recovery(status,invite,consent=True)
+            print("Copia este paquete al navegador de Montara; no guardes la invitación en logs.")
+            print(json.dumps(packet,sort_keys=True,ensure_ascii=True))
+            print("Aprueba la nueva solicitud y utiliza complete. La credencial anterior no se seleccionará.")
         else:
             ask("¿Abandonar sólo la solicitud nunca confirmada? Se conserva el historial.")
             profile.abandon_unconfirmed(consent=True)
@@ -468,5 +583,5 @@ if __name__=="__main__":
         main()
     except (Exception,KeyboardInterrupt):
         print("Operación de credencial detenida; conservar perfil. Si hubo confirmación, usar recover; "
-              "no repetir alta ni rotación automáticamente.",file=sys.stderr)
+              "si caducó, consultar recovery-request/resolve en Montara; no repetir alta ni rotación automáticamente.",file=sys.stderr)
         raise SystemExit(1) from None
