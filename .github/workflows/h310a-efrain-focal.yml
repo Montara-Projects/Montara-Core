@@ -1,0 +1,31 @@
+name: H310a frontier focal (temporary)
+on:
+  push:
+    branches: [efrain-004/h310a-frontier]
+    paths: ['release/wan-h3.10a/frontier/**', '.github/workflows/h310a-efrain-focal.yml']
+permissions:
+  contents: read
+jobs:
+  focal:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Fetch authenticated Ubuntu packages into disposable scratch (no install)
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          d=$(mktemp -d /tmp/h310a-nginx.XXXXXX)
+          chmod 755 "$d"
+          cd "$d"
+          apt-get download nginx libnginx-mod-stream
+          for pkg in *.deb; do dpkg-deb -f "$pkg" Package Version; dpkg-deb -x "$pkg" "$d/root"; done
+          test -x "$d/root/usr/sbin/nginx"
+          test -f "$d/root/usr/lib/nginx/modules/ngx_stream_module.so"
+          echo "H310A_NGINX=$d" >> "$GITHUB_ENV"
+      - name: Real isolated frontend focal
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo unshare --net -- bash -c 'set -euo pipefail; ip link set lo up; exec python3 "$1" --nginx "$2/root/usr/sbin/nginx" --module "$2/root/usr/lib/nginx/modules/ngx_stream_module.so"' _ "$GITHUB_WORKSPACE/release/wan-h3.10a/frontier/focal.py" "$H310A_NGINX"

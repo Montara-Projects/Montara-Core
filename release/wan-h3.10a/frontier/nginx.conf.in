@@ -1,0 +1,23 @@
+# Plantilla de revisión: no contiene destino real ni inicia servicios.
+load_module @MODULE@;
+daemon off;
+master_process off;
+worker_processes 1;
+pid @RUN_DIR@/relay.pid;
+error_log stderr crit;
+events { worker_connections 64; }
+stream {
+    log_format unused '$status';
+    access_log off;
+    limit_conn_zone $server_port zone=pilot_global:64k;
+    server {
+        listen @LISTEN_IP@:@LISTEN_PORT@ backlog=16;
+        limit_conn pilot_global 8;
+        proxy_pass 127.0.0.1:@CORE_PORT@;
+        proxy_connect_timeout 1s;
+        proxy_timeout 12s;
+        proxy_next_upstream off;
+        proxy_half_close off;
+        proxy_buffer_size 16k;
+    }
+}

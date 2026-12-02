@@ -1,0 +1,54 @@
+name: H310a Core offline package focal (temporary)
+on:
+  push:
+    branches: [efrain-004/h310a-frontier]
+    paths: ['release/wan-h3.10a/core-package/**', '.github/workflows/h310a-efrain-package.yml']
+permissions:
+  contents: read
+jobs:
+  focal:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 5ee88e53a0a88feda2dd19f5cda2f0ee356ab947
+          path: archi-source
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12.12'
+      - name: Exact source and authenticated wheelhouse (only six locked wheels)
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C archi-source rev-parse HEAD)" = 5ee88e53a0a88feda2dd19f5cda2f0ee356ab947
+          test "$(git -C archi-source rev-parse HEAD^{tree})" = c322804bd675687ccf5e90dd780f0ed2f4762719
+          d=$(mktemp -d "$RUNNER_TEMP/h310a-package.XXXXXXXX")
+          mkdir "$d/wheels"
+          python -I -c 'import json,sys; from pathlib import Path; lock=json.loads(Path(sys.argv[1]).read_text()); Path(sys.argv[2]).write_text(lock["build_lock"]+lock["oidc_lock"])' archi-source/release/manifests/h2.7-python-lock.json "$d/locks"
+          python -I -m pip --isolated download --require-hashes --only-binary=:all: --no-deps -r "$d/locks" -d "$d/wheels"
+          test "$(find "$d/wheels" -maxdepth 1 -name '*.whl' | wc -l)" = 6
+          echo "PACKAGE_SCRATCH=$d" >> "$GITHUB_ENV"
+      - name: Build and install exact private-control package, no launch
+        shell: bash
+        run: |
+          set -euo pipefail
+          script="$PWD/release/wan-h3.10a/core-package"
+          py=$(realpath "$(command -v python)")
+          pin=5ee88e53a0a88feda2dd19f5cda2f0ee356ab947
+          tree=c322804bd675687ccf5e90dd780f0ed2f4762719
+          d="$PACKAGE_SCRATCH"
+          bash -n "$script/prepare.sh" "$script/install.sh"
+          bash "$script/prepare.sh" "$PWD/archi-source" "$pin" "$tree" "$py" "$d/wheels" "$d/bundle"
+          sha=$(sha256sum "$d/bundle/manifest.json" | cut -d' ' -f1)
+          if bash "$script/install.sh" "$d/bundle" "$(printf '%064d' 0)" "$pin" "$tree" "$py" "$d/refused"; then exit 1; fi
+          test ! -e "$d/refused"
+          echo WRONG_MANIFEST_REFUSED_NO_SLOT=PASS
+          bash "$script/install.sh" "$d/bundle" "$sha" "$pin" "$tree" "$py" "$d/slot"
+          cd "$d"
+          "$d/slot/venv/bin/python" -I -B "$d/slot/experiments/remote_h39_pilot/core_start.py" --help
+          echo INSTALLED_ENTRYPOINT_HELP=PASS CORE_SERVE=0 AV=0 WAN=0
