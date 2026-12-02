@@ -1,0 +1,39 @@
+name: H3.10a Core private startup focal (no AV)
+on:
+  push:
+    branches: ['archi-003/h310a-focal']
+    paths: ['.github/workflows/h310a-core-focal.yml']
+permissions:
+  contents: read
+jobs:
+  focal:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Exact candidate plus workflow only
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD^)" = "5ee88e53a0a88feda2dd19f5cda2f0ee356ab947"
+          test "$(git rev-parse HEAD^1^{tree})" = "c322804bd675687ccf5e90dd780f0ed2f4762719"
+          test "$(git diff --name-only HEAD^ HEAD)" = ".github/workflows/h310a-core-focal.yml"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12.12'
+      - name: Install exact Core package
+        run: |
+          set -eu
+          python -m venv "$RUNNER_TEMP/h310a"
+          "$RUNNER_TEMP/h310a/bin/python" -I -B -m pip install setuptools==75.8.2 wheel==0.45.1
+          "$RUNNER_TEMP/h310a/bin/python" -I -B -m pip install --no-build-isolation . 'PyJWT==2.15.1' 'cryptography==50.0.2' 'cffi==2.1.1' 'pycparser==3.12'
+          "$RUNNER_TEMP/h310a/bin/python" -I -B -m pip check
+      - name: Installed architecture and private startup delta
+        run: |
+          set -eu
+          source="$PWD"
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/h310a/bin/python" -I -B "$source/tests/test_architecture.py" -v
+          "$RUNNER_TEMP/h310a/bin/python" -I -B "$source/experiments/remote_h39_pilot/test_core_start.py" -v
