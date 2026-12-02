@@ -792,6 +792,8 @@ def main():
     parser=argparse.ArgumentParser(description="Companion V2 H3.6 laboratorio")
     parser.add_argument("--state",required=True,type=Path)
     parser.add_argument("--credential-dir",type=Path)
+    parser.add_argument("--credential-profile",type=Path,help="H3.9b managed remote credential profile")
+    parser.add_argument("--issuer-ca",type=Path,help="explicit client CA for managed profile")
     parser.add_argument("--ca",type=Path)
     parser.add_argument("--host")
     parser.add_argument("--port",type=int)
@@ -822,10 +824,13 @@ def main():
     args=parser.parse_args()
     service=remote_service_option(args.service_name,args.service_port)
     require(service is None or not args.remote_lab,"conflicting laboratory profiles")
+    require(args.credential_profile is None or (args.credential_dir is None and service is not None and args.issuer_ca is not None),
+            "managed profile requires remote service and client CA, no legacy directory")
+    require(args.issuer_ca is None or args.credential_profile is not None,"client CA requires managed profile")
     require(args.idle_profile=="legacy" or (service is not None and args.command=="wait"),
             "attended profile is only for explicit remote wait")
     if args.command=="retire-local":
-        require(service is None,"local retirement requires no remote configuration")
+        require(service is None and args.credential_profile is None,"local retirement requires no remote configuration")
         require(sha_value(args.binding) and uuid4_value(args.attempt),"exact local binding/attempt required")
         root=private(args.state)
         with installation_lock(root):
@@ -837,15 +842,30 @@ def main():
             retire_local(State(root.path,scope),args.attempt,consent=True)
         print("Intento retirado localmente; sin cambio en Core ni publicación.")
         return
-    require(all(v is not None for v in (args.credential_dir,args.ca,args.host,args.port)),"channel configuration required")
-    credential=private(args.credential_dir)
-    scope=load_scope(credential.path,credential.path/"device.crt")
+    require(all(v is not None for v in (args.ca,args.host,args.port)) and
+            (args.credential_dir is not None or args.credential_profile is not None),"channel configuration required")
+    profile=None
+    if args.credential_profile is None:
+        credential=private(args.credential_dir)
+        scope=load_scope(credential.path,credential.path/"device.crt")
+    else:
+        from credentials import CredentialProfile
+        profile=CredentialProfile(args.credential_profile,args.state,args.ca,args.issuer_ca,service)
+        with installation_lock(profile.state):
+            directory,scope=profile.selected()
+            credential=private(directory)
     state=State(args.state,scope,workspace_layout=SHORT_LAYOUT if args.short_workspace else LEGACY_LAYOUT)
+    def require_current_credential():
+        if profile is not None:
+            # Called only under installation_lock. A rotation may have
+            # occurred since the initial selection or during idle sleep.
+            require(profile.selected()==(credential.path,scope),"credential changed; reopen command")
     if args.command=="select":
         require(sys.stdin.isatty(),"interactive consent required")
         require(input("¿Autorizar este original para el proyecto vinculado? [s/N] ").strip().lower()=="s",
                 "selection denied")
         with installation_lock(state.install):
+            require_current_credential()
             result=state.selection(str(uuid4()),args.source,args.kind,True)
         print(result["selection_id"])
         return
@@ -853,6 +873,7 @@ def main():
         require(sys.stdin.isatty(),"interactive consent required")
         require(input("¿Autorizar este destino local? [s/N] ").strip().lower()=="s","destination denied")
         with installation_lock(state.install):
+            require_current_credential()
             state.destination(args.path,True)
         return
     client=LifecycleClient(args.host,args.port,args.ca,credential.path/"device.crt",
@@ -861,6 +882,7 @@ def main():
     client.hello()
     if args.command=="register":
         with installation_lock(state.install):
+            require_current_credential()
             print(canonical_json(state.register(client,args.selection_id)))
     elif args.command in {"discover","wait"}:
         failures=0
@@ -879,6 +901,7 @@ def main():
                 assignments=[]
                 failures+=1
             with installation_lock(state.install):
+                require_current_credential()
                 for assignment in assignments:
                     record=state.attempt(assignment)
                     print(record["ref"]["id"])
@@ -887,6 +910,7 @@ def main():
             time.sleep(poll_delay(failures,idle_profile=args.idle_profile))
     elif args.command=="recover":
         with installation_lock(state.install):
+            require_current_credential()
             record=read(state.attempts,name(args.attempt)+".json")
             finish(state,client,record)
         print("Resultado local reconciliado.")
@@ -896,6 +920,7 @@ def main():
         if sys.platform in {"win32","darwin"}:
             adapter.preflight_native()
         with installation_lock(state.install):
+            require_current_credential()
             result=run_once(client,state,adapter.execute)
         print("Resultado local reconciliado." if result else "Sin trabajo asignado.")
 
