@@ -1,0 +1,14 @@
+{
+  "base": "bbfec93e8622875baa84e5e969b5348007c80cec",
+  "authorization": "https://github.com/Montara-Projects/MONTARA-BRAIN/issues/67#issuecomment-7330750804",
+  "scope": "custody-relay-focal-only",
+  "files": {
+    ".github/workflows/h39c-pilot-focal.yml": "985f0943e111503ed3bb6cbd88a9ce2d271a0848",
+    "experiments/remote_h39_pilot/README.md": "a1684f649ca705d86f99a1a7e9be45ee23aa64ac",
+    "experiments/remote_h39_pilot/focal.py": "a7d599bf1b4d6e84833fcd56ae57db6930b3bc90",
+    "experiments/remote_h39_pilot/isolated.py": "1c836828fd9fe064ed55fcaa36a4ee933e608496",
+    "experiments/remote_h39_pilot/persistent_issuer.py": "79c7bf68b26f9838c8de60ddf509ec433724f1d8",
+    "experiments/remote_h39_pilot/relay_worker.py": "324e371f491c383550981d645562a061d519b9dd",
+    "experiments/remote_h39_pilot/runner.sh": "f7cad20788917ddb44daea24ae5513543b07b1e9"
+  }
+}
