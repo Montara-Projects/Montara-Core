@@ -1,6 +1,8 @@
 """Shared local database lifecycle and canonical transactional migrations."""
 from contextlib import contextmanager
 from pathlib import Path
+import os
+import stat
 import sqlite3
 from typing import Iterator
 from uuid import uuid4
@@ -265,7 +267,7 @@ _SCHEMA_10 = _SCHEMA_9 + _INVITATION_DDL
 
 
 class SQLiteDatabase:
-    def __init__(self, path: Path, *, enable_companion=False, enable_channel=False, pairing_scope=None, enable_lifecycle=False, enable_invitations=False) -> None:
+    def __init__(self, path: Path, *, enable_companion=False, enable_channel=False, pairing_scope=None, enable_lifecycle=False, enable_invitations=False, reopen_identity=None) -> None:
         if enable_invitations and not enable_lifecycle:
             raise StorageError("invitations require lifecycle")
         self._invitations_enabled = enable_invitations
@@ -282,12 +284,40 @@ class SQLiteDatabase:
         self._path = Path(path)
         if not self._path.is_absolute() or not self._path.parent.is_dir():
             raise StorageError("database requires an absolute path and existing directory")
+        self._reopen_identity = reopen_identity
+        if reopen_identity is not None and (not enable_invitations or not isinstance(reopen_identity, tuple)
+                or len(reopen_identity) != 2 or any(type(n) is not int or n < 0 for n in reopen_identity)):
+            raise StorageError("explicit schema10 database identity required")
         self._initialize()
 
     def _open_connection(self) -> sqlite3.Connection:
         # Protected seam for isolated test instrumentation, not a wire/config
         # option. Preserve path, timeout and all checks in _connection.
-        return sqlite3.connect(self._path, timeout=5.0)
+        if self._reopen_identity is None:
+            return sqlite3.connect(self._path, timeout=5.0)
+        self._verify_reopen_file()
+        connection = sqlite3.connect(self._path.as_uri() + "?mode=rw", uri=True, timeout=5.0)
+        try:
+            self._verify_reopen_file()
+            return connection
+        except BaseException:
+            connection.close()
+            raise
+
+    def _verify_reopen_file(self):
+        # Private slot, one trusted writer, no live replacement or symlink.
+        # Pin is externally retained; this does not attest backup freshness.
+        try:
+            parent = self._path.parent.stat()
+            info = self._path.lstat()
+            if (os.name != "posix" or os.geteuid() == 0 or self._path.resolve() != self._path
+                    or parent.st_uid != os.geteuid() or stat.S_IMODE(parent.st_mode) != 0o700
+                    or not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                    or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1
+                    or info.st_size == 0 or (info.st_dev, info.st_ino) != self._reopen_identity):
+                raise StorageError("expected private pilot database unavailable")
+        except OSError:
+            raise StorageError("expected private pilot database unavailable") from None
 
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
@@ -310,6 +340,8 @@ class SQLiteDatabase:
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             version = connection.execute("PRAGMA user_version").fetchone()[0]
+            if self._reopen_identity is not None and version != 10:
+                raise StorageError("pilot reopening requires existing schema10")
             if version == 0:
                 if connection.execute(
                     "SELECT 1 FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' LIMIT 1"

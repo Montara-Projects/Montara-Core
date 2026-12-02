@@ -30,7 +30,7 @@ class CoreServices:
     pairing: PairingService | None = None
 
 
-def build_core(config: Config, *, enable_companion=False, enable_channel=False, pairing_environment=None, enable_lifecycle=False, certificate_issuer=None) -> CoreServices:
+def build_core(config: Config, *, enable_companion=False, enable_channel=False, pairing_environment=None, enable_lifecycle=False, certificate_issuer=None, reopen_identity=None) -> CoreServices:
     pairing_scope = None
     if pairing_environment is not None:
         if not (enable_companion and enable_channel and config.oidc is not None) or config.pilot is not None:
@@ -78,7 +78,7 @@ def build_core(config: Config, *, enable_companion=False, enable_channel=False, 
         from montara_core.adapters.local_fixture import LocalFixtureBank
         fixture_bank = LocalFixtureBank(config.pilot.fixture_bank_root, config.media_root)
     store = SQLiteCoreStore(config.sqlite_path, local=local, artifact_root=config.artifact_root,
-                            pilot=config.pilot, fixture_bank=fixture_bank, enable_companion=enable_companion, enable_channel=enable_channel, pairing_scope=pairing_scope, enable_lifecycle=enable_lifecycle, enable_invitations=certificate_issuer is not None)
+                            pilot=config.pilot, fixture_bank=fixture_bank, enable_companion=enable_companion, enable_channel=enable_channel, pairing_scope=pairing_scope, enable_lifecycle=enable_lifecycle, enable_invitations=certificate_issuer is not None, reopen_identity=reopen_identity)
     media = MediaService(store)
     pairing = PairingService(store,*pairing_scope,lifecycle=enable_lifecycle,certificate_issuer=certificate_issuer) if pairing_scope is not None else None
     return CoreServices(ProjectService(store), JobService(store), media,

@@ -1,0 +1,195 @@
+"""Private, attended H3.10a composition; no public bind or automatic initialization."""
+import argparse
+from contextlib import ExitStack
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import signal
+import stat
+import sys
+import threading
+import time
+
+# The pinned recipe preserves these two sibling directories. Never import from cwd.
+HERE = Path(__file__).resolve().parent
+sys.path[:0] = [str(HERE), str(HERE.parent / "remote_h39_credentials")]
+from persistent_issuer import PersistentIssuer
+from cryptography import x509
+from montara_core.adapters.oidc import OIDCProvider, read_client_secret
+from montara_core.api.authenticated import create_authenticated_server
+from montara_core.application.identity import AuthenticationService
+from montara_core.application.ports import StorageError
+from montara_core.bootstrap.config import load_config
+from montara_core.bootstrap.core import build_core
+from montara_core.bootstrap.channel import create_remote_channel_server, RemoteLimits
+from montara_core.domain.channel import validate_origin_environment
+
+KEYS = {"environment", "allowed_subjects", "authority_dir", "ca_sha256",
+        "client_ca", "server_cert", "server_key", "service_name", "service_port",
+        "remote_port", "db_identity", "close_at"}
+
+
+def require(ok):
+    if not ok:
+        raise StorageError("pilot composition refused")
+
+
+def canonical(value):
+    require(isinstance(value, str))
+    p = Path(value)
+    require(p.is_absolute() and p.resolve() == p)
+    return p
+
+
+def private_file(p):
+    p = canonical(str(p))
+    info = p.lstat()
+    require(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid()
+            and stat.S_IMODE(info.st_mode) == 0o600 and info.st_nlink == 1)
+    return p
+
+
+def unique(pairs):
+    result = {}
+    for key, value in pairs:
+        require(key not in result)
+        result[key] = value
+    return result
+
+
+def settings(config_path, profile_path):
+    require(os.name == "posix" and os.geteuid() != 0)
+    config = load_config(private_file(config_path))
+    require(config.sqlite_path is not None and config.oidc is not None
+            and config.pilot is None)
+    path = canonical(str(config.sqlite_path))
+    parent = path.parent.stat()
+    require(parent.st_uid == os.geteuid() and stat.S_IMODE(parent.st_mode) == 0o700)
+    profile = json.loads(private_file(profile_path).read_text(), object_pairs_hook=unique)
+    require(type(profile) is dict and set(profile) == KEYS)
+    validate_origin_environment(config.oidc.public_origin, profile["environment"])
+    subjects = profile["allowed_subjects"]
+    require(type(subjects) is list and 1 <= len(subjects) <= 2
+            and all(type(s) is str and 1 <= len(s) <= 255
+                    and all(33 <= ord(c) <= 126 for c in s) for s in subjects)
+            and len(set(subjects)) == len(subjects))
+    require(all(type(profile[k]) is int and 1 <= profile[k] <= 65535
+                for k in ("service_port", "remote_port")))
+    require(1 <= config.port <= 65535 and config.port != profile["remote_port"])
+    identity = profile["db_identity"]
+    require(identity is None or (type(identity) is list and len(identity) == 2
+                                  and all(type(n) is int and n >= 0 for n in identity)))
+    require(type(profile["close_at"]) is int)
+    return config, profile
+
+
+def compose(config, profile, *, initialize=False, for_cancel=False):
+    now = int(time.time())
+    close = profile["close_at"]
+    # Closing is attended; permit cancellation after the session deadline while
+    # authority still loads, but never start a listener outside the window.
+    if not for_cancel:
+        require(now < close <= now + 2 * 3600)
+    issuer = PersistentIssuer.load(canonical(profile["authority_dir"]),
+                                   expected_ca_sha256=profile["ca_sha256"], now=now)
+    if not for_cancel:
+        require(issuer.ca_expires_at >= close + 86400)
+    cafile = canonical(profile["client_ca"])
+    require(cafile.read_bytes() == issuer.ca_pem.encode("ascii"))
+    certfile = canonical(profile["server_cert"])
+    keyfile = private_file(profile["server_key"])
+    if not for_cancel:
+        cert = x509.load_pem_x509_certificate(certfile.read_bytes())
+        require(cert.not_valid_before_utc <= datetime.fromtimestamp(now, timezone.utc)
+                and cert.not_valid_after_utc >= datetime.fromtimestamp(close + 300, timezone.utc))
+    provider = OIDCProvider(config.oidc, read_client_secret(config.oidc.client_secret_file))
+    options = dict(enable_companion=True, enable_channel=True, enable_lifecycle=True,
+                   pairing_environment=profile["environment"], certificate_issuer=issuer)
+    path = config.sqlite_path
+    if initialize:
+        require(profile["db_identity"] is None)
+        # Exclusive explicit creation. Preserve partial state on any failure.
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+        os.close(fd)
+        build_core(config, **options)
+        info = path.stat()
+        return [info.st_dev, info.st_ino]
+    require(profile["db_identity"] is not None)
+    core = build_core(config, reopen_identity=tuple(profile["db_identity"]), **options)
+    auth = AuthenticationService(core.identity, provider,
+        admitted={(config.oidc.issuer, s) for s in profile["allowed_subjects"]})
+    return core, auth, certfile, keyfile, cafile
+
+
+def serve(config, profile):
+    core, auth, cert, key, ca = compose(config, profile)
+    with ExitStack() as stack:
+        # Both factories bind loopback only. No listener is constructed before
+        # DB/schema/scope/CA checks. If second bind fails, close first.
+        remote = stack.enter_context(create_remote_channel_server(core, cert, key, ca,
+            service_name=profile["service_name"], service_port=profile["service_port"],
+            bind_host="127.0.0.1", port=profile["remote_port"],
+            limits=RemoteLimits(dispatch_wait=1)))
+        browser = stack.enter_context(create_authenticated_server(config.port,
+            config.oidc.public_origin, core, auth))
+        stop = threading.Event()
+        previous = {sig: signal.signal(sig, lambda *_: stop.set())
+                    for sig in (signal.SIGINT, signal.SIGTERM)}
+        threads = [threading.Thread(target=s.serve_forever, kwargs={"poll_interval": .1})
+                   for s in (remote, browser)]
+        for t in threads:
+            t.start()
+        try:
+            print("PILOT_CORE_READY", flush=True)
+            while not stop.wait(.2) and time.time() < profile["close_at"]:
+                if not all(t.is_alive() for t in threads):
+                    raise StorageError("pilot listener stopped")
+        finally:
+            for s in (remote, browser):
+                s.shutdown()
+            for t in threads:
+                t.join()
+            for sig, handler in previous.items():
+                signal.signal(sig, handler)
+    return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Private attended H3.10a Core")
+    parser.add_argument("--config", type=Path, required=True)
+    parser.add_argument("--profile", type=Path, required=True)
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("initialize")
+    commands.add_parser("serve")
+    cancel = commands.add_parser("cancel")
+    cancel.add_argument("--owner", required=True)
+    cancel.add_argument("--job", required=True)
+    cancel.add_argument("--generation", type=int, required=True)
+    cancel.add_argument("--attempt", required=True)
+    cancel.add_argument("--consent", action="store_true", required=True)
+    args = parser.parse_args(argv)
+    try:
+        # Files and directory are private to the dedicated non-root Core UID.
+        os.umask(0o077)
+        config, profile = settings(args.config, args.profile)
+        if args.command == "initialize":
+            identity = compose(config, profile, initialize=True)
+            print(json.dumps({"db_identity": identity}), flush=True)
+            return 0
+        if args.command == "cancel":
+            # Trusted local operator, NOT a new browser authentication scheme.
+            # Owner UUID comes from the current admitted owner's /api/me.
+            core, *_ = compose(config, profile, for_cancel=True)
+            job = core.jobs.cancel(args.owner, args.job, args.generation, args.attempt)
+            print(json.dumps({"state": job.state.value}), flush=True)
+            return 0
+        return serve(config, profile)
+    except Exception:
+        # No private paths, subjects, credentials or tracebacks in service logs.
+        print("PILOT_CORE_STOP", file=sys.stderr, flush=True)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
