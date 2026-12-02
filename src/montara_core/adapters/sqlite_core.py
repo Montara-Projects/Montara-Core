@@ -18,9 +18,9 @@ class SQLiteCoreStore(SQLiteProjectStore, SQLiteJobStore, SQLiteMediaStore, SQLi
     """All ports share one initialized database; no new persistence authority."""
 
     def __init__(self, path: Path, local: LocalMedia | None = None,
-                 artifact_root: Path | None = None, pilot=None, fixture_bank=None, *, enable_companion=False, enable_channel=False, pairing_scope=None, enable_lifecycle=False, enable_invitations=False) -> None:
+                 artifact_root: Path | None = None, pilot=None, fixture_bank=None, *, enable_companion=False, enable_channel=False, pairing_scope=None, enable_lifecycle=False, enable_invitations=False, reopen_identity=None) -> None:
         self._local = local
         self._artifact_root = artifact_root
         self._pilot = pilot
         self._fixture_bank = fixture_bank
-        super().__init__(path, enable_companion=enable_companion, enable_channel=enable_channel, pairing_scope=pairing_scope, enable_lifecycle=enable_lifecycle, enable_invitations=enable_invitations)
+        super().__init__(path, enable_companion=enable_companion, enable_channel=enable_channel, pairing_scope=pairing_scope, enable_lifecycle=enable_lifecycle, enable_invitations=enable_invitations, reopen_identity=reopen_identity)
