@@ -1,0 +1,36 @@
+# Plantilla de unidad: no instalar/activar sin ventana aprobada y QA.
+[Unit]
+Description=Montara WAN pilot TCP opaque relay (attended)
+After=network.target @CORE_UNIT@
+Requisite=@CORE_UNIT@
+StopPropagatedFrom=@CORE_UNIT@
+
+[Service]
+Type=simple
+User=montara-wan-relay
+Group=montara-wan-relay
+ExecStart=/usr/sbin/nginx -e stderr -p /run/montara-wan-relay -c @CONFIG_PATH@
+RuntimeDirectory=montara-wan-relay
+RuntimeDirectoryMode=0700
+RuntimeMaxSec=90min
+Restart=no
+KillMode=control-group
+TimeoutStopSec=5s
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_INET AF_UNIX
+InaccessiblePaths=@PRIVATE_PATHS@
+ReadWritePaths=/run/montara-wan-relay
+TasksMax=8
+MemoryMax=64M
+CPUQuota=25%
