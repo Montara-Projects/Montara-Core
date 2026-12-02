@@ -2,9 +2,8 @@
 [Unit]
 Description=Montara WAN pilot TCP opaque relay (attended)
 After=network.target @CORE_UNIT@
-Requires=@CORE_UNIT@
-BindsTo=@CORE_UNIT@
-PartOf=@CORE_UNIT@
+Requisite=@CORE_UNIT@
+StopPropagatedFrom=@CORE_UNIT@
 
 [Service]
 Type=simple
