@@ -21,7 +21,7 @@ def main():
     p.add_argument("--nginx",required=True);p.add_argument("--module",required=True)
     a=p.parse_args()
     assert os.geteuid()==0, "runner setup only"
-    assert not pathlib.Path("/sys/class/net/eth0").exists(), "isolated namespace required"
+    assert {name for _,name in socket.if_nameindex()}=={"lo"}, "isolated namespace required"
     uid=pwd.getpwnam("nobody").pw_uid; gid=pwd.getpwnam("nobody").pw_gid
     priv=("setpriv",f"--reuid={uid}",f"--regid={gid}","--clear-groups","--no-new-privs","--bounding-set=-all")
     with tempfile.TemporaryDirectory(prefix="h310a-focal-") as root:
