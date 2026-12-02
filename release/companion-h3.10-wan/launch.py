@@ -13,7 +13,7 @@ def invocation(argv):
     if args == ["--help"]:
         return script, args
     # Parse the common configuration ourselves, with no abbreviation or
-    # duplicate legacy options. Only the accredited commands are delegated.
+    # legacy options. Only the accredited commands are delegated.
     p = argparse.ArgumentParser(allow_abbrev=False)
     for name in ("state", "credential-profile", "ca", "issuer-ca", "service-name", "host", "port"):
         p.add_argument("--" + name, required=True)
@@ -43,7 +43,8 @@ def invocation(argv):
     profile = Path(a.credential_profile)
     # Managed profiles live outside code slots and historical scopes, in a
     # separate private child of the common installation root.
-    if not state.is_absolute() or state.name != "state" or state.resolve() != state:
+    if (not state.is_absolute() or state.name != "state" or state.resolve() != state or
+            state.parent != app.parent.parent.parent):
         p.error("canonical shared state required")
     if (not profile.is_absolute() or profile.resolve() != profile or
             profile.parent != state.parent / "wan-profiles"):

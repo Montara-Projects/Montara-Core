@@ -58,11 +58,11 @@ def budget(root,old_slot,wheels,tools):
     for p in wheels+tools:
         with zipfile.ZipFile(p) as z:
             expanded+=sum(x.file_size for x in z.infolist());entries+=len(z.infolist())
-    payload=sum(p.stat().st_size for p in wheels)
+    # Delta ZIP and slot payload carry only modules and the new Core wheel.
     # Reserve conservative room for new Core/metadata, fresh lightweight build venv,
     # temporary wheel expansion and allocation overhead. This is not a quota.
-    zip_est=(root/"companion-local.zip").stat().st_size+8*MIB
-    payload_est=payload+8*MIB
+    zip_est=8*MIB
+    payload_est=8*MIB
     venv_est=max(venv,expanded)+32*MIB
     recipe_est=32*MIB
     build_est=64*MIB

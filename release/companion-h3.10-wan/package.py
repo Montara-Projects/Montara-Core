@@ -196,6 +196,11 @@ def build(a):
         p=members[wheels[k]["file"]]
         v=old["files"][wheels[k]["file"]]
         require(p.stat().st_size==v["bytes"] and sha(p)==v["sha256"],"third-party wheel bytes mismatch")
+    # Third-party wheels are verified local inputs, NOT carried in the delta ZIP.
+    external={}
+    for key in WHEEL_VERSIONS:
+        name=wheels[key]["file"];p=members.pop(name)
+        external[name]={"bytes":p.stat().st_size,"sha256":sha(p)}
     require(0<len(members)<MAX_FILES,"member limit")
     records={n:{"bytes":p.stat().st_size,"sha256":sha(p)} for n,p in members.items()}
     for n in records: filename(n)
@@ -204,7 +209,7 @@ def build(a):
     manifest={"format":4,"scope":"synthetic-attended-pilot-preparation","layout":LAYOUT,"providers":PROVIDERS,"core_commit":a.commit,
               "core_tree":CORE_TREE,"tooling":{n:sha(BOOT.with_name(n)) for n in ("package.py","launch.py","provision.py","selector.py","update.ps1")},
               "renderer_commit":RENDERER,"engine_commit":ENGINE,"runtime":runtime,
-              "tools":tools(),"wheels":wheels,"files":records,
+              "tools":tools(),"wheels":wheels,"external_wheels":external,"files":records,
               "build_run":a.build_run}
     phase("build_archive")
     # ZIP metadata deterministic for same input files/manifest; no claim wheel reproducibility.
@@ -241,9 +246,23 @@ def verify(archive,expected):
         require({k:v["version"] for k,v in m["wheels"].items() if k!="montara-core"}==WHEEL_VERSIONS and "montara-core" in m["wheels"],"wheel closure")
         fixed={"app/"+n for n in MODULES}|{"app/launch.py"}
         wheelpaths={w["file"] for w in m["wheels"].values()}
-        require(set(m["files"])==fixed|wheelpaths and
+        corepath=m["wheels"]["montara-core"]["file"]
+        external=m["external_wheels"]
+        require(set(m["files"])==fixed|{corepath} and set(external)==wheelpaths-{corepath} and
+                len(wheelpaths)==len(m["wheels"]) and
                 all(re.fullmatch(r"wheels/[A-Za-z0-9_.+-]+\.whl",p) for p in wheelpaths),
-                "package payload allowlist")
+                "delta payload allowlist")
+        profile=Path(sys._base_executable).resolve().parent.parent
+        historical=plain(profile/"historical-manifest.json")
+        require(sha(historical)==PROVIDERS["historical_wrapper"]["manifest_sha256"],"historical manifest identity")
+        old=json.loads(historical.read_bytes())
+        for key in WHEEL_VERSIONS:
+            name=m["wheels"][key]["file"]
+            require(name==old["wheels"][key]["file"] and external[name]==old["files"][name],
+                    "external wheel metadata")
+            path=plain(profile/name)
+            require(path.stat().st_size==external[name]["bytes"] and sha(path)==external[name]["sha256"],
+                    "external wheel identity")
         for n,v in m["files"].items():
             require(set(v)=={"bytes","sha256"} and z.getinfo(n).file_size==v["bytes"]
                     and HEX.fullmatch(v["sha256"]),"member metadata")
@@ -338,7 +357,8 @@ def install(a):
     py=python_at(release)
     actual=command([py,"-I","-B","-c","import sys;from pathlib import Path;print(Path(sys._base_executable).resolve())"])
     require(Path(actual)==Path(sys._base_executable).resolve(),"slot venv base mismatch")
-    wheel_paths=[release/w["file"] for w in m["wheels"].values()]
+    profile=Path(sys._base_executable).resolve().parent.parent
+    wheel_paths=[release/w["file"] if k=="montara-core" else profile/w["file"] for k,w in m["wheels"].items()]
     phase("install_wheels")
     command([py,"-I","-B","-m","pip","install","--no-index","--no-deps","--no-compile","--no-cache-dir",*wheel_paths])
     command([py,"-I","-B","-m","pip","check"])

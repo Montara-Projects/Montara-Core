@@ -81,69 +81,7 @@ $updates=Join-Path $root 'updates'
 $u=Join-Path $updates $RecipeCommit
 $repo=Join-Path $u 'recipe'
 $code=Join-Path $repo 'release\companion-h3.10-wan'
-$marker=Join-Path $root 'state\continuation-v1.json'
-Need (!(Test-Path -LiteralPath $marker)) 'continuation already admitted; no retry'
-# Stage only reviewed source recipe, no binaries. Staging requires separate explicit consent.
-if(!(Test-Path -LiteralPath $repo)){
- Need ($Mode -ne 'Experiment' -and $Approval -eq 'FER_APPROVED_H38_INCREMENTAL') 'explicit authorization for recipe staging required'
- Need ($drive.AvailableFreeSpace -ge (2GB+64MB)) 'recipe staging space'
- Need ((Read-Host 'Autorizar descarga exclusiva de receta revisada (sin runtime ni medios) [s/N]') -eq 's') 'staging refused'
- if(!(Test-Path -LiteralPath $updates)){NewPrivate $updates}else{Private $updates}
- NewPrivate $u
- NewPrivate $repo
- [void](G @('init','--template=',$repo))
- [void](G @('-C',$repo,'-c','credential.helper=','-c','protocol.file.allow=never','fetch','--depth=1','--no-tags','https://github.com/Montara-Projects/Montara-Core.git',$RecipeCommit))
- [void](G @('-C',$repo,'-c','core.hooksPath=NUL','checkout','--detach',$RecipeCommit))
-}
-Private $updates;Private $u;Private $repo
-Need ((G @('-C',$repo,'rev-parse','HEAD')) -eq $RecipeCommit -and (G @('-C',$repo,'rev-parse','HEAD^{tree}')) -eq $RecipeTree -and !(G @('-C',$repo,'status','--porcelain','--untracked-files=all'))) 'recipe checkout mismatch'
-Need ((Hash $PSCommandPath) -eq (Hash (Join-Path $code 'update.ps1'))) 'bootstrap differs from reviewed checkout'
-$recover=Join-Path $repo 'release\companion-h3.8\recover_fixture.py'
-$provision=Join-Path $code 'provision.py'
-function Recover([string]$action){
- & $oldpy -I -B $recover $action --root $root --candidate $old --approve FER_APPROVED_H38_FIXTURE_RETIREMENT
- Need ($LASTEXITCODE -eq 0) 'fixture STOP; preserve, no retry'
-}
-Push-Location -LiteralPath $root
-try{
- if($Mode -eq 'Experiment'){
-  Need ($Approval -eq 'FER_APPROVED_H38_CONTINUATION' -and $CandidateSha256 -cmatch '^[0-9a-f]{64}$' -and $CandidateSha256 -ne $old) 'separate experiment authorization required'
-  $record=Join-Path $u 'candidate.json';Private $record
-  Need ((Get-Item -LiteralPath $record).Length -le 1MB) 'candidate record bounds'
-  $n=Get-Content -Raw -LiteralPath $record | ConvertFrom-Json
-  Need ($n.archive_sha256 -eq $CandidateSha256 -and $n.layout -eq 'short-v1' -and $n.old_candidate_sha256 -eq $old -and $n.recipe_commit -eq $RecipeCommit -and $n.recipe_tree -eq $RecipeTree -and $n.slot_relative_path -eq ('slots/'+$CandidateSha256)) 'new candidate mismatch'
-  $slot=Join-Path $root ('slots\'+$CandidateSha256);Private $slot
-  $ns=Join-Path $slot 'installed.json';Private $ns
-  Need ((Get-Item -LiteralPath $ns).Length -le 8MB -and (Hash $ns) -eq $n.installed_seal_sha256 -and (Hash (Join-Path $u 'companion.zip')) -eq $CandidateSha256 -and (Hash (Join-Path $u 'manifest.json')) -eq $n.manifest_sha256) 'candidate seal/manifest'
-  $sealed=Get-Content -Raw -LiteralPath $ns | ConvertFrom-Json
-  $py=Join-Path $slot 'venv\Scripts\python.exe';Plain $py
-  Need ((Hash $py) -eq $sealed.files.PSObject.Properties['venv/Scripts/python.exe'].Value.sha256) 'new interpreter identity'
-  & $py -I -B (Join-Path $code 'continue_experiment.py') --root $root --candidate $CandidateSha256 --approve FER_APPROVED_H38_CONTINUATION
-  Need ($LASTEXITCODE -eq 0) 'continuation STOP; preserve'
-  return
- }
- & $oldpy -I -B $provision plan $root $RecipeCommit $RecipeTree
- Need ($LASTEXITCODE -eq 0) 'incremental preflight STOP'
- if($Mode -eq 'Plan'){return}
- Need ($Approval -eq 'FER_APPROVED_H38_INCREMENTAL') 'explicit update approval required'
- Need (!(Test-Path -LiteralPath (Join-Path $u 'build-started.json')) -and !(Test-Path -LiteralPath (Join-Path $u 'candidate.json'))) 'previous build; preserve'
- $fence=Join-Path $root 'state\fixture-retirement-v1.json'
- if(!(Test-Path -LiteralPath $fence)){Recover prepare}
- # If prepare reports FULL_RESTART_REQUIRED, return before any cancellation/build.
- # A human Restart (not shutdown) is separate; re-run this same verified script.
- Private $fence
- $f=Get-Content -Raw -LiteralPath $fence | ConvertFrom-Json
- Need ($f.candidate -eq $old -and $f.run -cmatch '^[0-9a-f]{32}$') 'fixture fence identity'
- $complete=Join-Path (Join-Path (Join-Path $root 'experiment') $f.run) 'recovery-complete.json'
- if(!(Test-Path -LiteralPath $complete)){
-  if((Read-Host 'Continuar solo si hay evidencia de arranque completo posterior; si se requiere Restart, N y reanudar despues [s/N]') -ne 's'){Write-Output 'RECOVERY_PAUSED; NO_BUILD';return}
-  Recover resolve
- }
- Recover verify
- & $oldpy -I -B $provision install $root $RecipeCommit $RecipeTree
- Need ($LASTEXITCODE -eq 0) 'incremental install STOP; preserve'
- Write-Output 'INCREMENTAL_COMPLETE; NO_RENDER; NO_AUTOSTART'
-}finally{Pop-Location}# Stage reviewed source only; never fetch media, Python, FFmpeg or wheels.
+# Stage reviewed source only; never fetch media, Python, FFmpeg or wheels.
 if(!(Test-Path -LiteralPath $repo)){
  Need ($Mode -ne 'Verify' -and $Approval -eq 'FER_APPROVED_H310_UPDATE') 'explicit staging approval required'
  Need ($drive.AvailableFreeSpace -ge (2GB+64MB)) 'recipe staging space'
