@@ -1,0 +1,19 @@
+name: H3.11 ceremony delta dry
+on:
+  push:
+    branches: [compi-003/h311-pairing-journey]
+permissions:
+  contents: read
+jobs:
+  dry:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          cd qa/h311-pairing
+          node test-edge.mjs
+          python3 -B test-control.py
+          sha256sum edge.mjs control.py
