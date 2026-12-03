@@ -17,3 +17,19 @@ jobs:
           node test-edge.mjs
           python3 -B test-control.py
           sha256sum edge.mjs control.py
+  parse:
+    runs-on: windows-2022
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Parse new single paste block without execution
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          $p=(Resolve-Path 'qa/h311-pairing/control.ps1').Path
+          $tokens=$null; $errors=$null
+          [void][System.Management.Automation.Language.Parser]::ParseFile($p,[ref]$tokens,[ref]$errors)
+          if($errors.Count){throw 'PS parse'}
+          Write-Output 'H311_PS51_LOADER_PARSE=PASS; EXECUTED=0'

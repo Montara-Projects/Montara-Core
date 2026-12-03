@@ -45,7 +45,7 @@ const fakeFetch=async(path,options)=>{
 vm.runInNewContext(script,{document:{getElementById:id=>nodes[id]},location:{origin,protocol:"https:"},
  fetch:fakeFetch,crypto:webcrypto,TextEncoder,Uint8Array,navigator:{clipboard:{writeText:async v=>{clip=v;}}},Date});
 const click=id=>nodes[id].events.click();
-return {nodes,operations,click,getClip:()=>clip,change:()=>{changeSession=true;},loseInvite:()=>{loseInvite=true;},loseRevoke:()=>{loseRevoke=true;}};
+return {nodes,operations,click,getClip:()=>clip,change:()=>{changeSession=true;},loseInvite:()=>{loseInvite=true;},loseRevoke:()=>{loseRevoke=true;},seed:()=>{projects.push({id:project,owner_id:account,name:"H3.11 Control WAN"});}};
 }
 const s=scenario(),{nodes,operations,click}=s;
 assert.equal(operations.length,0);await click("start");assert.equal(operations.length,0);
@@ -74,3 +74,12 @@ await rev.nodes.packet.events.input();await rev.click("approve");
 rev.loseRevoke();await rev.click("revoke");assert.equal(rev.operations.length,4);
 assert.equal(rev.nodes.revoke.disabled,true);await rev.click("revoke");assert.equal(rev.operations.length,4);
 console.log("H311_UNCERTAIN_ACK_AND_SESSION_FENCES=PASS");
+
+const re=scenario();re.seed();await re.click("start");
+assert.equal(re.nodes.invite.disabled,true);assert.equal(re.nodes.revoke-existing.disabled,false);
+re.nodes["recovery-scope"].value=JSON.stringify(scope);await re.click("revoke-existing");
+assert.equal(re.operations.length,1);assert.match(re.nodes.status.textContent,/REVOCACIÓN CONFIRMADA/);
+const wrong=scenario();wrong.seed();await wrong.click("start");
+wrong.nodes["recovery-scope"].value=JSON.stringify({...scope,owner:device});await wrong.click("revoke-existing");
+assert.equal(wrong.operations.length,0);assert.equal(wrong.nodes.invite.disabled,true);
+console.log("H311_REOPEN_REVOKE_ONLY=PASS");
