@@ -39,6 +39,9 @@ jobs:
           if((Get-CimInstance Win32_OperatingSystem).ProductType -eq 1 -or (Test-Path -LiteralPath $root)){throw 'wrong scratch host'}
           $exe=Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
           $ErrorActionPreference='Continue'
-          & $exe -NoProfile -File $p -Approval FER_APPROVED_H310C_PREPARE
-          if($LASTEXITCODE -ne 1 -or (Test-Path -LiteralPath $root)){throw 'guard failed'}
+          $output=@(& $exe -NoProfile -File $p -Approval FER_APPROVED_H310C_PREPARE)
+          $rc=$LASTEXITCODE
+          $output | Write-Output
+          if($rc -ne 1 -or $output -notcontains 'H310C_STOP=RuntimeException; PRESERVE; NO_RETRY' -or (Test-Path -LiteralPath $root)){throw 'guard failed'}
           Write-Output 'H310C_SERVER_REFUSAL=PASS; HOST_WRITES=0; PUBLIC_DIALS=0; AV_RENDERS=0'
+          exit 0
