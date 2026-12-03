@@ -19,10 +19,11 @@ assert.match(page.headers.get("Content-Security-Policy"),/default-src 'none'/);
 const html=await page.text(), script=await (await edge.fetch(req("/pairing.js"),env,ctx)).text();
 assert.match(html,/src="\/pairing.js"/);assert.ok(!html.includes(session));
 const ids=[...html.matchAll(/id="([^"]+)"/g)].map(m=>m[1]);
+function scenario(){
 const nodes=Object.fromEntries(ids.map(id=>[id,{value:"",textContent:"",disabled:false,events:{},
  addEventListener(name,fn){this.events[name]=fn;},focus(){},select(){}}]));
 const operations=[], projects=[];
-let changeSession=false, loseInvite=false, clip="";
+let changeSession=false, loseInvite=false, loseRevoke=false, clip="";
 const fakeFetch=async(path,options)=>{
  assert.equal(options.credentials,"same-origin");assert.equal(options.cache,"no-store");assert.equal(options.redirect,"error");
  let body=options.body?JSON.parse(options.body):null;
@@ -37,23 +38,39 @@ const fakeFetch=async(path,options)=>{
  }else if(path==="/api/companion/invite-approve"){
    assert.equal(body.invitation,code);assert.equal(body.consent,true);
    data={certificate:"-----BEGIN CERTIFICATE-----\nsynthetic\n",certificate_sha256:"b".repeat(64),expires_at:now+86400,scope};
- }else if(path==="/api/companion/revoke"){assert.deepEqual(body,{device_id:device,consent:true});data={revoked:true};}
+ }else if(path==="/api/companion/revoke"){assert.deepEqual(body,{device_id:device,consent:true});if(loseRevoke)throw Error("lost");data={revoked:true};}
  else throw Error("unexpected request");
  return new Response(JSON.stringify(data),{headers:{"X-Montara-Session-Context":session}});
 };
 vm.runInNewContext(script,{document:{getElementById:id=>nodes[id]},location:{origin,protocol:"https:"},
  fetch:fakeFetch,crypto:webcrypto,TextEncoder,Uint8Array,navigator:{clipboard:{writeText:async v=>{clip=v;}}},Date});
 const click=id=>nodes[id].events.click();
+return {nodes,operations,click,getClip:()=>clip,change:()=>{changeSession=true;},loseInvite:()=>{loseInvite=true;},loseRevoke:()=>{loseRevoke=true;}};
+}
+const s=scenario(),{nodes,operations,click}=s;
 assert.equal(operations.length,0);await click("start");assert.equal(operations.length,0);
 await click("invite");assert.equal(operations.length,2);
-await click("copy-invite");assert.equal(JSON.parse(clip).invitation,code);
+await click("copy-invite");assert.equal(JSON.parse(s.getClip()).invitation,code);
 const csr="-----BEGIN CERTIFICATE REQUEST-----\nsynthetic\n";
 const digest=Buffer.from(await webcrypto.subtle.digest("SHA-256",new TextEncoder().encode(csr))).toString("hex");
 nodes.packet.value=JSON.stringify({invitation:code,csr,csr_sha256:"0".repeat(64),confirmation_sha256:"c".repeat(64)});
 await nodes.packet.events.input();assert.equal(nodes.approve.disabled,true);
 nodes.packet.value=JSON.stringify({invitation:code,csr,csr_sha256:digest,confirmation_sha256:"c".repeat(64)});
 await nodes.packet.events.input();assert.equal(nodes.approve.disabled,false);assert.equal(nodes.fingerprint.textContent,digest);
-await click("approve");assert.equal(operations.length,3);await click("copy-cert");assert.equal(JSON.parse(clip).certificate_sha256,"b".repeat(64));
+await click("approve");assert.equal(operations.length,3);await click("copy-cert");assert.equal(JSON.parse(s.getClip()).certificate_sha256,"b".repeat(64));
 await click("revoke");assert.equal(operations.length,4);assert.match(nodes.status.textContent,/REVOCACIÓN CONFIRMADA/);
 assert.equal(nodes.certificate.value,"");assert.ok(!JSON.stringify(nodes).includes(session));
 console.log("H311_EDGE_ACCESS_ASSETS_FLOW=PASS; NO_NETWORK");
+
+const bad=scenario(); await bad.click("start"); bad.change(); await bad.click("invite");
+assert.equal(bad.operations.length,0);assert.equal(bad.nodes.invite.disabled,true);
+assert.match(bad.nodes.status.textContent,/STOP/);
+const lost=scenario();await lost.click("start");lost.loseInvite();await lost.click("invite");
+assert.equal(lost.operations.length,2);assert.equal(lost.nodes.invite.disabled,true);
+assert.equal(lost.nodes.invitation.value,"");await lost.click("invite");assert.equal(lost.operations.length,2);
+const rev=scenario();await rev.click("start");await rev.click("invite");
+rev.nodes.packet.value=JSON.stringify({invitation:code,csr,csr_sha256:digest,confirmation_sha256:"c".repeat(64)});
+await rev.nodes.packet.events.input();await rev.click("approve");
+rev.loseRevoke();await rev.click("revoke");assert.equal(rev.operations.length,4);
+assert.equal(rev.nodes.revoke.disabled,true);await rev.click("revoke");assert.equal(rev.operations.length,4);
+console.log("H311_UNCERTAIN_ACK_AND_SESSION_FENCES=PASS");
