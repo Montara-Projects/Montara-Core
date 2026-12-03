@@ -76,7 +76,7 @@ assert.equal(rev.nodes.revoke.disabled,true);await rev.click("revoke");assert.eq
 console.log("H311_UNCERTAIN_ACK_AND_SESSION_FENCES=PASS");
 
 const re=scenario();re.seed();await re.click("start");
-assert.equal(re.nodes.invite.disabled,true);assert.equal(re.nodes.revoke-existing.disabled,false);
+assert.equal(re.nodes.invite.disabled,true);assert.equal(re.nodes["revoke-existing"].disabled,false);
 re.nodes["recovery-scope"].value=JSON.stringify(scope);await re.click("revoke-existing");
 assert.equal(re.operations.length,1);assert.match(re.nodes.status.textContent,/REVOCACIÓN CONFIRMADA/);
 const wrong=scenario();wrong.seed();await wrong.click("start");
