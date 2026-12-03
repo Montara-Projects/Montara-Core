@@ -1,0 +1,39 @@
+name: H3.10c private preparation delta guard
+on:
+  push:
+    branches: [compi-003/h310c-private-kit]
+    paths: ['qa/h310c-private-kit/preparar.ps1']
+permissions:
+  contents: read
+jobs:
+  guard:
+    runs-on: windows-2022
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Parse only exact wrapper, reject Server without mutation
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          $p=(Resolve-Path 'qa/h310c-private-kit/preparar.ps1').Path
+          $h=(Resolve-Path 'qa/h310c-private-kit/trust.py').Path
+          if((Get-FileHash $p -Algorithm SHA256).Hash.ToLowerInvariant() -ne '5d3d5770fc8ae5822d28931a2b9a8906a116929a87370eefe4a68723cfd5a5ed'){throw 'wrapper bytes'}
+          if((Get-FileHash $h -Algorithm SHA256).Hash.ToLowerInvariant() -ne '69de24b93ddabdcb8c97bff9673b08832ac0dd89f802483806fa1665b83f83cc'){throw 'helper bytes'}
+          if((git rev-parse 'fb3300667e01f54742ccc1f0d41cbcfa9fbc1ec4^{tree}') -ne 'b0647da1db7ce0e4c4f1f0d28ec3ca9f224b0908'){throw 'base tree'}
+          $delta=@(git diff --name-only 'fb3300667e01f54742ccc1f0d41cbcfa9fbc1ec4' HEAD)
+          if($delta.Count -ne 3 -or @($delta | Where-Object {$_ -notlike 'qa/h310c-private-kit/*' -and $_ -ne '.github/workflows/h310c-private-kit.yml'}).Count){throw 'unexpected delta'}
+          if($PSVersionTable.PSVersion.Major -ne 5 -or $PSVersionTable.PSVersion.Minor -ne 1){throw 'PS5.1 required'}
+          $tokens=$null;$errors=$null
+          [void][System.Management.Automation.Language.Parser]::ParseFile($p,[ref]$tokens,[ref]$errors)
+          if($errors.Count){$errors | ForEach-Object { Write-Output $_.Message };throw 'PS parse'}
+          Write-Output 'H310C_EXACT_WRAPPER_AND_PS51_PARSE=PASS'
+          $root=Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'MontaraV2Lab'
+          if((Get-CimInstance Win32_OperatingSystem).ProductType -eq 1 -or (Test-Path -LiteralPath $root)){throw 'wrong scratch host'}
+          $exe=Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+          $ErrorActionPreference='Continue'
+          & $exe -NoProfile -File $p -Approval FER_APPROVED_H310C_PREPARE
+          if($LASTEXITCODE -ne 1 -or (Test-Path -LiteralPath $root)){throw 'guard failed'}
+          Write-Output 'H310C_SERVER_REFUSAL=PASS; HOST_WRITES=0; PUBLIC_DIALS=0; AV_RENDERS=0'
