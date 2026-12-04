@@ -46,7 +46,7 @@ for(const url of ['/pairing-auto','/pairing-auto.js']){
  const good=await edgeCall(new Request(origin+url));
  assert.equal(await good.text(),url.endsWith('.js')?ownerJS:page);
  assert.equal(good.headers.get('Cache-Control'),'private, no-store');
- assert.match(good.headers.get('Content-Security-Policy'),/script-src 'self'; connect-src 'self'; frame-ancestors none/);
+ assert.match(good.headers.get('Content-Security-Policy'),/script-src 'self'; connect-src 'self'; frame-ancestors 'none'/);
  assert.equal(good.headers.get('Cross-Origin-Opener-Policy'),null);
 }
 assert.equal(posts.length,0);
