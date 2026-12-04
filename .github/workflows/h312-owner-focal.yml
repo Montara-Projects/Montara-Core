@@ -1,0 +1,27 @@
+name: H3.12 owner bridge focal (no AV)
+on:
+  push:
+    branches: ['archi-003/h312-owner']
+    paths: ['.github/workflows/h312-owner-focal.yml']
+permissions:
+  contents: read
+jobs:
+  owner:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Exact donor plus workflow only
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD^)" = "7a71b9c72760eab71009969fbc3a6b43870bcd82"
+          test "$(git rev-parse HEAD^1^{tree})" = "64229e35d648004f45b5f0837cc7343d44c97c96"
+          test "$(git diff --name-only HEAD^ HEAD)" = ".github/workflows/h312-owner-focal.yml"
+      - name: Owner interface delta only
+        run: |
+          node --version
+          node --check qa/h312-owner/pairing-auto.js
+          node --test qa/h312-owner/test_owner.mjs
