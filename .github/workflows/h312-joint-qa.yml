@@ -1,0 +1,68 @@
+name: H3.12 focal joint browser and bridge no AV
+on:
+  push:
+    branches: ['quasimodo-002/h312-joint']
+    paths: ['.github/workflows/h312-joint-qa.yml']
+permissions:
+  contents: read
+jobs:
+  focal:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Exact candidate and two QA harnesses only
+        shell: bash
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD^)" = "37a0217a20c3f64ffd141229249e1b6d5a193604"
+          test "$(git rev-parse HEAD^1^{tree})" = "9acbc8ee7708d228f32cce21d577f23e426a347c"
+          test "$(git diff --name-only HEAD^ HEAD | sort)" = "$(printf '%s\n' .github/workflows/h312-joint-qa.yml qa/h312-joint/h312_joint.mjs qa/h312-joint/h312_joint.py | sort)"
+          test "$(git rev-parse HEAD:release/h2.10/edge.mjs)" = c1f60332cf74c0a27c7e4802f6ef986f804d044e
+          echo EXACT_CANDIDATE_AND_QA_ONLY=PASS
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Only locked test dependencies, no Core or Companion package build/install
+        shell: bash
+        run: |
+          set -eu
+          python -I -c 'import json,sys;from pathlib import Path;Path(sys.argv[1]).write_text(json.loads(Path("release/manifests/h2.7-python-lock.json").read_text())["oidc_lock"])' "$RUNNER_TEMP/h312.lock"
+          python -I -m venv "$RUNNER_TEMP/h312-test"
+          "$RUNNER_TEMP/h312-test/bin/python" -I -m pip --isolated install --require-hashes --only-binary=:all: --no-deps -r "$RUNNER_TEMP/h312.lock"
+          echo TEST_DEPENDENCIES_ONLY=PASS
+      - name: Actual Core source and bridge in isolated namespace, no AV
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          ns="h312-qa-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          owned=0
+          cleanup(){ if [ "$owned" = 1 ]; then
+            pids=$(sudo -n ip netns pids "$ns")
+            if [ -n "$pids" ]; then
+              echo NAMESPACE_HAS_PROCESSES=FAIL
+              for p in $pids; do sudo -n kill -TERM "$p" 2>/dev/null || true; done
+              sleep 1
+              for p in $(sudo -n ip netns pids "$ns"); do sudo -n kill -KILL "$p" 2>/dev/null || true; done
+              sudo -n ip netns del "$ns"; owned=0; return 1
+            fi
+            sudo -n ip netns del "$ns"; owned=0
+          fi; }
+          trap cleanup EXIT
+          sudo -n ip netns add "$ns"; owned=1
+          sudo -n ip -n "$ns" link set lo up
+          test "$(sudo -n ip -n "$ns" -o link show | wc -l)" = 1
+          test -z "$(sudo -n ip -n "$ns" route show default)"
+          test -z "$(sudo -n ip -n "$ns" -6 route show default)"
+          sudo -n ip netns exec "$ns" sysctl -q -w net.ipv4.ip_unprivileged_port_start=0
+          echo NETWORK_LOOPBACK_ONLY=PASS
+          sudo -n ip netns exec "$ns" runuser -u "$(id -un)" -- env PATH="$PATH" GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted "$RUNNER_TEMP/h312-test/bin/python" -I -B "$GITHUB_WORKSPACE/qa/h312-joint/h312_joint.py" "$GITHUB_WORKSPACE"
+          cleanup
+          echo NAMESPACE_TEARDOWN=PASS
