@@ -16,4 +16,5 @@ jobs:
           cd qa/h312-automation
           python3 -B test_bridge.py
           node --check local.js
+          node test_local.mjs
           sha256sum bridge.py local.html local.js

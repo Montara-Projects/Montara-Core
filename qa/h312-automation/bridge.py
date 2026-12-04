@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import os
 import hmac
+import base64
 import re
 import secrets
 import socket
@@ -481,7 +482,8 @@ class ExclusiveHTTP(HTTPServer):
         super().server_bind()
 
 
-def handler(rpc,assets):
+def handler(rpc,assets,script_hash=None):
+    script_policy="'sha256-"+script_hash+"'" if script_hash else "'none'"
     class Handler(BaseHTTPRequestHandler):
         protocol_version='HTTP/1.0'
         def setup(self):
@@ -498,7 +500,7 @@ def handler(rpc,assets):
             self.send_header('Referrer-Policy','no-referrer')
             self.send_header('X-Content-Type-Options','nosniff')
             self.send_header('X-Frame-Options','DENY')
-            self.send_header('Content-Security-Policy',"default-src 'none'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+            self.send_header('Content-Security-Policy',"default-src 'none'; script-src "+script_policy+"; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
             if signed:self.send_header('X-Montara-Mac',signed)
             self.end_headers()
             self.wfile.write(raw)
@@ -546,9 +548,18 @@ def main():
     ceremony=Ceremony(physical,channel)
     rpc=Rpc(key,channel,ceremony.dispatch)
     folder=Path(__file__).resolve().parent
-    assets={'/':((folder/'local.html').read_bytes(),'text/html; charset=utf-8'),
-            '/app.js':((folder/'local.js').read_bytes(),'application/javascript; charset=utf-8')}
-    with ExclusiveHTTP(('127.0.0.1',0),handler(rpc,assets)) as server:
+    physical.native.verify_private(folder)
+    for name in ('bridge.py','local.html','local.js'):
+        physical.native.verify_private(folder/name)
+    html=(folder/'local.html').read_bytes()
+    script=(folder/'local.js').read_bytes()
+    tag=b'<script src="/app.js" defer></script>'
+    need(html.count(tag)==1 and b'</script' not in script.lower() and b'\r' not in script,'local page bounds')
+    # One initial HTML response, inline pinned CSP script: no second GET that
+    # could be served by a port-reuse attacker after the first page loaded.
+    assets={'/':(html.replace(tag,b'<script>'+script+b'</script>'),'text/html; charset=utf-8')}
+    script_hash=base64.b64encode(hashlib.sha256(script).digest()).decode('ascii')
+    with ExclusiveHTTP(('127.0.0.1',0),handler(rpc,assets,script_hash)) as server:
         server.timeout=1
         # Capability never in a network request or HTTPS/OAuth URL. Browser
         # JS removes the loopback fragment immediately; never print the URL.

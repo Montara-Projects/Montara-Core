@@ -59,19 +59,22 @@ async function boot(){
     phase="info";$("open").disabled=false;$("status").textContent="Abre Montara y autoriza este dispositivo.";
   }catch{stop();}
 }
-$("open").addEventListener("click",()=>{
+$("open").addEventListener("click",async()=>{
   if(phase!=="info"||busy)return;
   $("open").disabled=true;
   popup=window.open(origin+"/pairing-auto","_blank");
   if(!popup){stop();return;}
+  phase="opening";
+  try {const r=await rpc("ready",{});need(r.type==="ready");}catch{stop();return;}
   phase="handshake";let tries=0;
-  timer=setInterval(()=>{
+  const handshake=()=>{
     if(phase!=="handshake"){clearInterval(timer);return;}
     try{
       if(++tries>30||popup.closed){stop();return;}
       send(message("init",{device_label:"Companion Windows",mode:"initial"}));
     }catch{stop();}
-  },1000);
+  };
+  timer=setInterval(handshake,1000);handshake();
   $("status").textContent="Esperando la página segura de Montara...";
 });
 window.addEventListener("message",async event=>{
@@ -80,9 +83,7 @@ window.addEventListener("message",async event=>{
   if(m.type==="stop"){stop();return;}
   try{
     if(m.type==="ready"&&phase==="handshake"&&fields(m.body,[])){
-      clearInterval(timer);phase="readying";
-      const r=await rpc("ready",{});need(r.type==="ready");
-      phase="ready";$("status").textContent="Autoriza el vínculo en Montara.";return;
+      clearInterval(timer);phase="ready";$("status").textContent="Autoriza el vínculo en Montara.";return;
     }
     if(m.type==="ready")return; // identical non-mutating handshake ACK
     if(m.type==="invite"&&phase==="ready"){

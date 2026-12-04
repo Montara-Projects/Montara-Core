@@ -45,6 +45,19 @@ class Tests(unittest.TestCase):
         self.assertEqual(self.call(7,'delivered',{})['type'],'delivered')
         self.assertEqual(self.call(8,'assignment',{})['type'],'stop')
         self.assertEqual(self.p.events,['begin','activate','media','run'])
+    def test_complete_rejects_mismatched_invite_before_install(self):
+        inv={'invitation':'a'*43,'expires_at':1300,'scope':self.p.scope}
+        digest=lambda data:hashlib.sha256(data).hexdigest()
+        req={'scope':self.p.scope,'invitation_sha256':digest(inv['invitation'].encode()),'invitation_expires_at':1300}
+        events=[]
+        profile=SimpleNamespace(pending_request=lambda:(None,req),install=lambda x:events.append('install'),
+            confirm=lambda *args,**kw:events.append(('confirm',kw['consent'])))
+        creds=SimpleNamespace(sha=digest,checked_invitation=lambda x,t:x['scope'])
+        for consent,iv in ((False,inv),(True,{**inv,'invitation':'b'*43})):
+            with self.assertRaises(ValueError):b.complete(profile,iv,{},'host',28444,consent,1000,creds)
+        self.assertEqual(events,[])
+        b.complete(profile,inv,{},'host',28444,True,1000,creds)
+        self.assertEqual(events,['install',('confirm',True)])
     def test_bad_mac_and_order(self):
         raw,sig=self.request(1,'invite',{})
         with self.assertRaises(ValueError):self.rpc.exchange('1','0'*64,raw)
