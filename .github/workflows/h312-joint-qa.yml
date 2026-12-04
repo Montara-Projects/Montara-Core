@@ -13,13 +13,13 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-          fetch-depth: 4
+          fetch-depth: 6
       - name: Exact candidate and two QA harnesses only
         shell: bash
         run: |
           set -eu
           candidate=37a0217a20c3f64ffd141229249e1b6d5a193604
-          test "$(git rev-parse HEAD~3)" = "$candidate"
+          test "$(git rev-parse HEAD~5)" = "$candidate"
           test "$(git rev-parse "$candidate^{tree}")" = 9acbc8ee7708d228f32cce21d577f23e426a347c
           test "$(git diff --name-only "$candidate" HEAD | sort)" = "$(printf '%s\n' .github/workflows/h312-joint-qa.yml qa/h312-joint/h312_joint.mjs qa/h312-joint/h312_joint.py | sort)"
           test "$(git rev-parse HEAD:release/h2.10/edge.mjs)" = c1f60332cf74c0a27c7e4802f6ef986f804d044e
