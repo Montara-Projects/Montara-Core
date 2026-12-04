@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="es">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Montara · Vinculación y montaje</title>
+<h1>Montara · Companion</h1>
+<p>Vincula el Companion que acabas de abrir. Los originales y el resultado permanecerán en tu equipo.</p>
+<p><a href="/auth/login" target="_blank" rel="noopener noreferrer">Iniciar sesión Google (si es necesario)</a>
+<button id="session" disabled>Comprobar sesión</button></p>
+<p id="owner"></p>
+<p id="project"></p>
+<p id="device"></p>
+<p id="status" role="status">Esperando al Companion local…</p>
+<button id="link" disabled>Vincular este Companion al proyecto</button>
+<button id="mount" disabled>Autorizar un montaje sintético de 6 segundos</button>
+<button id="revoke" disabled>Desvincular este Companion</button>
+<button id="stop" disabled>Detener y solicitar cancelación</button>
+<p id="result"></p>
+<p id="recovery" hidden></p>
+<p>Si algo se interrumpe, conserva el estado. No vuelvas a vincular ni repitas el montaje sin conciliación.</p>
+<script src="/pairing-auto.js" defer></script>
+</html>
