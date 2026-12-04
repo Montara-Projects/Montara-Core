@@ -18,3 +18,19 @@ jobs:
           node --check local.js
           node test_local.mjs
           sha256sum bridge.py local.html local.js
+  parse:
+    runs-on: windows-2022
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Parse only exact launcher
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          $p=(Resolve-Path 'qa/h312-automation/launch.ps1').Path
+          $tokens=$null; $errors=$null
+          [void][System.Management.Automation.Language.Parser]::ParseFile($p,[ref]$tokens,[ref]$errors)
+          if($errors.Count){$errors | ForEach-Object {Write-Output $_.Message};throw 'PS parse'}
+          Write-Output 'H312_PS51_LAUNCH_PARSE=PASS; EXECUTED=0'
