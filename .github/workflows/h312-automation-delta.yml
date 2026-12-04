@@ -1,0 +1,19 @@
+name: H3.12 automation delta
+on:
+  push:
+    branches: [compi-003/h312-automation]
+permissions:
+  contents: read
+jobs:
+  focal:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          cd qa/h312-automation
+          python3 -B test_bridge.py
+          node --check local.js
+          sha256sum bridge.py local.html local.js
