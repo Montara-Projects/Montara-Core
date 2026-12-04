@@ -37,7 +37,8 @@ def need(ok, label):
 
 
 def sha(path):
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    with path.open('rb') as stream:
+        return hashlib.file_digest(stream,'sha256').hexdigest()
 
 
 def binding_configuration(config, now):
@@ -387,6 +388,15 @@ class Physical:
                  self.life.read(state.reservations,ref['id']+'.released')=={'reason':'published'} and
                  not self.life.workspace_path(state,ref['id'],allow_cleaned=True).exists(),'publication incomplete')
         need(self.fixture_info()==self.fixture,'historical originals changed')
+        # Read-only format verification of the NEW published result; no encode.
+        probe=self.root/'media/ffprobe.exe'
+        raw=subprocess.check_output([str(probe),'-v','error','-count_frames','-show_streams','-show_format','-of','json',str(final)],
+                                    stderr=subprocess.DEVNULL,timeout=30)
+        need(len(raw)<=1024**2,'probe bounds')
+        info=json.loads(raw);v=[s for s in info['streams'] if s['codec_type']=='video'];a=[s for s in info['streams'] if s['codec_type']=='audio']
+        need(len(v)==len(a)==1 and (v[0]['codec_name'],v[0]['width'],v[0]['height'],v[0]['avg_frame_rate'],int(v[0]['nb_read_frames']),a[0]['codec_name'])==
+             ('h264',1920,1080,'30/1',180,'aac') and abs(float(info['format']['duration'])-6)<=1/30 and
+             sha(final)==receipt['sha256'],'published audiovisual profile mismatch; preserve')
         self.output=final
         return {'scope':self.scope,'ref':ref,'receipt_sha256':hashlib.sha256(canonical(receipt)).hexdigest(),
                 'output_sha256':receipt['sha256'],'output_bytes':receipt['size_bytes'],'status':'succeeded'}
@@ -430,7 +440,10 @@ class Ceremony:
             out=self.p.run_av(body)
             self.phase='result'
             return reply('result',out)
-        if typ=='stop' and body=={'reason':'STOP'} and self.phase not in ('running','result','stop'):
+        if typ=='delivered' and self.phase=='result' and body=={}:
+            self.phase='delivered'
+            return reply('delivered',{})
+        if typ=='stop' and body=={'reason':'STOP'} and self.phase not in ('running','result','delivered','stop'):
             self.phase='stop'
             return reply('stop',{'reason':'STOP'})
         raise ValueError('state transition')
@@ -542,12 +555,21 @@ def main():
         url='http://127.0.0.1:'+str(server.server_port)+'/#'+key.hex()+'-'+channel
         need(webbrowser.open(url,new=1),'browser launch refused')
         print('H312_LOCAL_READY; Sigue la ventana de Montara. No cierres el proceso.',flush=True)
-        while time.time()<physical.close_at-5 and not rpc.failed and ceremony.phase not in ('stop','result'):
+        # Bounded initial handoff and result delivery. No service left running.
+        first_deadline=time.monotonic()+180
+        delivery_deadline=None
+        while time.time()<physical.close_at-5 and not rpc.failed and ceremony.phase not in ('stop','delivered'):
+            if ceremony.phase in ('idle','info','ready') and time.monotonic()>first_deadline:
+                break
+            if ceremony.phase=='result':
+                if delivery_deadline is None: delivery_deadline=time.monotonic()+20
+                if time.monotonic()>delivery_deadline: break
             server.handle_request()
-        if ceremony.phase=='result':
+        if ceremony.phase in ('result','delivered'):
             print('H312_LOCAL_RESULT=PASS; Recibo y MP4 local verificados. Reproduccion humana pendiente.',flush=True)
             # Open only the newly published local result, no protocol data.
-            os.startfile(str(physical.export))
+            try: os.startfile(str(physical.export))
+            except OSError: print('H312_OPEN_FOLDER=NOT_OPENED; RESULT_PRESERVED',flush=True)
         else:
             print('H312_STOP; PRESERVE; NO_RETRY; CONSULT_OWNER',flush=True)
             raise SystemExit(1)

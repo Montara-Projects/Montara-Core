@@ -30,11 +30,14 @@ async function rpc(type,body){
 function send(m){need(popup&&!popup.closed&&valid(m));popup.postMessage(m,origin);}
 function stop(){
   if(phase==="stop"||phase==="result")return;
+  const before=phase;
   phase="stop";clearInterval(timer);$("open").disabled=true;$("consent").disabled=true;
   $("status").textContent="STOP. Conserva el estado; no repitas la vinculación ni el montaje. Consulta a Alfred.";
   try{if(popup&&!popup.closed)send(message("stop",{reason:"STOP"}));}catch{}
-  // No retry or new mutation after uncertain RPC. The native process exits
-  // on its own bounded window or an operator-authorized stop.
+  // A clean handshake failure can stop the local service without effects.
+  // Never send another request after a potentially committed RPC failure.
+  if(key&&!busy&&["info","handshake"].includes(before))rpc("stop",{reason:"STOP"}).catch(()=>{});
+  // Otherwise the bounded window or operator stops the process.
 }
 async function boot(){
   try{
@@ -98,6 +101,8 @@ window.addEventListener("message",async event=>{
     if(m.type==="assignment"&&phase==="media"){
       phase="running";$("status").textContent="Montaje autorizado en curso. No cierres Companion.";
       const r=await rpc("assignment",m.body);need(r.type==="result");send(r);phase="result";
+      // Local-only acknowledgement of handoff; not proof of owner receipt.
+      rpc("delivered",{}).catch(()=>{});
       $("status").textContent="MP4 local y recibo confirmados. Revoca y cierra desde Montara.";
       $("result").textContent="Reproduce el vídeo en la carpeta local abierta por Companion.";return;
     }

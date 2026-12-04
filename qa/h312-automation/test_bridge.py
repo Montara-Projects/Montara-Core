@@ -42,7 +42,8 @@ class Tests(unittest.TestCase):
         self.assertEqual(self.call(5,'prepare-av',{'scope':self.p.scope})['type'],'media')
         self.assertEqual(self.call(6,'assignment',{'scope':self.p.scope,'ref':{},'request_id':'x'})['type'],'result')
         self.assertEqual(self.p.events,['begin','activate','media','run'])
-        self.assertEqual(self.call(7,'assignment',{})['type'],'stop')
+        self.assertEqual(self.call(7,'delivered',{})['type'],'delivered')
+        self.assertEqual(self.call(8,'assignment',{})['type'],'stop')
         self.assertEqual(self.p.events,['begin','activate','media','run'])
     def test_bad_mac_and_order(self):
         raw,sig=self.request(1,'invite',{})
