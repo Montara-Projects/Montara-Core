@@ -83,26 +83,71 @@ jobs:
           test "$RUNNER_ENVIRONMENT" = github-hosted
           ns="h42joint-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           sudo -n ip netns add "$ns"
+          # Always attest cleanup, including an early STOP; preserve the
+          # original gate exit status. Forced drain is not a clean teardown.
           cleanup(){
-            pids=$(sudo -n ip netns pids "$ns")
+            local pids p listed forced=0
+            if ! pids=$(sudo -n ip netns pids "$ns" 2>/dev/null); then
+              echo H42_NAMESPACE_TEARDOWN=FAIL reason=pids_unavailable
+              return 1
+            fi
             if [ -n "$pids" ]; then
+              forced=1
               echo H42_NAMESPACE_HAS_PROCESSES=FAIL
               for p in $pids; do sudo -n kill -TERM "$p" 2>/dev/null || true; done
               sleep 1
-              for p in $(sudo -n ip netns pids "$ns"); do sudo -n kill -KILL "$p" 2>/dev/null || true; done
-              sudo -n ip netns del "$ns"; return 1
+              if ! pids=$(sudo -n ip netns pids "$ns" 2>/dev/null); then
+                echo H42_NAMESPACE_TEARDOWN=FAIL reason=pids_unavailable_after_term
+                return 1
+              fi
+              for p in $pids; do sudo -n kill -KILL "$p" 2>/dev/null || true; done
+              for attempt in 1 2 3 4 5; do
+                if ! pids=$(sudo -n ip netns pids "$ns" 2>/dev/null); then
+                  echo H42_NAMESPACE_TEARDOWN=FAIL reason=pids_unavailable_after_kill
+                  return 1
+                fi
+                [ -n "$pids" ] || break
+                sleep .2
+              done
             fi
-            sudo -n ip netns del "$ns"
+            if ! pids=$(sudo -n ip netns pids "$ns" 2>/dev/null) || [ -n "$pids" ]; then
+              echo H42_NAMESPACE_TEARDOWN=FAIL reason=not_drained
+              return 1
+            fi
+            if ! sudo -n ip netns del "$ns" 2>/dev/null; then
+              echo H42_NAMESPACE_TEARDOWN=FAIL reason=delete_failed
+              return 1
+            fi
+            if ! listed=$(sudo -n ip netns list 2>/dev/null); then
+              echo H42_NAMESPACE_TEARDOWN=FAIL reason=absence_unverified
+              return 1
+            fi
+            if printf '%s\n' "$listed" | awk -v ns="$ns" '$1==ns{found=1} END{exit !found}'; then
+              echo H42_NAMESPACE_TEARDOWN=FAIL reason=namespace_still_present
+              return 1
+            fi
+            echo H42_NAMESPACE_REMOVED=PASS
+            if [ "$forced" = 1 ]; then
+              echo H42_NAMESPACE_TEARDOWN=FAIL reason=forced_drain
+              return 1
+            fi
+            echo H42_NAMESPACE_TEARDOWN=PASS mode=clean
           }
-          trap cleanup EXIT
+          on_exit(){
+            local gate_rc=$? cleanup_rc=0
+            trap - EXIT
+            cleanup || cleanup_rc=$?
+            echo "H42_GATE_EXIT=$gate_rc H42_CLEANUP_EXIT=$cleanup_rc"
+            if [ "$gate_rc" -ne 0 ]; then exit "$gate_rc"; fi
+            exit "$cleanup_rc"
+          }
+          trap on_exit EXIT
           sudo -n ip -n "$ns" link set lo up
           test "$(sudo -n ip -n "$ns" -o link show | wc -l)" = 1
           test -z "$(sudo -n ip -n "$ns" route show default)"
           test -z "$(sudo -n ip -n "$ns" -6 route show default)"
           sudo -n ip netns exec "$ns" runuser -u "$(id -un)" -- env -i HOME="$LAB42/home" TMPDIR="$LAB42/tmp" PATH="$LAB42/venv/bin:$PATH" LANG=C.UTF-8 LC_ALL=C.UTF-8 PYTHONDONTWRITEBYTECODE=1 RUNNER_TEMP="$RUNNER_TEMP" "$LAB42/venv/bin/python" -I -B "$PWD/qa/h42-joint-92/gate.py" "$PWD" "$LAB42" "$PWD/upstream-renderer" "$PWD/upstream-engine" "$PWD/upstream-v1" "$PWD/upstream-mixer"
-          cleanup
-          trap - EXIT
-          echo H42_NAMESPACE_TEARDOWN=PASS
+          # EXIT trap verifies teardown on both success and failure.
       - name: Retire private synthetic scratch, no credential or media upload
         if: always()
         shell: bash
