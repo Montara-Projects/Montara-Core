@@ -23,7 +23,7 @@ from client import (LifecycleClient,ChannelError,ChannelRejected,validate_scope,
 from pairing import load_scope
 from local import (Root,Registry,Publication,LocalError,require,name,locator,
                    regular,exclusive,hash_stream,link_at,unlink_at,sync_dir,
-                   mkdir_at,validate_envelope,verify_portable_receipt)
+                   mkdir_at,validate_envelope,verify_portable_receipt,frame_mode,frame_snapshot)
 from montara_core.domain.companion import envelope_digest
 from montara_core.domain.execution import canonical_json
 
@@ -85,7 +85,9 @@ def binding_id(scope):
 
 class State:
     """One installation root, independent association state keyed by full scope."""
-    def __init__(self,root,scope,*,workspace_layout=LEGACY_LAYOUT):
+    def __init__(self,root,scope,*,workspace_layout=LEGACY_LAYOUT,frame_enabled=False):
+        require(type(frame_enabled) is bool,"explicit frame mode")
+        self.frame_enabled=frame_enabled
         require(workspace_layout in (LEGACY_LAYOUT,SHORT_LAYOUT),"unknown workspace layout")
         self.workspace_layout=workspace_layout
         self.scope=validate_scope(scope)
@@ -123,7 +125,7 @@ class State:
         return result
 
     def registry(self,sources):
-        registry=Registry()
+        registry=Registry(frame_enabled=self.frame_enabled)
         context=tuple(self.scope[k] for k in ("environment","owner","project","device"))
         files=list(self.selections.path.glob("*.registered"))
         require(len(files)<=256,"selection capacity")
@@ -132,6 +134,9 @@ class State:
             for path in files:
                 row=read(self.selections,path.name)
                 if (row["representation_id"],row["revision"])==(source["representation_id"],source["revision"]):
+                    if self.frame_enabled:
+                        require(all(row[k]==source[k] for k in ("representation_id","revision","sha256","size_bytes","kind","role")),
+                                "registered source identity changed")
                     record=read(self.selections,path.stem+".json")
                     match.append(record)
             require(len(match)==1,"source selection absent or ambiguous")
@@ -163,7 +168,7 @@ class State:
                "attempt":ref["id"],"generation":ref["generation"],"operation":"export"}
         envelope=assignment["envelope"]
         digest=envelope_digest(envelope)
-        validate_envelope(envelope,digest,scope,assignment["request_id"])
+        validate_envelope(envelope,digest,scope,assignment["request_id"],frame_enabled=self.frame_enabled)
         record={"ref":ref,"request_id":assignment["request_id"],"envelope":envelope,
                 "envelope_sha256":digest}
         write(self.attempts,ref["id"]+".json",record)
@@ -177,7 +182,8 @@ def exact_record(state,ref):
     require(actual["id"]==ref,"attempt identity mismatch")
     scope={**state.scope,"job":actual["job_id"],"task":actual["task_id"],
            "attempt":ref,"generation":actual["generation"],"operation":"export"}
-    validate_envelope(record["envelope"],record["envelope_sha256"],scope,record["request_id"])
+    validate_envelope(record["envelope"],record["envelope_sha256"],scope,record["request_id"],
+                      frame_enabled=state.frame_enabled)
     return record
 
 
@@ -414,7 +420,9 @@ def budget_for(envelope):
     inputs=envelope["sources"]
     require(len({x["representation_id"] for x in inputs})==len(inputs),"duplicate inputs")
     staged=sum(s["size_bytes"] for s in inputs)
-    seconds=sum(s["end_ms"]-s["start_ms"] for s in envelope["snapshot"]["shots"])/1000
+    snapshot=envelope["snapshot"]
+    seconds=(frame_snapshot(snapshot)/30 if snapshot.get("schema")==2 else
+             sum(s["end_ms"]-s["start_ms"] for s in snapshot["shots"])/1000)
     candidate=max(envelope["max_candidate_bytes"],math.ceil((seconds+20.2)*18_192_000/8))
     scratch=max(512*MIB,6*candidate+256*MIB)
     return staged+scratch+FREE_FLOOR
@@ -527,6 +535,14 @@ def confirmed_stop(state,ref):
                        {"reason":"engine-timeout-drained"},{"reason":"engine-failed-drained"})
 
 
+def exact_manifest(record,manifest):
+    snap=record["envelope"]["snapshot"]
+    validated_manifest(manifest,record["ref"],expected_semantics=snap["stage_semantics"])
+    require((manifest["snapshot_sha256"],manifest["recipe_revision_id"])==
+            (record["envelope"]["snapshot_sha256"],snap["recipe_revision_id"]),"manifest snapshot changed")
+    return manifest
+
+
 def safe_outcome(state,record):
     ref=record["ref"]["id"]
     if no_engine(state,ref):
@@ -537,7 +553,7 @@ def safe_outcome(state,record):
         verified=read(state.attempts,ref+".verified")
     except FileNotFoundError:
         return None
-    validated_manifest(verified["manifest"],record["ref"])
+    exact_manifest(record,verified["manifest"])
     started=read(state.attempts,ref+".started")
     require(verified["location_id"]==started["location_id"],"local location changed")
     return "verified-return"
@@ -550,7 +566,7 @@ def retire_local(state,attempt,*,consent):
     already reduce filesystem free space; no future write obligation remains.
     """
     require(consent is True and uuid4_value(attempt),"explicit exact local consent required")
-    record=read(state.attempts,attempt+".json")
+    record=exact_record(state,attempt)
     ref=validated_ref(record["ref"])
     require(ref["id"]==attempt and record["envelope"]["scope"]==
             {**state.scope,"job":ref["job_id"],"task":ref["task_id"],
@@ -626,7 +642,7 @@ def prepare_verified(state,record):
     env=record["envelope"]
     pub=state.publication(env["max_candidate_bytes"])
     verified=read(state.attempts,ref+".verified")
-    manifest=validated_manifest(verified["manifest"],record["ref"])
+    manifest=exact_manifest(record,verified["manifest"])
     started=read(state.attempts,ref+".started")
     require(verified["location_id"]==started["location_id"],"local location changed")
     if (pub.root.path/(ref+".json")).exists():
@@ -660,7 +676,7 @@ def record_verified(state,record,spec,location_id,candidate):
         for path in (engine,engine/"candidate-manifest.json",engine/"candidate.mp4"):
             own_new(path)
     manifest=read(private(engine),"candidate-manifest.json")
-    validated_manifest(manifest,record["ref"])
+    exact_manifest(record,manifest)
     require((manifest["snapshot_sha256"],manifest["recipe_revision_id"])==
             (spec.snapshot_sha256,spec.recipe_revision_id),"manifest snapshot changed")
     require((candidate.sha256,candidate.size_bytes)==
@@ -745,6 +761,8 @@ def run_once(client,state,execute):
         ref=record["ref"]["id"]
         if (state.reservations.path/(ref+".released")).exists():
             continue
+        # A legacy invocation must not recover or clean up a frame journal.
+        record=exact_record(state,ref)
         if parked(state,ref):
             require(not (state.attempts.path/(ref+".fixture-retirement")).exists(),
                     "fixture retirement requires explicit maintenance continuation")

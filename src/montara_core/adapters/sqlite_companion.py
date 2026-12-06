@@ -11,8 +11,9 @@ from montara_core.adapters.sqlite_db import SQLiteDatabase
 from montara_core.adapters.sqlite_jobs import SQLiteJobStore
 from montara_core.adapters.sqlite_publication import SQLitePublicationStore
 from montara_core.application.ports import StorageError
-from montara_core.domain.companion import PROTOCOL, CAPABILITY, PROFILE, MAX_CANDIDATE_BYTES, envelope_digest
-from montara_core.domain.execution import canonical_json, snapshot_digest
+from montara_core.domain.companion import PROTOCOL, CAPABILITY, PROFILE, FRAME_CAPABILITY, FRAME_PROFILE, MAX_CANDIDATE_BYTES, envelope_digest
+from montara_core.domain.execution import canonical_json, snapshot_digest, stage_semantics
+from montara_core.domain.channel import ChannelDenied
 from montara_core.domain.jobs import JobState, TransitionError
 from montara_core.domain.pilot import validate_pilot_snapshot
 
@@ -23,6 +24,9 @@ class SQLiteCompanionStore(SQLiteDatabase):
             job = SQLiteJobStore._read(db, job_id, actor)
             if not db.execute("SELECT 1 FROM companion_tasks WHERE task_id=?", (job.task_id,)).fetchone():
                 raise TransitionError("not a companion task")
+            row = db.execute("SELECT document FROM export_snapshots WHERE task_id=?", (job.task_id,)).fetchone()
+            if row is not None and json.loads(row[0]).get("schema") == 2 and not getattr(self, "_frame_enabled", False):
+                raise TransitionError("frame execution disabled")
         return self._claim(companion_job=(actor, job_id))
 
     @staticmethod
@@ -39,6 +43,10 @@ class SQLiteCompanionStore(SQLiteDatabase):
             raise TransitionError("not a companion task")
         if self._channel_enabled:
             self.check_channel_peer(db, peer, actor, ref, job.project_id, binding)
+        if document.get("schema") == 2:
+            if not (getattr(self, "_frame_enabled", False) and self._channel_enabled
+                    and peer is not None and FRAME_CAPABILITY in peer.capabilities):
+                raise ChannelDenied("frame capability required for this request")
         return job, document
 
     @staticmethod
@@ -77,10 +85,17 @@ class SQLiteCompanionStore(SQLiteDatabase):
 
     def _seal_delivery(self,db,job,document,ref,scope,request_id,row):
         validate_pilot_snapshot(document)
-        if document["stage_semantics"]["id"] != PROFILE:
+        schema = document.get("schema")
+        if schema == 2:
+            if not getattr(self, "_frame_enabled", False) or document["stage_semantics"] != stage_semantics(2):
+                raise TransitionError("unsupported frame profile")
+            capability, profile = FRAME_CAPABILITY, FRAME_PROFILE
+        elif schema == 1 and document["stage_semantics"]["id"] == PROFILE:
+            capability, profile = CAPABILITY, PROFILE
+        else:
             raise TransitionError("unsupported snapshot profile")
         if row is None:
-            envelope = {"schema":1,"protocol":PROTOCOL,"capability":CAPABILITY,"profile":PROFILE,
+            envelope = {"schema":1,"protocol":PROTOCOL,"capability":capability,"profile":profile,
                         "scope":scope,"request_id":request_id,"snapshot_sha256":snapshot_digest(document),
                         "snapshot":document,"sources":self._sources(db,job,document,scope["device"]),
                         "max_candidate_bytes":MAX_CANDIDATE_BYTES}
@@ -90,7 +105,10 @@ class SQLiteCompanionStore(SQLiteDatabase):
                        (ref.id,request_id,canonical_json(envelope)))
             return envelope
         envelope = json.loads(row[1])
-        if row[0]!=request_id or envelope["scope"]!=scope:
+        if (row[0]!=request_id or envelope["scope"]!=scope
+                or (schema == 2 and (envelope["capability"] != capability
+                    or envelope["profile"] != profile or envelope["snapshot_sha256"] != snapshot_digest(document)
+                    or envelope["snapshot"] != document))):
             raise TransitionError("delivery conflict")
         return envelope
 
@@ -134,6 +152,11 @@ class SQLiteCompanionStore(SQLiteDatabase):
         envelope = json.loads(row[1])
         if envelope["scope"] != self._scope(actor,ref,device_id,origin,environment,job.project_id):
             raise TransitionError("grant denied")
+        if document.get("schema") == 2 and (envelope.get("profile") != FRAME_PROFILE
+                or envelope.get("capability") != FRAME_CAPABILITY
+                or envelope.get("snapshot") != document
+                or envelope.get("snapshot_sha256") != snapshot_digest(document)):
+            raise TransitionError("frame delivery conflict")
         allowed = db.execute("SELECT operation,expires,revoked FROM companion_grants "
                              "WHERE token_sha256=? AND attempt_id=?",(self._token_hash(grant),ref.id)).fetchone()
         if allowed is None or allowed[0]!=operation or now>=allowed[1] or allowed[2]:
