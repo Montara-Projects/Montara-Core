@@ -136,6 +136,7 @@ class MixSession:
         self.phase="stop"
         choice=mix_choice(body,self.state.scope)
         with installation_lock(self.state.install):
+            self.state.ensure_idle_reservations()
             check(self.worker.admit()==MIX_CAP,"MIX worker unavailable")
             started=self.clock();self.client.hello()
             check(MIX_CAP in self.client.negotiated,"MIX capability unavailable")

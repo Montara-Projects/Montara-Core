@@ -1,7 +1,7 @@
 """Local custody of Core-authorized immutable derived masters.
 Never register a mix as an original. Both preview and export use registry().
 """
-from client import check,uuid4_value
+from client import check,uuid4_value,sha_value
 from local import Registry,derived_binding,regular,hash_stream
 from lifecycle import State,private,read,write,child
 from mix_pcm import verify_bound_master,verify_master
@@ -13,6 +13,20 @@ class IntegratedState(State):
         super().__init__(*args,**kwargs)
         self.mixes=child(self.root,"mix-attempts")
         self.derived=child(self.root,"derived-masters")
+    def ensure_idle_reservations(self):
+        """Under installation lock, reject unresolved work before advertising readiness."""
+        for scope_dir in self.install.path.iterdir():
+            if not scope_dir.is_dir() or not sha_value(scope_dir.name):
+                continue
+            folder=private(scope_dir).path/"reservations"
+            if not folder.exists():
+                continue
+            reservations=private(folder)
+            for file in reservations.path.glob("*.json"):
+                read(reservations,file.name)
+                released=read(reservations,file.stem+".released")
+                check(released in ({"reason":"published"},{"reason":"stopped"},{"reason":"parked"}),
+                      "previous reservation unresolved")
     def mix_root(self,attempt):
         check(uuid4_value(attempt),"MIX attempt identity")
         return private(self.mixes.path/attempt)

@@ -54,7 +54,7 @@ def local_assets(h41_folder,local_folder,origin):
     The exact origin comes from trusted LAB config and is never wildcard.
     """
     parsed=urlsplit(origin)
-    check(parsed.scheme=="https" and parsed.hostname in ("localhost","127.0.0.1") and
+    check(parsed.scheme=="https" and parsed.hostname in ("localhost","127.0.0.1","montara.test") and
           origin=="https://"+parsed.netloc and not parsed.path and not parsed.query and not parsed.fragment,
           "synthetic loopback HTTPS owner required")
     base=pinned_bytes(Path(h41_folder)/"local.js",H41_BLOBS["local.js"]).decode()
@@ -154,7 +154,7 @@ class LabPhysical:
     def __init__(self,accepted,*,root,origin,approved_owner,trust,service,port,close_at,lab_only=False):
         parsed=urlsplit(origin)
         check(lab_only is True and sys.platform=="linux" and uuid4_value(approved_owner) and
-              parsed.scheme=="https" and parsed.hostname in ("localhost","127.0.0.1") and
+              parsed.scheme=="https" and parsed.hostname in ("localhost","127.0.0.1","montara.test") and
               origin=="https://"+parsed.netloc and not parsed.path and not parsed.query and not parsed.fragment and
               type(service) is RemoteService and service.pilot_endpoint is None and
               type(port) is int and 0<port<=65535 and type(close_at) is int and

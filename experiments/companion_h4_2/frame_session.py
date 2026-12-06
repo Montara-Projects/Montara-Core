@@ -52,6 +52,7 @@ class FrameSession:
         # No frame advertisement until the actual selected adapter is admitted.
         with installation_lock(self.state.install):
             check(not list(self.state.attempts.path.iterdir()),"new attempt context required")
+            if getattr(self.client,"mix_enabled",False):self.state.ensure_idle_reservations()
             check(self.admit_adapter()==FRAME_CAPABILITY,"frame adapter unavailable")
             started=self.clock()
             response=self.client.hello()
