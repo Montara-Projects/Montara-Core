@@ -1,0 +1,46 @@
+name: H4.2 real frame adapter and native FLOAT focal
+on:
+  push:
+    branches: [eugenia-002/h42-real-adapter]
+    paths: ['src/montara_core/adapters/**','experiments/av_h4_2/**','.github/workflows/h42-real-adapter.yml']
+permissions:
+  contents: read
+jobs:
+  focal:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Montara-Projects/Montara
+          ref: 1fb15f87eb8df9e1ac08123fb7a8e79ffad1c24d
+          path: upstream-jm
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: amehcgracia-byte/zucker_videos
+          ref: 9af275b18535005e36bd289a68ceb4a1d2f6c506
+          path: upstream-engine
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: amehcgracia-byte/ZuckerMixer
+          ref: f15ff91c1b80fc5f157099dcd9451d958d553ae6
+          path: upstream-mixer
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12.10'
+      - name: Install exact lab dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          python -m pip install -r upstream-jm/tests/requirements-core-fixture.txt soundfile==0.14.0 pyloudnorm==0.2.0 cffi==2.1.1 pycparser==3.12 future==1.0.0
+          python -m pip install --no-deps .
+          python -m pip check
+          ffmpeg -version | head -n 1
+      - name: Only new FLOAT and frame adapter
+        run: python -B experiments/av_h4_2/gate_real_adapter.py "$GITHUB_WORKSPACE/upstream-jm" "$GITHUB_WORKSPACE/upstream-engine" "$GITHUB_WORKSPACE/upstream-mixer"

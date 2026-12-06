@@ -298,6 +298,19 @@ def execute(plan, plan_sha, sources, root, v1, mixer, ffmpeg, ffprobe):
         identity(sources[row["representation_id"]], row)
     verify_checkout(mixer, MIXER_PIN)
     verify_checkout(v1, WRAPPER_PIN)
+    return seal_master(master, root, plan, plan_sha, lufs, peak, plan_digest(controls))
+
+
+def seal_master(master, root, plan, plan_sha, lufs, peak, controls_sha):
+    """Seal final native PCM bytes, never quantize or decode legacy delivery."""
+    validate_plan(plan,plan_sha)
+    info=pcm_master_info(master)
+    require(info["sample_rate"] == 48000 and info["channels"] == 2
+            and info["frames"] == plan["sample_count"]
+            and (info["codec"],info["sample_width"]) in (("pcm_s24le",3),("pcm_f32le",4)),
+            "wrong final master PCM")
+    require(math.isfinite(lufs) and math.isfinite(peak) and peak <= -1.0,
+            "master meter failed")
     # Rename only actual verified WAV within this new private attempt.
     candidate = root / "master.wav"
     require(not candidate.exists(), "candidate exists")
@@ -307,7 +320,7 @@ def execute(plan, plan_sha, sources, root, v1, mixer, ffmpeg, ffprobe):
                     master=dict(info, sha256=digest(candidate),
                                 size_bytes=candidate.stat().st_size),
                     meter=dict(integrated_lufs=lufs, true_peak_dbfs=peak, target_lufs=-15.0, ceiling_dbfs=-1.0),
-                    applied_controls_sha256=plan_digest(controls))
+                    applied_controls_sha256=controls_sha)
     verify_master(candidate, manifest, plan, plan_sha)
     with (root / "master-manifest.json").open("x", encoding="utf-8") as file:
         file.write(canonical(manifest) + "\n")
