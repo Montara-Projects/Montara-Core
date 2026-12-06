@@ -44,7 +44,7 @@ function NewPrivate([string]$p){
  Private $p
 }
 try {
- Need ($Approval -eq 'FER_APPROVED_H312_SYNTHETIC_WAN') 'explicit FER/JM authorization'
+ Need ($Approval -eq 'FER_APPROVED_H312_PRECSR_CONTINUATION') 'explicit FER/JM authorization'
  Need ($MyInvocation.InvocationName -ne '.') 'separate PowerShell process'
  $principal=New-Object Security.Principal.WindowsPrincipal ([Security.Principal.WindowsIdentity]::GetCurrent())
  $os=Get-CimInstance Win32_OperatingSystem
@@ -65,15 +65,16 @@ try {
  Need ((Hash $py) -eq $seal.files.PSObject.Properties['venv/Scripts/python.exe'].Value.sha256 -and (Hash (Join-Path $root 'runtime\python.exe')) -eq '4d6f5f81a4bca11191c4c7c6b43632694d0a4ce74e068619d8fdc161d469859a') 'physical interpreter identity'
  Private (Join-Path $root 'wan-profiles\h311-fer')
  Need (!(Test-Path -LiteralPath (Join-Path $root 'wan-profiles\h312-fer')) -and !(Test-Path -LiteralPath (Join-Path $root 'h312-export'))) 'H3.12 exists; preserve'
- $stage=Join-Path $root 'h312-ui'
+ Private (Join-Path $root 'h312-ui')
+ $stage=Join-Path $root 'h312-ui-precsr'
  NewPrivate $stage
  $curl=Join-Path $env:SystemRoot 'System32\curl.exe'
  $pins=@{
-  'bridge.py'=@(31273,'805a329a44800cfec8935c3f4fca525df598fc1c9830b729e27bb75e909ca803');
+  'bridge.py'=@(36368,'4d80a6a58094a0ec97d4b4fc58e26c3f355698b39cea155f7dc6c8cb0f91a4be');
   'local.html'=@(1001,'427d5bb8f59792b3bede21cd1b9e0289d9e34051cbe4a820ec34c9b762da39b9');
-  'local.js'=@(6360,'0278423e037e2f556889997b87f2bb5e247e376297333682f07687cfe86df51d')
+  'local.js'=@(9082,'c4043aa6166248da18f19bf688fedcd2f4fe84ba06573d0c2debf01c7a747d43')
  }
- $revision='463b1e8a6e6dfeda940197df3025b8f03ad70ed9'
+ $revision='0f141ad263b295640d72bdbc08ff141547515234'
  foreach($n in $pins.Keys){
   $file=Join-Path $stage $n
   $url="https://raw.githubusercontent.com/Montara-Projects/Montara-Core/$revision/qa/h312-automation/$n"

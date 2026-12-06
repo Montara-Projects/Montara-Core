@@ -1,0 +1,37 @@
+name: H3.12 pre-CSR incident focal
+on:
+  push:
+    branches: [compi-003/h312-precsr]
+permissions:
+  contents: read
+jobs:
+  focal:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 4
+      - run: |
+          cd qa/h312-automation
+          python3 -B test_precsr.py
+          node --check local.js
+          node test_precsr.mjs
+          sha256sum bridge.py local.html local.js launch.ps1
+  parse:
+    runs-on: windows-2022
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Parse only new launcher
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          $p=(Resolve-Path 'qa/h312-automation/launch.ps1').Path
+          $tokens=$null; $errors=$null
+          [void][System.Management.Automation.Language.Parser]::ParseFile($p,[ref]$tokens,[ref]$errors)
+          if($errors.Count){throw 'PS parse'}
+          Write-Output 'H312_PRECSR_PS51_PARSE=PASS; EXECUTED=0'
