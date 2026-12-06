@@ -1,0 +1,25 @@
+name: H4.3 lock snapshot focal Windows
+on:
+  push:
+    branches: [compi-004/h43-lock-snapshot]
+permissions:
+  contents: read
+jobs:
+  focal:
+    runs-on: windows-2022
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12.10"
+      - name: Real Windows lock and snapshot only
+        shell: pwsh
+        run: |
+          git config core.autocrlf false
+          git reset --hard HEAD
+          python -m pip install 'pywin32==311'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:PYTHONPATH="$pwd\src;$pwd\experiments\companion_h3_2;$pwd\experiments\companion_h3_3;$pwd\release\companion-h4.3"
+          python -B release/companion-h4.3/test_locked_snapshot.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
