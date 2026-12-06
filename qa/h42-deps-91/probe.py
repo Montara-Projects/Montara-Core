@@ -59,16 +59,22 @@ def acquire(source,mixer,root):
     for p in (home,tmp,state):p.mkdir()
     env={k:v for k,v in os.environ.items() if k in ("PATH","SYSTEMROOT","SystemRoot","WINDIR","COMSPEC","PATHEXT","LANG","LC_ALL")}
     env.update(HOME=str(home),USERPROFILE=str(home),TEMP=str(tmp),TMP=str(tmp),TMPDIR=str(tmp),ZUCKER_MIXER_STATE_ROOT=str(state),PYTHONDONTWRITEBYTECODE="1")
-    run(py,"-I","-B",Path(__file__).resolve(),"smoke",source,mixer,root,env=env)
     for row in rows.values():emit("WHEEL_ROW",{"target":t,**row})
+    run(py,"-I","-B",Path(__file__).resolve(),"smoke",source,mixer,root,env=env)
     emit("CLOSURE",{"target":t,"wheels":len(rows),"wheel_bytes":sum(x["bytes"] for x in rows.values()),"new_mixer_wheels":["future","pyloudnorm","soundfile","typing-extensions"],"additional_bytes":sum(rows[x]["bytes"] for x in ("future","pyloudnorm","soundfile","typing-extensions")),"historic_win_exact":sum(x["origin"]=="historical-win-exact" for x in rows.values())})
 def smoke(source,mixer,root):
     t=target()
     # Import/ABI probe, not an OS sandbox.
+    # NumPy testing (imported by SciPy) may use a local CPU feature subprocess.
+    # Permit the scientific imports before locking subprocess creation; network
+    # audit stays in force throughout, including imports. No product worker runs.
+    dependency_imports=True
     def no_network(event,args):
-        if event in ("socket.connect","socket.bind","socket.getaddrinfo","socket.gethostbyname","socket.gethostbyname_ex","socket.gethostbyaddr","subprocess.Popen","os.system"):raise RuntimeError("network/process denied in ABI probe")
+        if event in ("socket.connect","socket.bind","socket.getaddrinfo","socket.gethostbyname","socket.gethostbyname_ex","socket.gethostbyaddr"):raise RuntimeError("network denied in ABI probe")
+        if event in ("subprocess.Popen","os.system") and not dependency_imports:raise RuntimeError("process denied after dependency imports")
     sys.addaudithook(no_network)
     import numpy as np, scipy, scipy.signal, scipy.ndimage, soundfile as sf, pyloudnorm, cffi, flask, future, ctypes
+    dependency_imports=False
     from importlib.metadata import version
     rows=json.loads((root/"lock.json").read_text())
     for name,row in rows.items():require(version(name)==row["version"],"installed version drift")
