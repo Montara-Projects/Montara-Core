@@ -1,0 +1,223 @@
+"""H4.3 attended synthetic native profile; no installation or public WAN.
+Only a private, independently pinned configuration and four locally chosen
+synthetic originals. Existing H4.1 Ceremony and H4.2 execution are reused.
+"""
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import secrets
+import sys
+import time
+from urllib.parse import urlsplit
+from uuid import uuid4
+import webbrowser
+
+from client import check,uuid4_value,sha_value,RemoteService,validate_remote_endpoint
+from lifecycle import private,installation_lock
+from local import regular,hash_stream,mkdir_at,sync_dir,locator
+from composition import (accepted_bridge,FrameAdapter,IntegratedCeremony,
+                         loopback_server,file_sha,git_blob)
+from mix_session import MixWorker
+from montara_core.adapters.native_engine_process import plain_path
+from montara_core.adapters.zucker_engine import check_windows_path_budget,check_workspace_path_budget
+
+ENV="h43-physical"  # candidate; owner/Core must agree before authorization
+KINDS=("video","video","audio","audio")
+MAX_SOURCE=8*1024**2
+MAX_TOTAL=16*1024**2
+MODULE_BLOBS={"zucker_engine":"69a9763191bea81f29de35e50384e59d053e5b97",
+              "frame_export":"83816757b2b1cec93414ad9ad6ffc8df323206a1",
+              "pcm_wav":"ce12e039bc7a984b15017df8bd5af13665202058"}
+CONFIG_FIELDS={"schema","platform","environment","owner","project","origin","host","port",
+               "service_name","service_port","close_at","anchors","sources"}
+
+def fields(value,keys):return type(value) is dict and set(value)==set(keys)
+
+def config_shape(value,now,*,target):
+    check(fields(value,CONFIG_FIELDS) and type(value["schema"]) is int and value["schema"]==1 and
+          value["platform"]==target and target in ("win32","darwin") and
+          value["environment"]==ENV and uuid4_value(value["owner"]) and uuid4_value(value["project"]),
+          "physical synthetic configuration")
+    origin=value["origin"];u=urlsplit(origin)
+    check(u.scheme=="https" and bool(u.hostname) and u.username is None and u.password is None and
+          origin=="https://"+u.netloc and not u.path and not u.query and not u.fragment,
+          "exact HTTPS origin")
+    check(type(value["close_at"]) is int and now+360<value["close_at"]<=now+3600,"physical window")
+    service=RemoteService(value["service_name"],value["service_port"])
+    validate_remote_endpoint(value["host"],value["port"],service=service)
+    anchors=value["anchors"]
+    check(fields(anchors,{"server-ca.pem","client-ca.pem"}) and
+          all(fields(v,{"pem_sha256","der_sha256"}) and all(sha_value(x) for x in v.values()) for v in anchors.values()) and
+          anchors["server-ca.pem"]["der_sha256"]!=anchors["client-ca.pem"]["der_sha256"],"distinct CA pins")
+    rows=value["sources"]
+    check(type(rows) is list and len(rows)==4 and
+          all(fields(r,{"path","kind","sha256","size_bytes"}) and type(r["path"]) is str and
+              sha_value(r["sha256"]) and type(r["size_bytes"]) is int and 0<r["size_bytes"]<=MAX_SOURCE for r in rows) and
+          tuple(r["kind"] for r in rows)==KINDS and sum(r["size_bytes"] for r in rows)<=MAX_TOTAL,
+          "four bounded synthetic originals")
+    return service
+
+def private_file(path):
+    path=Path(path)
+    check(plain_path(path) and path.resolve(strict=True)==path and path.is_file(),"private regular file")
+    parent=private(path.parent)
+    if os.name=="nt":
+        from native_fs import verify_private
+        verify_private(path)
+    else:
+        info=path.lstat()
+        check(info.st_uid==os.getuid() and info.st_mode&0o077==0,"private file mode")
+    return parent
+
+def checked_sources(rows):
+    result=[];identities=set()
+    for row in rows:
+        path=Path(row["path"])
+        check(path.is_absolute() and path.resolve(strict=True)==path and plain_path(path),"local canonical selection")
+        check(path.suffix.lower() in ({".mp4",".mov"} if row["kind"]=="video" else {".wav"}),"source type")
+        check_windows_path_budget(path)
+        root=private(path.parent)
+        with root.open() as fd,regular(fd,locator(path.name)) as stream:
+            from local import file_identity
+            identity=tuple(file_identity(stream))
+            check(identity not in identities and os.fstat(stream.fileno()).st_nlink==1,"distinct local originals")
+            identities.add(identity)
+            check(hash_stream(stream,limit=MAX_SOURCE)==(row["sha256"],row["size_bytes"]),"source pin changed")
+        result.append((path,row["kind"],row["sha256"],row["size_bytes"]))
+    return tuple(result)
+
+def new_private(parent,name):
+    with parent.open() as fd:mkdir_at(fd,name);sync_dir(fd)
+    return private(parent.path/name)
+
+def window_anchors(trust,rows,close_at):
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes
+    from datetime import datetime,timezone,timedelta
+    for name,pins in rows.items():
+        path=trust/name
+        private_file(path)
+        check(path.stat().st_size<=4096 and file_sha(path)==pins["pem_sha256"],"CA PEM pin")
+        raw=path.read_bytes()
+        check(raw.count(b"-----BEGIN CERTIFICATE-----")==raw.count(b"-----END CERTIFICATE-----")==1,
+              "single pinned CA required")
+        cert=x509.load_pem_x509_certificate(raw)
+        check(cert.fingerprint(hashes.SHA256()).hex()==pins["der_sha256"] and
+              cert.extensions.get_extension_for_class(x509.BasicConstraints).value.ca and
+              cert.not_valid_before_utc<=datetime.now(timezone.utc) and
+              cert.not_valid_after_utc>datetime.fromtimestamp(close_at,timezone.utc)+timedelta(hours=24),
+              "CA DER/role/window")
+    return True
+
+class NativePhysical:
+    """No historic credential reuse, no web paths, no new authority."""
+    def __init__(self,accepted,*,root,config):
+        check(sys.platform in ("win32","darwin") and sys.flags.isolated and sys.flags.dont_write_bytecode,
+              "native isolated interpreter")
+        if sys.platform=="win32":
+            import ctypes
+            check(platform.machine().lower()=="amd64" and sys.getwindowsversion().build==19045 and
+                  not ctypes.windll.shell32.IsUserAnAdmin(),"ordinary Windows x64 profile")
+        else:
+            check(platform.machine()=="arm64" and os.getuid()!=0,"ordinary Mac ARM64 profile")
+        self.service=config_shape(config,int(time.time()),target=sys.platform)
+        self.accepted=accepted;self.config=config
+        self.root=private(root);self.state=private(root/"state").path
+        if sys.platform=="win32":
+            import win32api
+            check(ctypes.windll.kernel32.GetDriveTypeW(str(root.anchor))==3 and
+                  win32api.GetVolumeInformation(str(root.anchor))[4].upper()=="NTFS",
+                  "local NTFS required")
+        else:
+            import plistlib,subprocess
+            device=subprocess.check_output(["/bin/df","-P",str(root)],text=True,timeout=10).splitlines()[-1].split()[0]
+            fs=plistlib.loads(subprocess.check_output(["/usr/sbin/diskutil","info","-plist",device],timeout=10))
+            check(fs.get("FilesystemType")=="apfs","local APFS required")
+        self.profiles=private(root/"wan-profiles")
+        self.trust=private(root/"h43-trust").path
+        self.folder=self.profiles.path/"h43-physical"
+        self.export=root/"h43-export"
+        self.environment=config["environment"];self.origin=config["origin"]
+        self.host,self.port,self.close_at=config["host"],config["port"],config["close_at"]
+        self.owner,self.project=config["owner"],config["project"]
+        self.sources=checked_sources(config["sources"])
+        # Stable state/lock, same local volume, no fallback on publication.
+        private_file(self.state/"companion.lock")
+        check((self.state/"companion.lock").stat().st_size==1 and
+              private(self.state).identity[0]==self.root.identity[0],"stable installation state")
+        self.scope=None;self.choice=None;self.profile=None;self.invite=None
+        self.fresh()
+        window_anchors(self.trust,config["anchors"],self.close_at)
+        check_workspace_path_budget(self.state/"w"/"00000000-0000-4000-8000-000000000000")
+        # Concrete known MIX descendants; do not assume LongPathsEnabled.
+        worker=self.state/("0"*64)/"mix-attempts"/"00000000-0000-4000-8000-000000000000"/"worker"
+        for relative in ("mix/pcm-artifacts/song_01_master.wav","master-manifest.json",
+                         "donor/mixer_adapter/single_song.py","tracks/track-0.wav",
+                         "state","home/Local"):
+            check_windows_path_budget(worker/relative)
+    def fresh(self):
+        check(not os.path.lexists(self.folder) and not os.path.lexists(self.export),"previous attempt preserved")
+    def probe(self,body):
+        self.accepted.stop_need(body["owner"]==self.owner and body["project"]==self.project,"SCOPE_MISMATCH")
+        self.accepted.stop_need(self.close_at-time.time()>360,"PROBE_WINDOW")
+        with installation_lock(private(self.state)):
+            self.fresh()
+        self.choice=dict(body)
+    def begin(self,invite):
+        import credentials
+        scope=credentials.checked_invitation(invite,int(time.time()))
+        check(self.choice and scope["owner"]==self.owner and scope["project"]==self.project and
+              scope["origin"]==self.origin and scope["environment"]==self.environment and
+              time.time()+330<self.close_at and invite["expires_at"]<self.close_at-30,"physical invitation scope/window")
+        with installation_lock(private(self.state)):
+            self.fresh()
+            check(time.time()+330<self.close_at and credentials.checked_invitation(invite,int(time.time()))==scope,
+                  "invitation changed or expired")
+            window_anchors(self.trust,self.config["anchors"],self.close_at)
+            folder=new_private(self.profiles,self.folder.name)
+            new_private(self.root,self.export.name)
+            self.profile=credentials.CredentialProfile(folder.path,self.state,self.trust/"server-ca.pem",
+                                                       self.trust/"client-ca.pem",self.service)
+            packet=self.profile.prepare(invite)
+        self.scope,self.invite=scope,invite
+        return packet
+    def activate(self,bundle):
+        import credentials
+        check(time.time()+30<self.close_at,"physical window closing")
+        with installation_lock(private(self.state)):
+            self.accepted.complete(self.profile,self.invite,bundle,self.host,self.port,True,self.profile.now(),credentials)
+            _,scope=self.profile.selected()
+            check(scope==self.scope,"activated scope changed")
+        self.invite=None
+        return scope
+
+def run(physical,accepted,adapter,worker,h41_folder,h42_folder):
+    key=secrets.token_bytes(32);channel=secrets.token_hex(32)
+    base=accepted.Ceremony(physical,channel)
+    ceremony=IntegratedCeremony(accepted,base,sources=physical.sources,frame_adapter=adapter,mix_worker=worker,
+                                physical_environment=physical.environment)
+    with loopback_server(accepted,ceremony,h41_folder,h42_folder,key=key,origin=physical.origin,
+                         native_platform=sys.platform,source_labels=tuple(row[0].name for row in physical.sources)) as server:
+        server.timeout=1
+        check(webbrowser.open("http://127.0.0.1:"+str(server.server_port)+"/#"+key.hex()+"-"+channel,new=1),"local browser refused")
+        print("H43_LOCAL_READY; autoriza en Montara; no cierres Companion.",flush=True)
+        first=time.monotonic()+180;delivery=None
+        while not server.rpc.failed and ceremony.phase not in ("stop","delivered"):
+            if ceremony.waiting_stop(first):break
+            if ceremony.phase=="result":
+                if delivery is None:delivery=time.monotonic()+20
+                if time.monotonic()>delivery:break
+            server.handle_request()
+        if ceremony.phase not in ("result","delivered"):
+            failure=server.rpc.failure or accepted.stop_body(ceremony.phase,"UNEXPECTED")
+            print("H43_STOP_PHASE="+failure["phase"]+"; CODE="+failure["code"]+"; PRESERVE; NO_RETRY",flush=True)
+            raise RuntimeError("physical session stopped; preserve")
+        print("H43_LOCAL_RESULT=PASS; recibo y MP4 local; reproduccion humana y revocacion pendientes.",flush=True)
+        if sys.platform=="win32":
+            try:os.startfile(str(physical.export))
+            except OSError:print("H43_OPEN_FOLDER=NOT_OPENED",flush=True)
+        else:
+            import subprocess
+            subprocess.run(["/usr/bin/open",str(physical.export)],check=False,timeout=15)
