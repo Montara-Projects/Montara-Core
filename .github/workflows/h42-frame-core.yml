@@ -1,0 +1,39 @@
+name: H4.2 frame Core focal
+on:
+  push:
+    branches: ['archi-003/h42-frame-core']
+    paths: ['.github/workflows/h42-frame-core.yml']
+permissions:
+  contents: read
+jobs:
+  frame-core:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12.12'
+      - name: Exact candidate and CI-only child
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD^)" = "71fa8e49f48bc65af3057a66859036e4880094c2"
+          test "$(git rev-parse HEAD^1^{tree})" = "a8486df030c229898efe7635a2d890951188b814"
+          test "$(git diff --name-only HEAD^ HEAD)" = ".github/workflows/h42-frame-core.yml"
+      - name: Install exact Core
+        run: |
+          set -eu
+          python -m venv "$RUNNER_TEMP/h42-venv"
+          p="$RUNNER_TEMP/h42-venv/bin/python"
+          "$p" -m pip install setuptools==75.8.2 wheel==0.45.1
+          "$p" -m pip install --no-build-isolation --no-deps .
+          "$p" -m pip check
+      - name: New frame Core tests only
+        run: |
+          set -eu
+          source="$GITHUB_WORKSPACE"
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/h42-venv/bin/python" -I -B -m unittest discover -s "$source/tests" -p test_h42_frame_recipe.py -v
