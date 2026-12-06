@@ -1,4 +1,4 @@
-name: H4.2 frame-only focal after accredited MIX
+name: H4.2 exact seek adaptation only
 on:
   push:
     branches: [eugenia-002/h42-pcm-frame]
@@ -48,8 +48,8 @@ jobs:
           python -m pip freeze
           python -c 'import soundfile as sf,numpy,scipy,platform; print("ABI",platform.python_version(),platform.machine(),sf.__libsndfile_version__,numpy.__version__,scipy.__version__)'
           ffmpeg -version | head -n 1
-      - name: Run frame oracle only (MIX already accredited)
+      - name: Test corrected seek only (MIX and legacy probe accredited)
         shell: bash
         run: |
           set -euo pipefail
-          python -B experiments/av_h4_2/gate.py "$GITHUB_WORKSPACE/pinned-v1" "$GITHUB_WORKSPACE/pinned-mixer" "$GITHUB_WORKSPACE/pinned-engine" --frame-only
+          python -B experiments/av_h4_2/gate.py "$GITHUB_WORKSPACE/pinned-v1" "$GITHUB_WORKSPACE/pinned-mixer" "$GITHUB_WORKSPACE/pinned-engine" --seek-only

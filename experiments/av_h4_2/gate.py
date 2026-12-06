@@ -7,6 +7,7 @@ import math
 import os
 from pathlib import Path
 from typing import Any
+from fractions import Fraction
 import shutil
 import subprocess
 import sys
@@ -19,7 +20,7 @@ import soundfile as sf
 
 from mix_pcm import (MIXER_PIN, WRAPPER_PIN, PROFILE, plan_digest, digest,
                      validate_plan, verify_master, verify_bound_master, pcm_info, git, verify_checkout)
-from frame_contract import plan_frames, source_window
+from frame_contract import plan_frames, source_window, exact_seek_arguments
 from montara_core.adapters.native_engine_process import native_env, run_native
 
 RATE = 48000
@@ -137,7 +138,7 @@ def mix_gate(root, v1, mixer, ffmpeg, ffprobe):
     print("MIX_PCM_GATE=PASS; MIX_EXECUTIONS=2; EXACT_WINDOW_SAMPLES=PASS; DIFFERENT_MIX=PASS; MASTER_BINDING_NEGATIVES=PASS",flush=True)
 
 
-def frame_gate(root, engine, ffmpeg):
+def frame_gate(root, engine, ffmpeg, ffprobe, *, seek_only=False):
     verify_checkout(engine, ENGINE_PIN)
     assert git(engine,"rev-parse",f"{ENGINE_PIN}:core/stages/export.py").decode().strip()==EXPORT_BLOB
     source = git(engine,"cat-file","blob",EXPORT_BLOB)
@@ -160,6 +161,32 @@ def frame_gate(root, engine, ffmpeg):
     frame_bytes=64*64*3//2
     frames=[decoded[i:i+frame_bytes] for i in range(0,len(decoded),frame_bytes)]
     assert len(frames)==96 and len(set(frames))==96
+    if seek_only:
+        metadata = json.loads(call([str(ffprobe),"-v","error","-select_streams","v:0",
+                  "-show_streams","-show_frames","-show_entries",
+                  "stream=time_base,r_frame_rate,avg_frame_rate,start_time:frame=best_effort_timestamp",
+                  "-of","json",str(video)]))
+        stream=metadata["streams"][0]
+        assert stream["r_frame_rate"]=="30/1" and stream["avg_frame_rate"]=="30/1"
+        assert Fraction(stream["start_time"])==0
+        pts=[int(frame["best_effort_timestamp"]) for frame in metadata["frames"]]
+        tb=Fraction(stream["time_base"])
+        assert len(pts)==len(frames)
+        for start,count in ((0,1),(60,7),(61,7),(62,7),(62,1),(63,7),(95,1)):
+            seek,duration=exact_seek_arguments(pts,tb,start,count)
+            cmd=make_command(str(ffmpeg),str(video),{"clip_start_sec":start/30,"playback_speed":1},count/30)
+            i=cmd.index("-progress"); del cmd[i:i+2]
+            cmd[cmd.index("-ss")+1]=seek
+            cmd[cmd.index("-t")+1]=duration
+            actual=call([*cmd,"-frames:v",str(count),*out_args])
+            assert actual==b"".join(frames[start:start+count]), f"wrong source frame: {start}/{count}"
+            print("EXACT_SEEK="+json.dumps(dict(source_start=start,count=count,seek=seek,duration=duration,
+                  decoded_exact=True)),flush=True)
+        rejected(lambda: exact_seek_arguments(pts,tb,95,2))
+        bad=list(pts);bad[62]=bad[61]
+        rejected(lambda: exact_seek_arguments(bad,tb,62,1))
+        print("EXACT_SEEK_CANDIDATE=PASS; SOURCE_DECODE_ONLY=YES; STAGE_RENDERS=0",flush=True)
+        return
     shots=[dict(representation_id="A",song_start_frame=0,source_start_frame=0,frame_count=61),
            dict(representation_id="B",song_start_frame=61,source_start_frame=62,frame_count=7)]
     intervals,total,needed=plan_frames(shots,{"A":96,"B":96},68*1600,48000)
@@ -189,10 +216,13 @@ def main():
     ffmpeg,ffprobe=(Path(shutil.which(x)).resolve(strict=True) for x in ("ffmpeg","ffprobe"))
     with tempfile.TemporaryDirectory(prefix="h42-",dir=os.environ["RUNNER_TEMP"]) as td:
         root=Path(td).resolve()
-        if "--frame-only" not in sys.argv[4:]:
+        seek_only = "--seek-only" in sys.argv[4:]
+        frame_only = "--frame-only" in sys.argv[4:]
+        if not (seek_only or frame_only):
             mix_gate(root,v1,mixer,ffmpeg,ffprobe)
-        frame_gate(root,engine,ffmpeg)
-    print("H42_FRAME_FOCAL=PASS; MIX_REPEATED=NO; H3_RENDER_REPEATS=0" if "--frame-only" in sys.argv[4:]
+        frame_gate(root,engine,ffmpeg,ffprobe,seek_only=seek_only)
+    print("H42_SEEK_FOCAL=PASS; MIX_REPEATED=NO; LEGACY_PROBE_REPEATED=NO" if seek_only
+          else "H42_FRAME_FOCAL=PASS; MIX_REPEATED=NO; H3_RENDER_REPEATS=0" if frame_only
           else "H42_AV_FOCAL=PASS; H3_RENDER_REPEATS=0; PHYSICAL_INSTALLS=0",flush=True)
 
 
