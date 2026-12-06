@@ -1,0 +1,39 @@
+name: H4.2 MIX authority focal
+on:
+  push:
+    branches: ['archi-003/h42-mix-authority']
+    paths: ['.github/workflows/h42-mix-authority.yml']
+permissions:
+  contents: read
+jobs:
+  mix-authority:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12.12'
+      - name: Exact candidate and CI-only child
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD^)" = "e93f0ec52614cc4b7524ed1dc7549b5ab317be1a"
+          test "$(git rev-parse HEAD^1^{tree})" = "f41fb837916c95eb66cc5f01cb3191d903923748"
+          test "$(git diff --name-only HEAD^ HEAD)" = ".github/workflows/h42-mix-authority.yml"
+      - name: Install exact Core
+        run: |
+          set -eu
+          python -m venv "$RUNNER_TEMP/h42-venv"
+          p="$RUNNER_TEMP/h42-venv/bin/python"
+          "$p" -m pip install setuptools==75.8.2 wheel==0.45.1
+          "$p" -m pip install --no-build-isolation --no-deps .
+          "$p" -m pip check
+      - name: New MIX authority tests only
+        run: |
+          set -eu
+          source="$GITHUB_WORKSPACE"
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/h42-venv/bin/python" -I -B -m unittest discover -s "$source/tests" -p test_h42_mix_authority.py -v
