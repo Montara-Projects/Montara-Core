@@ -28,7 +28,15 @@ def need(ok,msg):
 def sha(path):
     with path.open("rb") as f:return hashlib.file_digest(f,"sha256").hexdigest()
 def enc(value):return json.dumps(value,sort_keys=True,separators=(",",":"),ensure_ascii=True).encode()
-def read(path):return json.loads(path.read_bytes())
+def read(path):
+    need(path.is_file() and path.stat().st_size<=8*1024**2,"bounded metadata")
+    def unique(pairs):
+        result={}
+        for k,v in pairs:
+            need(k not in result,"duplicate metadata")
+            result[k]=v
+        return result
+    return json.loads(path.read_bytes(),object_pairs_hook=unique)
 def load(name,path):
     spec=importlib.util.spec_from_file_location(name,path);module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module);return module
 
@@ -154,10 +162,6 @@ def build(a,ctx,plan,found,update):
             z.extractall(src)
         pkg.inventory(src,native,normalize=True)
         base=root/"runtime/python.exe"
-        buildenv=scratch/"build-venv"
-        run(pkg,[base,"-I","-B","-m","venv","--copies",buildenv],scratch)
-        bp=buildenv/"Scripts/python.exe"
-        run(pkg,[bp,"-I","-B","-m","pip","--isolated","install","--no-index","--no-deps","--no-compile","--no-cache-dir",*build_tools],scratch)
         wheel_dir=scratch/"wheel";native.make_private(wheel_dir)
         pinned=update/"core-wheel/montara_core-0.1.0-py3-none-any.whl"
         if pinned.exists():
@@ -166,6 +170,10 @@ def build(a,ctx,plan,found,update):
                  "Efrain universal wheel pin")
             cw=pinned
         else:
+            buildenv=scratch/"build-venv"
+            run(pkg,[base,"-I","-B","-m","venv","--copies",buildenv],scratch)
+            bp=buildenv/"Scripts/python.exe"
+            run(pkg,[bp,"-I","-B","-m","pip","--isolated","install","--no-index","--no-deps","--no-compile","--no-cache-dir",*build_tools],scratch)
             os.environ["SOURCE_DATE_EPOCH"]=run(pkg,[git,"-C",RECIPE,"show","-s","--format=%ct",CORE],scratch)
             run(pkg,[bp,"-I","-B","-m","pip","--isolated","wheel","--no-index","--no-build-isolation","--no-deps",
                      "--no-cache-dir","--wheel-dir",wheel_dir,src],scratch)

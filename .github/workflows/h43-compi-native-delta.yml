@@ -29,3 +29,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node --check "$env:RUNNER_TEMP\h43-local-delta.js"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Parse PowerShell 5.1 wrapper, no execution
+        shell: powershell
+        run: |
+          $tokens=$null; $errors=$null
+          [void][System.Management.Automation.Language.Parser]::ParseFile((Join-Path $pwd 'release/companion-h4.3/update.ps1'),[ref]$tokens,[ref]$errors)
+          if ($errors.Count -ne 0) { throw 'wrapper parser error' }
+          Write-Output 'H43_PS51_PARSE=PASS'
