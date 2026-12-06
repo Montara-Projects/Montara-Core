@@ -620,7 +620,8 @@ class ZuckerEngineAdapter:
                 raise EngineExecutionError("Engine failed; private diagnostic retained")
             _observe_stop()
             probe = json.loads(_media_capture(
-                [_tool("ffprobe"), "-v", "error", "-count_frames", "-show_streams", "-show_format", "-of", "json", str(output)],
+                [_tool("ffprobe"), "-v", "error", *([] if frame_schema else ["-count_frames"]),
+                 "-show_streams", "-show_format", "-of", "json", str(output)],
                 timeout=60).stdout)
             video = [s for s in probe["streams"] if s["codec_type"] == "video"]
             audio = [s for s in probe["streams"] if s["codec_type"] == "audio"]
@@ -628,13 +629,21 @@ class ZuckerEngineAdapter:
                     or audio[0]["codec_name"] != "aac"
                     or (video[0]["width"], video[0]["height"]) != (1920, 1080)
                     or video[0]["avg_frame_rate"] != "30/1"
-                    or int(video[0]["nb_read_frames"]) != duration_ms * 30 // 1000
+                    or (not frame_schema and int(video[0]["nb_read_frames"]) != duration_ms * 30 // 1000)
                     or (frame_schema and (audio[0]["sample_rate"] != "48000"
+                        or Fraction(audio[0]["start_time"]) != 0
+                        or Fraction(video[0]["start_time"]) != 0
+                        or Fraction(video[0]["duration_ts"])*Fraction(video[0]["time_base"]) != Fraction(total_frames,30)
                         or Fraction(audio[0]["duration_ts"])*Fraction(audio[0]["time_base"]) != Fraction(total_frames,30)))
                     or abs(Fraction(audio[0]["duration_ts"]) * Fraction(audio[0]["time_base"])
                            - Fraction(duration_ms, 1000)) > Fraction(1, 30)
                     or abs(float(probe["format"]["duration"]) - duration_ms / 1000) > 1 / 30):
                 raise EngineExecutionError("Candidate profile or duration mismatch")
+            if frame_schema:
+                from montara_core.adapters.frame_export import verify_output_frame_pts
+                frames=_probe(output,"-select_streams","v:0","-show_frames",
+                              "-show_entries","frame=best_effort_timestamp")["frames"]
+                verify_output_frame_pts(frames,Fraction(video[0]["time_base"]),total_frames,observe=_observe_stop)
             _verify_manifest(root, recipe, sources, master, frame_schema=frame_schema)
             _media_capture([_tool("ffmpeg"), "-nostdin", "-v", "error", "-xerror", "-i", str(output),
                             "-map", "0:v:0", "-map", "0:a:0", "-f", "null", "-"], timeout=180)

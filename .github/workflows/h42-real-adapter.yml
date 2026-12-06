@@ -1,4 +1,4 @@
-name: H4.2 real frame adapter and native FLOAT focal
+name: H4.2 exact concat and mux differential
 on:
   push:
     branches: [eugenia-002/h42-real-adapter]
@@ -42,5 +42,5 @@ jobs:
           python -m pip install --no-deps .
           python -m pip check
           ffmpeg -version | head -n 1
-      - name: Only new FLOAT and frame adapter
-        run: python -B experiments/av_h4_2/gate_real_adapter.py "$GITHUB_WORKSPACE/upstream-jm" "$GITHUB_WORKSPACE/upstream-engine" "$GITHUB_WORKSPACE/upstream-mixer"
+      - name: Only new concat PTS and mux differential (no full Stage)
+        run: python -B experiments/av_h4_2/gate_concat_pts.py "$GITHUB_WORKSPACE/upstream-engine"

@@ -7,7 +7,6 @@ encoder, color pipeline or renderer. Fail closed if a donor precondition moves.
 from fractions import Fraction
 import hashlib
 import importlib
-import json
 from pathlib import Path
 import subprocess
 import sys
@@ -49,6 +48,37 @@ def seek_from_verified_pts(pts, timebase, start, count):
     end = pts[start+count]*timebase if start+count < len(pts) else pts[-1]*timebase+Fraction(1,30)
     _, duration = _microseconds(end-Fraction(seek_us,1000000),ceil=True)
     return seek,duration
+
+
+def exact_concat_lines(paths, segments, quote, total_frames):
+    """Concat offsets are cumulative frame boundaries, not container ms."""
+    if len(paths) != len(segments) or not paths:
+        raise ValueError("Frame concat changed segment layout")
+    elapsed = previous_us = 0
+    lines = []
+    for path, segment in zip(paths,segments):
+        count=segment["frame_count"]
+        if type(count) is not int or count <= 0:
+            raise ValueError("Invalid concat frame count")
+        elapsed += count
+        boundary_us,_=_microseconds(Fraction(elapsed,30))
+        _, duration=_microseconds(Fraction(boundary_us-previous_us,1000000))
+        previous_us=boundary_us
+        lines.append(quote(path)+f"duration {duration}\n")
+    if elapsed != total_frames:
+        raise ValueError("Concat changed frame count")
+    return "".join(lines)
+
+
+def verify_output_frame_pts(frames, timebase, expected_count, *, observe=lambda:None):
+    """Output timebase must represent every 30fps presentation timestamp."""
+    if len(frames) != expected_count or timebase <= 0:
+        raise ValueError("Frame output count or timebase mismatch")
+    for index, frame in enumerate(frames):
+        if index % 1024 == 0:
+            observe()
+        if Fraction(frame["best_effort_timestamp"])*timebase != Fraction(index,30):
+            raise ValueError("Output presentation timestamps are not frame exact")
 
 
 def derive_runner(renderer_root):
@@ -143,6 +173,12 @@ def install_frame_export(body):
     # are authoritative. MP4 movie timescale represents both 30fps and 48kHz.
     source=replace_once(source,'        "-b:a",\n        "192k",\n        "-t",\n        f"{duration:.3f}",\n        "-movflags",',
                         '        "-b:a",\n        "192k",\n        "-movie_timescale",\n        "48000",\n        "-movflags",')
+    # MP4 segment container durations may be rounded to milliseconds even
+    # when each segment's decoded frames are correct. Accumulated concat
+    # offsets must instead come from integer frame boundaries.
+    source=replace_once(source,
+        '        concat_path.write_text("".join(_concat_file_line(path) for path in segment_paths), encoding="utf-8")',
+        '        concat_path.write_text(_frame_concat(segment_paths, render_segments, _concat_file_line, _frame_total), encoding="utf-8")')
     name="core.stages.export"
     importlib.import_module("core.stages")
     if name in sys.modules:
@@ -150,7 +186,8 @@ def install_frame_export(body):
     module=types.ModuleType(name)
     module.__file__=str(root/"core/stages/export.py")
     module.__package__="core.stages"
-    module.__dict__.update(_frame_seek=frame_seek,_frame_filters=frame_filters)
+    module.__dict__.update(_frame_seek=frame_seek,_frame_filters=frame_filters,
+                           _frame_concat=exact_concat_lines,_frame_total=cfg["total_frames"])
     sys.modules[name]=module
     try:
         exec(compile(source,module.__file__,"exec"),module.__dict__)
