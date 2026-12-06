@@ -294,4 +294,6 @@ class IntegratedCeremony:
 def loopback_server(accepted,ceremony,h41_folder,local_folder,*,key,origin,native_platform=None):
     assets,script_hash=local_assets(h41_folder,local_folder,origin,native_platform=native_platform)
     rpc=accepted.Rpc(key,ceremony.channel,ceremony.dispatch)
-    return accepted.ExclusiveHTTP(("127.0.0.1",0),preview_handler(accepted.handler(rpc,assets,script_hash)))
+    server=accepted.ExclusiveHTTP(("127.0.0.1",0),preview_handler(accepted.handler(rpc,assets,script_hash)))
+    server.rpc=rpc
+    return server

@@ -36,7 +36,7 @@ CONFIG_FIELDS={"schema","platform","environment","owner","project","origin","hos
 def fields(value,keys):return type(value) is dict and set(value)==set(keys)
 
 def config_shape(value,now,*,target):
-    check(fields(value,CONFIG_FIELDS) and value["schema"]==1 and
+    check(fields(value,CONFIG_FIELDS) and type(value["schema"]) is int and value["schema"]==1 and
           value["platform"]==target and target in ("win32","darwin") and
           value["environment"]==ENV and uuid4_value(value["owner"]) and uuid4_value(value["project"]),
           "physical synthetic configuration")
@@ -100,7 +100,10 @@ def window_anchors(trust,rows,close_at):
         path=trust/name
         private_file(path)
         check(path.stat().st_size<=4096 and file_sha(path)==pins["pem_sha256"],"CA PEM pin")
-        cert=x509.load_pem_x509_certificate(path.read_bytes())
+        raw=path.read_bytes()
+        check(raw.count(b"-----BEGIN CERTIFICATE-----")==raw.count(b"-----END CERTIFICATE-----")==1,
+              "single pinned CA required")
+        cert=x509.load_pem_x509_certificate(raw)
         check(cert.fingerprint(hashes.SHA256()).hex()==pins["der_sha256"] and
               cert.extensions.get_extension_for_class(x509.BasicConstraints).value.ca and
               cert.not_valid_before_utc<=datetime.now(timezone.utc) and
@@ -191,13 +194,15 @@ def run(physical,accepted,adapter,worker,h41_folder,h42_folder):
         check(webbrowser.open("http://127.0.0.1:"+str(server.server_port)+"/#"+key.hex()+"-"+channel,new=1),"local browser refused")
         print("H43_LOCAL_READY; autoriza en Montara; no cierres Companion.",flush=True)
         first=time.monotonic()+180;delivery=None
-        while not server.RequestHandlerClass is None and ceremony.phase not in ("stop","delivered"):
+        while not server.rpc.failed and ceremony.phase not in ("stop","delivered"):
             if ceremony.waiting_stop(first):break
             if ceremony.phase=="result":
                 if delivery is None:delivery=time.monotonic()+20
                 if time.monotonic()>delivery:break
             server.handle_request()
         if ceremony.phase not in ("result","delivered"):
+            failure=server.rpc.failure or accepted.stop_body(ceremony.phase,"UNEXPECTED")
+            print("H43_STOP_PHASE="+failure["phase"]+"; CODE="+failure["code"]+"; PRESERVE; NO_RETRY",flush=True)
             raise RuntimeError("physical session stopped; preserve")
         print("H43_LOCAL_RESULT=PASS; recibo y MP4 local; reproduccion humana y revocacion pendientes.",flush=True)
         if sys.platform=="win32":

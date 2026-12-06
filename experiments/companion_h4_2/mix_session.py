@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import shutil
 import stat
+import subprocess
 import sys
 import time
 from uuid import uuid4
@@ -107,6 +108,11 @@ class MixWorker:
             check(p.is_file() and os.access(p,os.X_OK) and actual==self.tool_sha256[name],"MIX tool unavailable or changed")
         check(Path(shutil.which("git") or "").resolve()==self.git,"git resolution differs")
         verify_checkout(self.v1,WRAPPER_PIN);verify_checkout(self.mixer,MIXER_PIN)
+        if self.native_platform is not None:
+            for folder in (self.v1,self.mixer):
+                check(not subprocess.check_output([str(self.git),"-C",str(folder),"status",
+                         "--porcelain","--untracked-files=all"],stderr=subprocess.DEVNULL,timeout=30),
+                      "native MIX donor not clean")
         return MIX_CAP
     def execute(self,root,worker,paths,record,*,stop_requested):
         check(self.admit()==MIX_CAP and not stop_requested(),"MIX admission or authority")
@@ -125,7 +131,8 @@ class MixWorker:
         for p in (self.ffmpeg,self.ffprobe,self.git):
             check(Path(shutil.which(p.name,path=child_env["PATH"]) or "").resolve()==p,"MIX private tool resolution")
         with root.open() as fd,exclusive(fd,"worker.log") as log:
-            code=run_native([sys.executable,"-I","-B",str(self.worker),str(root.path/"worker-config.json")],
+            code=run_native([sys.executable,"-I","-B",*(["-X","utf8"] if self.native_platform is not None else []),
+                             str(self.worker),str(root.path/"worker-config.json")],
                 cwd=worker.path,env=child_env,log=log,timeout=self.timeout,stop_requested=stop_requested)
         if code!=0:raise MixFailedDrained("MIX worker failed with drained process tree")
         manifest=read(worker,"master-manifest.json")
