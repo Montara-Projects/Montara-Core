@@ -1,0 +1,43 @@
+name: H4.1 editable recipe focal
+on:
+  push:
+    branches: ['archi-003/h41-editable-recipe-v2']
+    paths: ['.github/workflows/h41-owner-focal.yml']
+permissions:
+  contents: read
+jobs:
+  editable:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12.12'
+      - name: Exact candidate and CI-only child
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD^)" = "7f76ae57f73e959486d2802567cb51e3439c6849"
+          test "$(git rev-parse HEAD^1^{tree})" = "6f9c858bf065f8fd0c2b50da49cc1c24d8bd80e4"
+          test "$(git diff --name-only HEAD^ HEAD)" = ".github/workflows/h41-owner-focal.yml"
+      - name: Install exact Core without optional runtime dependencies
+        run: |
+          set -eu
+          python -m venv "$RUNNER_TEMP/h41-venv"
+          p="$RUNNER_TEMP/h41-venv/bin/python"
+          "$p" -m pip install setuptools==75.8.2 wheel==0.45.1
+          "$p" -m pip install --no-build-isolation --no-deps .
+          "$p" -m pip check
+      - name: New Core and owner tests only, no AV
+        run: |
+          set -eu
+          export H41_PYTHON="$RUNNER_TEMP/h41-venv/bin/python"
+          source="$GITHUB_WORKSPACE"
+          cd "$RUNNER_TEMP"
+          "$H41_PYTHON" -I -B "$source/tests/test_h41_editable_recipe.py"
+          node --version
+          node --check "$source/experiments/owner_h4_1/pairing-auto.js"
+          node --test "$source/experiments/owner_h4_1/test_owner.mjs"
