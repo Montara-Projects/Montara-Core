@@ -75,7 +75,11 @@ class IntegratedClient(LifecycleClient):
             if operation in {"read-preview","read-mix-binding"}:
                 check(self.mix_enabled,"MIX read not enabled")
                 caps.append(MIX_CAP)
-            elif operation!="register-original":
+            elif operation=="register-original":
+                # Four originals require explicit MIX negotiation on this
+                # request; registration never advertises frame readiness.
+                if self.mix_enabled:caps.append(MIX_CAP)
+            else:
                 if self.frame_enabled:caps.append(FRAME_CAPABILITY)
                 if self.mix_enabled:caps.append(MIX_CAP)
             check(set(caps)<=self.negotiated,"operation capability not negotiated")

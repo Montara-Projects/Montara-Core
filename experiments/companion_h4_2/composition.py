@@ -16,7 +16,7 @@ import time
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from client import check,LifecycleClient,FRAME_CAPABILITY,RemoteService,uuid4_value
+from client import check,FRAME_CAPABILITY,RemoteService,uuid4_value
 from lifecycle import installation_lock,private,SHORT_LAYOUT
 from local import regular,hash_stream,mkdir_at,sync_dir
 from integrated_client import IntegratedClient,MIX_CAP
@@ -234,12 +234,13 @@ class IntegratedCeremony:
             check(not any(state.selections.path.iterdir()) and not any(state.mixes.path.iterdir()) and
                   not any(state.attempts.path.iterdir()),"new explicit lab media context")
             state.destination(p.export,True)
-            ordinary=LifecycleClient(*args,**kw);ordinary.hello()
+            registration=IntegratedClient(*args,**kw,mix_enabled=True,close_at=p.close_at)
+            registration.hello()
             rows=[]
             for path,kind,sha,size in self.sources:
                 sel=str(uuid4());local=state.selection(sel,Path(path),kind,True)
                 check((local["sha256"],local["size_bytes"])==(sha,size),"local source changed")
-                reg=state.register(ordinary,sel)
+                reg=state.register(registration,sel)
                 check(reg["revision"]==1 and (reg["sha256"],reg["size_bytes"],reg["kind"])==(sha,size,kind),
                       "registered original mismatch")
                 rows.append({k:reg[k] for k in ("kind","representation_id","revision","sha256","size_bytes")})
