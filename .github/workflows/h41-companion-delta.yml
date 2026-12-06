@@ -1,0 +1,37 @@
+name: H4.1 editable recipe Companion delta
+on:
+  push:
+    branches: [compi-003/h41-recipe]
+permissions:
+  contents: read
+jobs:
+  focal:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          export PYTHONPATH="$PWD/src:$PWD/experiments/companion_h3_2:$PWD/experiments/companion_h3_3"
+          cd release/companion-h4.1
+          python3 -B test_recipe.py
+          node --check local.js
+          node test_local.mjs
+          sha256sum bridge.py local.html local.js launch.ps1
+  parse:
+    runs-on: windows-2022
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Parse new launcher, do not execute
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          $p=(Resolve-Path 'release/companion-h4.1/launch.ps1').Path
+          $tokens=$null; $errors=$null
+          [void][System.Management.Automation.Language.Parser]::ParseFile($p,[ref]$tokens,[ref]$errors)
+          if($errors.Count){throw 'PS parse'}
+          Write-Output 'H41_PS51_PARSE=PASS; EXECUTED=0'
