@@ -49,6 +49,11 @@ class MediaService:
         validate_id(recipe)
         return self._store.get_recipe(actor, recipe)
 
+    def get_latest_recipe(self, actor: str, project: str):
+        validate_id(actor)
+        validate_id(project)
+        return self._store.get_latest_recipe(actor, project)
+
     def prepare_execution(self, attempt: AttemptRef) -> ExecutionSpec:
         """Worker-only: stage verified copies for the exact active attempt."""
         return self._store.prepare_execution(attempt)
