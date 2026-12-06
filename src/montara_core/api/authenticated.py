@@ -189,6 +189,16 @@ def create_authenticated_server(port, origin, core, auth, *, pilot=False):
                     auth.allow_mutation(actor)
                     operation = path.removeprefix("/api/companion/")
                     return self._json(200,pairing.browser_request(session,operation,self._mutation_body))
+                # Owner-only, read-only recipe metadata on the isolated H3
+                # surface. Do not expose H2 artifact, locator or job routes.
+                if method == "GET":
+                    match = re.fullmatch("/api/recipes/"+ID, path)
+                    if match:
+                        return self._json(200, asdict(core.media.get_recipe(actor, match[1])))
+                    match = re.fullmatch("/api/projects/"+ID+"/recipe", path)
+                    if match:
+                        recipe = core.media.get_latest_recipe(actor, match[1])
+                        return self._json(200, asdict(recipe) if recipe is not None else None)
                 # No H2 media, path, artifact or job mutations on this surface.
                 if path != "/api/projects":
                     return self._json(404, {"error": "not_found"})

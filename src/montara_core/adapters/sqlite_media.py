@@ -253,6 +253,18 @@ class SQLiteMediaStore(SQLiteDatabase):
                 raise MediaNotFound("recipe not found")
             return self._recipe(row)
 
+    def get_latest_recipe(self, actor, project):
+        # A single read transaction: unknown/foreign project is not an empty
+        # recipe. Historical revisions remain readable by exact id.
+        with self._connection() as db:
+            db.execute("BEGIN")
+            self._owner(db, actor, project)
+            row = db.execute(
+                "SELECT * FROM recipe_revisions WHERE project_id=? "
+                "ORDER BY revision DESC LIMIT 1", (project,),
+            ).fetchone()
+            return self._recipe(row) if row is not None else None
+
     @staticmethod
     def _active_recipe(db, attempt):
         row = db.execute(
