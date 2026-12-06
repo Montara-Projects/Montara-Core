@@ -117,18 +117,23 @@ class LocalPreview{
   }
   async seekFrame(frame,notify=true){
     const epoch=this.epoch;this.guard(epoch);
-    this.pause();const action=this.action;
-    const target=frame/30;previewPoint(this.snapshot,frame);
-    if(Math.abs(this.audio.currentTime-target)>0.000001)
-      await this.waitMedia(this.audio,"seeked",()=>{this.audio.currentTime=target;},epoch);
-    await this.align(frame,epoch);
-    this.guard(epoch);
-    if(action!==this.action)return;
-    if(notify)this.signal("preview-state",{frame,state:"paused"});
+    if(this.mediaBusy||this.starting||this.adjusting)throw Error("PREVIEW_BUSY");
+    this.mediaBusy=true;
+    try{
+      this.pause();const action=this.action;
+      const target=frame/30;previewPoint(this.snapshot,frame);
+      if(Math.abs(this.audio.currentTime-target)>0.000001)
+        await this.waitMedia(this.audio,"seeked",()=>{this.audio.currentTime=target;},epoch);
+      await this.align(frame,epoch);
+      this.guard(epoch);
+      if(action!==this.action)return;
+      if(notify)this.signal("preview-state",{frame,state:"paused"});
+    }finally{this.mediaBusy=false;}
   }
   async play(){
     const epoch=this.epoch;this.guard(epoch);
     if(this.playing||this.starting)return;
+    if(this.mediaBusy||this.adjusting)throw Error("PREVIEW_BUSY");
     this.starting=true;const action=++this.action;
     try{
       const frame=Math.floor(this.audio.currentTime*30);
@@ -150,9 +155,15 @@ class LocalPreview{
       if(this.current!==p.representation_id||Math.abs(this.video.currentTime-p.source_frame/30)>2/30){
         // Audio master is the authority; pause rather than show wrong camera.
         this.audio.pause();this.video.pause();
-        await this.align(frame,epoch);this.guard(epoch);
-        if(!this.playing)return;
-        await this.video.play();this.guard(epoch);await this.audio.play();this.guard(epoch);
+        this.adjusting=true;const action=this.action;
+        try{
+          await this.align(frame,epoch);this.guard(epoch);
+          if(!this.playing||action!==this.action)return;
+          await this.video.play();this.guard(epoch);
+          if(!this.playing||action!==this.action){this.video.pause();return;}
+          await this.audio.play();this.guard(epoch);
+          if(!this.playing||action!==this.action){this.audio.pause();this.video.pause();return;}
+        }finally{this.adjusting=false;}
       }
       if(frame!==this.lastFrame&&(!this.lastReport||this.clock()-this.lastReport>=250)){
         this.lastFrame=frame;this.lastReport=this.clock();this.signal("preview-state",{frame,state:"playing"});
