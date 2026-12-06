@@ -212,7 +212,8 @@ def main():
         for label,cert in (("h42-browser",browser_ca[2]),("h42-idp",root/"idp/test-ca.pem")):
             subprocess.run(["certutil","-A","-d","sql:"+str(nss),"-n",label,"-t","C,,","-i",str(cert)],check=True,capture_output=True,timeout=10)
         enter("oidc_browser")
-        with sync_playwright() as pw:
+        pw=stack.enter_context(sync_playwright())
+        if True:
             context=pw.chromium.launch_persistent_context(str(root/"chrome-profile"),executable_path=str(CHROME),headless=True,ignore_https_errors=False,args=["--no-proxy-server","--disable-background-networking","--disable-component-update","--disable-sync","--no-first-run"])
             stack.callback(context.close)
             requests=[]
@@ -252,6 +253,7 @@ def main():
             wait(local,'phase==="info"')
             with context.expect_page(timeout=20000) as ev:click(local,"#open")
             owner=ev.value
+            owner.wait_for_load_state('domcontentloaded',timeout=20000)
             owner_phase(owner,"choose")
             click(owner,"#choose-project");owner_phase(owner,"ready")
             click(owner,"#link");owner_phase(owner,"active",30000)
