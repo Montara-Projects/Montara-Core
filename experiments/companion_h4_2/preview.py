@@ -94,12 +94,11 @@ class PreviewSession:
                     if source["role"]=="derived-master":
                         # Preserve native PCM24 or FLOAT bytes. Registry already
                         # verified the authorized manifest; no conversion for preview.
-                        import soundfile as sf
-                        with sf.SoundFile(io.BytesIO(raw)) as wav:
-                            required=frames*1600
-                            check(wav.format in ("WAV","WAVEX") and wav.subtype in ("PCM_24","FLOAT") and
-                                  wav.samplerate==48000 and wav.channels==2 and wav.frames>=required,
-                                  "derived preview PCM coverage")
+                        from montara_core.adapters.pcm_wav import pcm_master_info
+                        info=pcm_master_info(binding.root.path/binding.filename)
+                        check(info["codec"] in ("pcm_s24le","pcm_f32le") and info["sample_rate"]==48000 and
+                              info["channels"]==2 and info["frames"]>=frames*1600,
+                              "derived preview PCM coverage")
                     else:
                         with wave.open(io.BytesIO(raw),"rb") as wav:
                             rate=wav.getframerate()

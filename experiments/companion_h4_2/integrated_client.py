@@ -44,8 +44,10 @@ def validate_mix_envelope(env,scope,request):
 
 class IntegratedClient(LifecycleClient):
     operations=LifecycleClient.operations|{"read-preview","read-mix-binding"}
-    def __init__(self,*args,mix_enabled=False,**kwargs):
+    def __init__(self,*args,mix_enabled=False,close_at=None,**kwargs):
         check(type(mix_enabled) is bool,"explicit MIX mode")
+        check(close_at is None or (type(close_at) is int and close_at>time.time()),"invalid local deadline")
+        self.close_at=close_at
         self.mix_enabled=mix_enabled
         self._mix_running=None
         super().__init__(*args,**kwargs)
@@ -64,6 +66,7 @@ class IntegratedClient(LifecycleClient):
         self.negotiated=frozenset(result["capabilities"])
         return result
     def _exchange(self,operation,payload,**kwargs):
+        check(self.close_at is None or time.time()<self.close_at-5,"local window closed")
         if operation!="hello":
             check(LIFECYCLE in self.negotiated,"lifecycle not negotiated")
             # Core grants the new capabilities only with the full base

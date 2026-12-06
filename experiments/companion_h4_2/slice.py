@@ -25,6 +25,8 @@ class FrameSlice:
                 response,out=self.preview.dispatch(kind,body)
             elif kind=="prepare-mix" and self.phase=="media" and self.mix is not None:
                 check(self.preview.closed,"preview close not confirmed")
+                check(body.get("local_consent") is True,"explicit local MIX consent")
+                body={k:v for k,v in body.items() if k!="local_consent"}
                 out=self.mix.prepare(body,consent=self.mix_consent())
                 self.phase="mix-ready";response="mix-ready"
             elif kind=="mix-assignment" and self.phase=="mix-ready" and self.mix is not None:
@@ -34,6 +36,9 @@ class FrameSlice:
                 self.phase="media";response="mix-result"
             elif kind=="prepare-export" and self.phase=="media":
                 check(self.preview.closed,"preview close not confirmed")
+                if self.mix is not None:
+                    check(body.get("local_consent") is True,"explicit local export consent")
+                    body={k:v for k,v in body.items() if k!="local_consent"}
                 correlate(body,self.frame.state.scope)
                 out=self.frame.prepare(body,consent=self.export_consent())
                 self.phase="ready";response="export-ready"

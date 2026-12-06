@@ -3,8 +3,8 @@
 // before the old ceremony's media-phase switch; no second listener/handshake.
 // No local RPC media operation is callable directly by the owner window.
 class FrameOwnerBridge{
-  constructor({origin,popup,channel,scope,rpc,send,player,askPreview,onStop}){
-    Object.assign(this,{origin,popup,channel,scope,rpc,send,player,askPreview,onStop});
+  constructor({origin,popup,channel,scope,rpc,send,player,askPreview,onStop,askMix=null,askExport=null}){
+    Object.assign(this,{origin,popup,channel,scope,rpc,send,player,askPreview,onStop,askMix,askExport});
     this.phase="media";this.serial=0;this.choice=null;
   }
   fields(o,keys){return o&&typeof o==="object"&&!Array.isArray(o)&&Object.keys(o).sort().join(",")===keys.slice().sort().join(",");}
@@ -51,7 +51,8 @@ class FrameOwnerBridge{
         if(!this.fields(b,["scope","mix_revision_id","mix_plan_sha256"])||!this.equalScope(b.scope)||
            !/^[0-9a-f]{64}$/.test(b.mix_plan_sha256)||typeof b.mix_revision_id!=="string")throw Error("MIX_REQUEST");
         this.mixChoice=b;this.phase="mix-preparing";
-        const r=await this.rpc("prepare-mix",b);
+        if(typeof this.askMix!=="function"||await this.askMix(b)!==true||this.phase!=="mix-preparing")throw Error("MIX_CONSENT");
+        const r=await this.rpc("prepare-mix",{...b,local_consent:true});
         if(this.phase!=="mix-preparing")return true;
         if(r.type!=="mix-ready"||!this.fields(r.body,["scope","mix_revision_id","mix_plan_sha256"])||
           !this.equalScope(r.body.scope)||r.body.mix_revision_id!==b.mix_revision_id||
@@ -75,7 +76,12 @@ class FrameOwnerBridge{
         if(!this.fields(b,["scope","recipe_revision_id","snapshot_sha256"])||!this.correlation(b))
           throw Error("EXPORT_REQUEST");
         this.choice=b;this.phase="preparing";
-        const r=await this.rpc("prepare-export",b);
+        let local=b;
+        if(this.askExport!==null){
+          if(await this.askExport(b)!==true||this.phase!=="preparing")throw Error("EXPORT_CONSENT");
+          local={...b,local_consent:true};
+        }
+        const r=await this.rpc("prepare-export",local);
         if(this.phase!=="preparing")return true;
         if(r.type!=="export-ready"||!this.fields(r.body,["scope","recipe_revision_id","snapshot_sha256"])||
           !this.same(r.body))throw Error("EXPORT_READY");

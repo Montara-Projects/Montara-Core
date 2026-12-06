@@ -64,7 +64,8 @@ def resource_guard(root,budget):
         total=0;entries=0
         for parent,dirs,files in os.walk(root.path,followlinks=False):
             for name in dirs+files:
-                info=(Path(parent)/name).lstat()
+                try:info=(Path(parent)/name).lstat()
+                except FileNotFoundError:continue # worker's atomic temporary rename
                 entries+=1
                 if entries>8192 or stat.S_ISLNK(info.st_mode) or getattr(info,"st_file_attributes",0)&0x400:return False
                 if stat.S_ISREG(info.st_mode):total+=info.st_size
@@ -75,6 +76,9 @@ def resource_guard(root,budget):
         # A concurrent worker rename may transiently remove an entry; do not
         # infer authority from an incomplete scan.
         return False
+
+class MixFailedDrained(RuntimeError):
+    """Native supervisor returned with nonzero status and drained tree."""
 
 class MixWorker:
     """Trusted configuration only; no browser path, command or environment."""
@@ -108,7 +112,7 @@ class MixWorker:
         with root.open() as fd,exclusive(fd,"worker.log") as log:
             code=run_native([sys.executable,"-I","-B",str(self.worker),str(root.path/"worker-config.json")],
                 cwd=worker.path,env=child_env,log=log,timeout=self.timeout,stop_requested=stop_requested)
-        check(code==0,"MIX worker failed with drained process tree")
+        if code!=0:raise MixFailedDrained("MIX worker failed with drained process tree")
         manifest=read(worker,"master-manifest.json")
         with worker.open() as fd,regular(fd,"master.wav") as inp:
             check(hash_stream(inp,limit=LIMIT)==(manifest["master"]["sha256"],manifest["master"]["size_bytes"]),
@@ -118,11 +122,11 @@ class MixWorker:
         return manifest
 
 class MixSession:
-    def __init__(self,state,client,consented,worker,*,preview_closed,clock=time.monotonic):
+    def __init__(self,state,client,consented,worker,*,preview_closed,clock=time.monotonic,cutoff=lambda:False):
         check(client.mix_enabled is True and client.frame_enabled is False and client.expected_scope==state.scope,
               "MIX dedicated peer required")
         self.state,self.client,self.consented,self.worker=state,client,tuple(dict(x) for x in consented),worker
-        self.preview_closed,self.clock=preview_closed,clock
+        self.preview_closed,self.clock,self.cutoff=preview_closed,clock,cutoff
         self.phase="idle";self.ready=None
     def prepare(self,body,*,consent):
         check(self.phase=="idle" and consent is True and self.preview_closed() is True,"MIX local consent/phase")
@@ -184,10 +188,10 @@ class MixSession:
                     paths=self._stage(root,rec,watch)
                     check(not watch.should_stop() and resource_guard(root,budget),"MIX resources or authority")
                     write(root,"started.json",{"ref":ref,"location_id":location,"worker_identity":list(worker.identity)})
-                    manifest=self.worker.execute(root,worker,paths,rec,stop_requested=watch.should_stop)
+                    manifest=self.worker.execute(root,worker,paths,rec,stop_requested=lambda:watch.should_stop() or self.cutoff())
                     check(resource_guard(root,budget),"MIX workspace exceeded bounds")
                     write(root,"verified.json",{"manifest":manifest,"location_id":location,"worker_identity":list(worker.identity)})
-            except (NativeStopped,NativeTimeoutDrained):
+            except (NativeStopped,NativeTimeoutDrained,MixFailedDrained):
                 write(root,"stopped.json",{"reason":"supervisor-drained"})
                 raise
             # Generic failure/unknown stop preserves reservation, no automatic DSP.
