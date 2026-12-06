@@ -5,7 +5,7 @@ from uuid import uuid4
 from montara_core.adapters.sqlite_db import SQLiteDatabase
 from montara_core.adapters.sqlite_media import SQLiteMediaStore
 from montara_core.application.ports import StorageError
-from montara_core.domain.execution import canonical_json
+from montara_core.domain.execution import canonical_json, shot_schema
 from montara_core.domain.jobs import AttemptRef, ExportClaim, Job, JobNotFound, JobState, Task, TransitionError
 from montara_core.domain.projects import ProjectNotFound
 from montara_core.domain.pilot import MAX_JOBS, validate_pilot_snapshot
@@ -105,6 +105,8 @@ class SQLiteJobStore(SQLiteDatabase):
                 ).fetchone():
                     raise TransitionError("recipe references obsolete original")
                 recipe = SQLiteMediaStore._recipe(latest)
+                if shot_schema(recipe.shots) == 2 and not (companion and getattr(self, "_frame_enabled", False)):
+                    raise TransitionError("frame execution requires opted-in companion")
                 SQLiteMediaStore._validated_recipe_locations(connection, recipe, companion=companion,lifecycle=self._lifecycle_enabled)
                 snapshot = SQLiteMediaStore._snapshot_document(connection, recipe)
                 if self._pilot is not None or companion:

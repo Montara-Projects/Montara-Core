@@ -2,7 +2,7 @@
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 
-from montara_core.domain.execution import OutputProfile, Shot
+from montara_core.domain.execution import OutputProfile, Shot, FrameShot, shot_schema
 from montara_core.domain.projects import InvalidValue, validate_id
 
 
@@ -40,8 +40,13 @@ class RecipeRevision:
     revision: int
     parent_id: str | None
     master_representation_id: str
-    shots: tuple[Shot, ...]
+    shots: tuple[Shot | FrameShot, ...]
     profile: OutputProfile
+
+
+@dataclass(frozen=True)
+class FrameRecipeRevision(RecipeRevision):
+    schema: int = 2
 
 
 def validate_locator(locator: str) -> None:
@@ -70,6 +75,10 @@ def validate_recipe(master: str, shots: tuple[Shot, ...], profile: OutputProfile
     validate_id(master)
     if not isinstance(shots, tuple) or not 1 <= len(shots) <= MAX_SHOTS:
         raise InvalidValue("recipe requires ordered immutable shots")
+    schema = shot_schema(shots)
+    if schema == 2:
+        validate_frame_recipe(master, shots, profile)
+        return
     cameras = set()
     duration = 0
     for shot in shots:
@@ -94,3 +103,37 @@ def validate_recipe(master: str, shots: tuple[Shot, ...], profile: OutputProfile
         type(v) is not int for v in (profile.width, profile.height, profile.fps)
     ):
         raise InvalidValue("only the initial 1080p30 H264/AAC MP4 profile is supported")
+
+
+
+def validate_frame_recipe(master, shots, profile):
+    """Exact half-open CFR30 frame intervals, contiguous song, source rate1.
+
+    A source offset is independent of the song clock. Bounds here are nominal;
+    the audiovisual adapter must prove decoded PTS and physical master samples.
+    """
+    validate_id(master)
+    if not isinstance(shots, tuple) or not 1 <= len(shots) <= MAX_SHOTS:
+        raise InvalidValue("invalid frame shots")
+    if type(profile) is not OutputProfile or profile != OutputProfile() or any(
+        type(v) is not int for v in (profile.width, profile.height, profile.fps)
+    ):
+        raise InvalidValue("unsupported frame profile")
+    elapsed = 0
+    cameras = set()
+    for shot in shots:
+        if type(shot) is not FrameShot:
+            raise InvalidValue("mixed frame shots")
+        validate_id(shot.representation_id)
+        if shot.representation_id == master or any(type(v) is not int for v in (
+            shot.song_start_frame, shot.source_start_frame, shot.frame_count
+        )):
+            raise InvalidValue("invalid frame fields")
+        if (shot.song_start_frame != elapsed or shot.source_start_frame < 0
+                or shot.frame_count <= 0
+                or shot.source_start_frame + shot.frame_count > MAX_ENDPOINT_MS * 30 // 1000):
+            raise InvalidValue("invalid half-open frame interval or song continuity")
+        elapsed += shot.frame_count
+        cameras.add(shot.representation_id)
+    if elapsed > MAX_DURATION_MS * 30 // 1000 or len(cameras) > MAX_CAMERAS:
+        raise InvalidValue("frame recipe exceeds engineering bound")
