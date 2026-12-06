@@ -16,6 +16,7 @@ from montara_core.domain.execution import canonical_json, snapshot_digest, stage
 from montara_core.domain.channel import ChannelDenied
 from montara_core.domain.jobs import JobState, TransitionError
 from montara_core.domain.pilot import validate_pilot_snapshot
+from montara_core.domain.mix import MIX_CAPABILITY, MIX_PROFILE, MAX_MIX_BYTES, is_mix
 
 
 class SQLiteCompanionStore(SQLiteDatabase):
@@ -30,19 +31,24 @@ class SQLiteCompanionStore(SQLiteDatabase):
         return self._claim(companion_job=(actor, job_id))
 
     @staticmethod
-    def _scope(actor, ref, device_id, origin, environment, project):
+    def _scope(actor, ref, device_id, origin, environment, project, operation="export"):
         return {"owner": actor, "device": device_id, "origin": origin, "environment": environment,
                 "project": project, "job": ref.job_id, "task": ref.task_id,
-                "attempt": ref.id, "generation": ref.generation, "operation": "export"}
+                "attempt": ref.id, "generation": ref.generation, "operation": operation}
 
     def _local_authority(self, db, actor, ref, peer=None, binding=None):
         if not self._companion_enabled:
             raise TransitionError("companion disabled")
-        job, document = SQLitePublicationStore._export_authority(db, actor, ref)
+        job, document = self._task_authority(db,actor,ref) if getattr(self,"_mix_enabled",False) else SQLitePublicationStore._export_authority(db, actor, ref)
         if not db.execute("SELECT 1 FROM companion_tasks WHERE task_id=?", (ref.task_id,)).fetchone():
             raise TransitionError("not a companion task")
         if self._channel_enabled:
             self.check_channel_peer(db, peer, actor, ref, job.project_id, binding)
+        if is_mix(document) or (getattr(self,"_mix_enabled",False) and document.get("schema")==2):
+            if not (peer is not None and MIX_CAPABILITY in peer.capabilities):
+                raise ChannelDenied("MIX capability required")
+            if is_mix(document) and db.execute("SELECT device_id FROM mix_revisions WHERE id=?",(document["mix_revision_id"],)).fetchone()!=(peer.device_id,):
+                raise ChannelDenied("MIX peer denied")
         if document.get("schema") == 2:
             if not (getattr(self, "_frame_enabled", False) and self._channel_enabled
                     and peer is not None and FRAME_CAPABILITY in peer.capabilities):
@@ -62,7 +68,9 @@ class SQLiteCompanionStore(SQLiteDatabase):
 
     def _sources(self, db, job, document, device_id):
         result = []
-        for item in document["inputs"]:
+        items=([{k:t[k] for k in ("representation_id","sha256","size_bytes")} for t in document["tracks"]]
+               if is_mix(document) else document["inputs"])
+        for item in items:
             row = db.execute("SELECT r.revision,r.sha256,r.size_bytes,a.kind FROM representations r "
                 "JOIN assets a ON a.id=r.asset_id WHERE r.id=? AND a.project_id=?",
                 (item["representation_id"],job.project_id)).fetchone()
@@ -76,6 +84,18 @@ class SQLiteCompanionStore(SQLiteDatabase):
                     if declared[1]!=device_id:
                         raise TransitionError("original declared by another device")
                     locations=[declared[0]]
+            derived=self._derived_record(db,representation=item["representation_id"]) if getattr(self,"_mix_enabled",False) else None
+            if derived is not None:
+                if is_mix(document) or document.get("schema")!=2 or item["representation_id"]!=document["master_representation_id"] or derived["device"]!=device_id or derived["project"]!=job.project_id:
+                    raise ChannelDenied("derived master source denied")
+                if any(derived["binding"][k]!=item[k] for k in item):
+                    raise StorageError("derived master source mismatch")
+                result.append({**item,"revision":row[0],"kind":row[3],"role":"derived-master",
+                    "catalog_location_ids":[derived["location_id"]],"mix_binding":derived["binding"]})
+                continue
+            if getattr(self,"_mix_enabled",False) and (is_mix(document) or document.get("schema")==2) and (not self._lifecycle_enabled or declared is None or
+                    (document.get("schema")==2 and item["representation_id"]==document["master_representation_id"])):
+                raise ChannelDenied("device source declaration required")
             if not locations:
                 raise StorageError("no authorized catalog location")
             # H2 catalog only registers originals; never accept caller role.
@@ -84,9 +104,15 @@ class SQLiteCompanionStore(SQLiteDatabase):
         return result
 
     def _seal_delivery(self,db,job,document,ref,scope,request_id,row):
-        validate_pilot_snapshot(document)
         schema = document.get("schema")
-        if schema == 2:
+        maximum=MAX_CANDIDATE_BYTES
+        if is_mix(document):
+            capability,profile,maximum=MIX_CAPABILITY,MIX_PROFILE,MAX_MIX_BYTES
+        else:
+            validate_pilot_snapshot(document)
+        if is_mix(document):
+            pass
+        elif schema == 2:
             if not getattr(self, "_frame_enabled", False) or document["stage_semantics"] != stage_semantics(2):
                 raise TransitionError("unsupported frame profile")
             capability, profile = FRAME_CAPABILITY, FRAME_PROFILE
@@ -98,7 +124,7 @@ class SQLiteCompanionStore(SQLiteDatabase):
             envelope = {"schema":1,"protocol":PROTOCOL,"capability":capability,"profile":profile,
                         "scope":scope,"request_id":request_id,"snapshot_sha256":snapshot_digest(document),
                         "snapshot":document,"sources":self._sources(db,job,document,scope["device"]),
-                        "max_candidate_bytes":MAX_CANDIDATE_BYTES}
+                        "max_candidate_bytes":maximum}
             if db.execute("SELECT 1 FROM companion_deliveries WHERE request_id=?", (request_id,)).fetchone():
                 raise TransitionError("delivery request conflict")
             db.execute("INSERT INTO companion_deliveries(attempt_id,request_id,envelope) VALUES (?,?,?)",
@@ -106,9 +132,10 @@ class SQLiteCompanionStore(SQLiteDatabase):
             return envelope
         envelope = json.loads(row[1])
         if (row[0]!=request_id or envelope["scope"]!=scope
-                or (schema == 2 and (envelope["capability"] != capability
+                or ((schema == 2 or is_mix(document)) and (envelope["capability"] != capability
                     or envelope["profile"] != profile or envelope["snapshot_sha256"] != snapshot_digest(document)
-                    or envelope["snapshot"] != document))):
+                    or envelope["snapshot"] != document or envelope["max_candidate_bytes"]!=maximum
+                    or (getattr(self,"_mix_enabled",False) and envelope["sources"]!=self._sources(db,job,document,scope["device"]))))):
             raise TransitionError("delivery conflict")
         return envelope
 
@@ -118,7 +145,7 @@ class SQLiteCompanionStore(SQLiteDatabase):
             job, document = self._local_authority(db, actor, ref, peer, (device_id,origin,environment))
             if self._channel_enabled:
                 now = int(time.time())
-            scope = self._scope(actor, ref, device_id, origin, environment, job.project_id)
+            scope = self._scope(actor, ref, device_id, origin, environment, job.project_id,operation="mix" if is_mix(document) else "export")
             if self._channel_enabled:
                 self.check_channel_request(db, ref, request_id)
             row = self._delivery(db, ref)
@@ -150,13 +177,19 @@ class SQLiteCompanionStore(SQLiteDatabase):
         if row is None:
             raise TransitionError("grant denied")
         envelope = json.loads(row[1])
-        if envelope["scope"] != self._scope(actor,ref,device_id,origin,environment,job.project_id):
+        if envelope["scope"] != self._scope(actor,ref,device_id,origin,environment,job.project_id,operation="mix" if is_mix(document) else "export"):
             raise TransitionError("grant denied")
         if document.get("schema") == 2 and (envelope.get("profile") != FRAME_PROFILE
                 or envelope.get("capability") != FRAME_CAPABILITY
                 or envelope.get("snapshot") != document
                 or envelope.get("snapshot_sha256") != snapshot_digest(document)):
             raise TransitionError("frame delivery conflict")
+        if is_mix(document) and (envelope.get("profile")!=MIX_PROFILE or envelope.get("capability")!=MIX_CAPABILITY
+                or envelope.get("snapshot")!=document or envelope.get("snapshot_sha256")!=snapshot_digest(document)
+                or envelope.get("max_candidate_bytes")!=MAX_MIX_BYTES):
+            raise TransitionError("MIX delivery conflict")
+        if getattr(self,"_mix_enabled",False) and (is_mix(document) or document.get("schema")==2) and envelope.get("sources")!=self._sources(db,job,document,device_id):
+            raise TransitionError("MIX source binding conflict")
         allowed = db.execute("SELECT operation,expires,revoked FROM companion_grants "
                              "WHERE token_sha256=? AND attempt_id=?",(self._token_hash(grant),ref.id)).fetchone()
         if allowed is None or allowed[0]!=operation or now>=allowed[1] or allowed[2]:
@@ -181,6 +214,8 @@ class SQLiteCompanionStore(SQLiteDatabase):
             job,document,row,envelope = self._authorized(db,actor,ref,device_id,origin,environment,grant,now,"execute",peer)
             if envelope_digest(envelope) != envelope_sha256:
                 raise TransitionError("delivery fingerprint mismatch")
+            if is_mix(document):
+                return self._commit_mix(db,job,document,ref,row,envelope,candidate_manifest,location_id,device_id)
             try:
                 candidate = candidate_manifest["candidate"]
                 expected = SQLitePublicationStore._expected_metadata(ref,document,
@@ -225,7 +260,8 @@ class SQLiteCompanionStore(SQLiteDatabase):
             db.execute("BEGIN IMMEDIATE")
             job = SQLiteJobStore._read(db,ref.job_id,actor)
             row = self._delivery(db,ref)
-            if row is None or json.loads(row[1])["scope"] != self._scope(actor,ref,device_id,origin,environment,job.project_id):
+            if row is None or json.loads(row[1])["scope"] != self._scope(actor,ref,device_id,origin,environment,job.project_id,
+                    operation="mix" if is_mix(json.loads(row[1])["snapshot"]) else "export"):
                 raise TransitionError("grant denied")
             if db.execute("UPDATE companion_grants SET revoked=1 WHERE token_sha256=? AND attempt_id=?",
                           (self._token_hash(grant),ref.id)).rowcount != 1:

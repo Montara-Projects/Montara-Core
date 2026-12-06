@@ -23,9 +23,9 @@
 </section>
 <section class="screen" id="mix" hidden>
 <h2>Your mix</h2>
-<p class="lead small">MIX de dos pistas: integración pendiente. No se simula audio ni se declara un master derivado como original.</p>
-<div class="strips" id="strips"></div><p class="hint" id="mixStatusText">Sólo master PCM sintético ya preparado.</p>
-<div class="actions"><button class="btn primary" id="useMix" disabled>Usar máster sintético existente</button></div>
+<p class="lead small">Mezcla local de dos pistas. Ajusta fader y mute; el máster derivado se vincula a una revisión autorizada por Core.</p>
+<div class="strips" id="strips"></div><p class="hint" id="mixStatusText">Pendiente de preparar una mezcla local autorizada.</p>
+<div class="actions"><button class="btn primary" id="useMix" disabled>Guardar y ejecutar mezcla</button><button class="btn ghost" id="changeMix" disabled>Cambiar mezcla</button></div>
 </section>
 <section class="screen" id="cameras" hidden>
 <h2>Your cameras</h2>
@@ -48,7 +48,7 @@
       <button class="btn primary" id="renderFrames" disabled>Exportar (experimental)</button>
     </div>
 
-<p class="hint" id="edit-status" role="status"></p><p class="hint" id="preview-status" role="status">Previa local pendiente de puente compatible; no se reproducen medios en esta página.</p>
+<p class="hint" id="edit-status" role="status"></p><p class="hint" id="preview-status" role="status">La previa usa el máster autorizado en Companion; no se reproducen medios en esta página.</p>
 </section>
 </main>
 <script src="/h42/mix-levels.js" defer></script>

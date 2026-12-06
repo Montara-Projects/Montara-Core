@@ -11,6 +11,7 @@ import subprocess
 import sys
 import uuid
 import wave
+from montara_core.adapters.pcm_wav import pcm_master_info
 
 MIXER_PIN = "f15ff91c1b80fc5f157099dcd9451d958d553ae6"
 WRAPPER_PIN = "7113fd2801558cc31bf9b2c1bfab360c7faa40ca"
@@ -171,10 +172,10 @@ def verify_master(path, expected, plan, plan_sha):
     require(set(master) == {"sha256", "size_bytes", "sample_rate", "channels",
                            "frames", "sample_width", "codec"}, "invalid PCM manifest")
     identity(path, master)
-    info = pcm_info(path)
+    info = pcm_master_info(path)
     require(info == {k: master[k] for k in info} and info["frames"] == plan["sample_count"]
             and info["sample_rate"] == 48000 and info["channels"] == 2
-            and info["sample_width"] == 3 and master["codec"] == "pcm_s24le", "wrong PCM format")
+            and (info["codec"],info["sample_width"]) in (("pcm_s24le",3),("pcm_f32le",4)), "wrong PCM format")
     require(set(expected["meter"]) == {"integrated_lufs", "true_peak_dbfs", "target_lufs", "ceiling_dbfs"}
             and all(type(x) in (float, int) and math.isfinite(x) for x in expected["meter"].values())
             and expected["meter"]["target_lufs"] == -15.0
@@ -280,9 +281,11 @@ def execute(plan, plan_sha, sources, root, v1, mixer, ffmpeg, ffprobe):
     master = job.master_wav
     require(master.resolve() == root / "mix" / "pcm-artifacts" / "song_01_master.wav"
             and master.is_file() and not master.is_symlink(), "wrong preserved master")
-    info = pcm_info(master)
-    require(info == dict(sample_rate=48000, channels=2, frames=plan["sample_count"], sample_width=3),
-            "preserved master length or PCM24 mismatch")
+    info = pcm_master_info(master)
+    require(info["sample_rate"] == 48000 and info["channels"] == 2
+            and info["frames"] == plan["sample_count"]
+            and (info["codec"],info["sample_width"]) in (("pcm_s24le",3),("pcm_f32le",4)),
+            "preserved master length or native PCM format mismatch")
     lufs, peak = job.pipeline.measure_audio_loudness_and_peak(master)
     require(math.isfinite(lufs) and math.isfinite(peak) and peak <= -1.0, "master meter failed")
     controls = job.mix_result["applied_mix_state"]
@@ -295,16 +298,29 @@ def execute(plan, plan_sha, sources, root, v1, mixer, ffmpeg, ffprobe):
         identity(sources[row["representation_id"]], row)
     verify_checkout(mixer, MIXER_PIN)
     verify_checkout(v1, WRAPPER_PIN)
+    return seal_master(master, root, plan, plan_sha, lufs, peak, plan_digest(controls))
+
+
+def seal_master(master, root, plan, plan_sha, lufs, peak, controls_sha):
+    """Seal final native PCM bytes, never quantize or decode legacy delivery."""
+    validate_plan(plan,plan_sha)
+    info=pcm_master_info(master)
+    require(info["sample_rate"] == 48000 and info["channels"] == 2
+            and info["frames"] == plan["sample_count"]
+            and (info["codec"],info["sample_width"]) in (("pcm_s24le",3),("pcm_f32le",4)),
+            "wrong final master PCM")
+    require(math.isfinite(lufs) and math.isfinite(peak) and peak <= -1.0,
+            "master meter failed")
     # Rename only actual verified WAV within this new private attempt.
     candidate = root / "master.wav"
     require(not candidate.exists(), "candidate exists")
     master.rename(candidate)
     manifest = dict(schema=1, profile=PROFILE, mix_revision_id=plan["mix_revision_id"],
                     mix_plan_sha256=plan_sha, mixer_revision=MIXER_PIN, wrapper_revision=WRAPPER_PIN,
-                    master=dict(info, codec="pcm_s24le", sha256=digest(candidate),
+                    master=dict(info, sha256=digest(candidate),
                                 size_bytes=candidate.stat().st_size),
                     meter=dict(integrated_lufs=lufs, true_peak_dbfs=peak, target_lufs=-15.0, ceiling_dbfs=-1.0),
-                    applied_controls_sha256=plan_digest(controls))
+                    applied_controls_sha256=controls_sha)
     verify_master(candidate, manifest, plan, plan_sha)
     with (root / "master-manifest.json").open("x", encoding="utf-8") as file:
         file.write(canonical(manifest) + "\n")

@@ -12,7 +12,7 @@ class LocalPreview{
   constructor({rpc,audio,video,report,alive,clock=()=>performance.now()}){
     this.rpc=rpc;this.audio=audio;this.video=video;this.report=report;this.alive=alive;this.clock=clock;
     this.urls=new Map();this.epoch=0;this.action=0;this.closed=true;this.video.muted=true;
-    this.inFlight=null;this.cleanup=Promise.resolve(true);
+    this.inFlight=null;this.cleanup=Promise.resolve(true);this.ready=false;
   }
   guard(epoch){
     if(this.closed||epoch!==this.epoch||!this.alive()||this.clock()>=this.deadline)throw Error("PREVIEW_STOP");
@@ -79,7 +79,7 @@ class LocalPreview{
         if(this.video.duration<end/30)throw Error("PREVIEW_COVERAGE");
       }
       await this.seekFrame(0,false);
-      this.guard(epoch);this.signal("preview-ready");
+      this.guard(epoch);this.ready=true;this.signal("preview-ready");
       this.signal("preview-state",{frame:0,state:"paused"});
       // Recheck only during an explicitly active local view, not idle Companion.
       this.liveTimer=setInterval(()=>this.recheck(epoch),5000);
@@ -132,6 +132,7 @@ class LocalPreview{
   }
   async play(){
     const epoch=this.epoch;this.guard(epoch);
+    if(!this.ready)throw Error("PREVIEW_NOT_READY");
     if(this.playing||this.starting)return;
     if(this.mediaBusy||this.adjusting)throw Error("PREVIEW_BUSY");
     this.starting=true;const action=++this.action;
@@ -186,7 +187,7 @@ class LocalPreview{
   }
   stop(){
     if(this.closed)return this.cleanup;
-    this.closed=true;++this.epoch;this.pause();clearTimeout(this.timer);clearInterval(this.liveTimer);
+    this.closed=true;this.ready=false;++this.epoch;this.pause();clearTimeout(this.timer);clearInterval(this.liveTimer);
     for(const element of [this.audio,this.video]){element.removeAttribute("src");element.load();}
     for(const url of this.urls.values())URL.revokeObjectURL(url);
     this.urls.clear();
