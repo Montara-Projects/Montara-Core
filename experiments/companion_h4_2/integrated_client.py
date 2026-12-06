@@ -66,16 +66,15 @@ class IntegratedClient(LifecycleClient):
     def _exchange(self,operation,payload,**kwargs):
         if operation!="hello":
             check(LIFECYCLE in self.negotiated,"lifecycle not negotiated")
-            caps=list(payload.get("capabilities",[]))
-            if operation in {"discover","status"}:caps=list(EXPORT_CAPS)
-            if operation=="register-original":caps=["relink.sha256.v1"]
+            # Core grants the new capabilities only with the full base
+            # protocol on EVERY request, including receipt and read-only.
+            caps=list(ALL_CAPS)+[LIFECYCLE]
             if operation in {"read-preview","read-mix-binding"}:
                 check(self.mix_enabled,"MIX read not enabled")
-                caps=[MIX_CAP]
+                caps.append(MIX_CAP)
             elif operation!="register-original":
                 if self.frame_enabled:caps.append(FRAME_CAPABILITY)
                 if self.mix_enabled:caps.append(MIX_CAP)
-            caps=list(dict.fromkeys(caps+[LIFECYCLE]))
             check(set(caps)<=self.negotiated,"operation capability not negotiated")
             payload={**payload,"protocol":1,"capabilities":caps,"issued_at":int(time.time())}
         return TLSMetadataTransport._exchange(self,operation,payload,**kwargs)

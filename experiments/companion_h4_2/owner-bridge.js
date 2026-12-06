@@ -23,7 +23,7 @@ class FrameOwnerBridge{
     const m=event.data;
     if(event.source!==this.popup||event.origin!==this.origin||!this.fields(m,["v","channel","type","body"])||
       m.v!==1||m.channel!==this.channel)return false;
-    if(!["preview-request","preview-stop","prepare-export","assignment","stop"].includes(m.type))return false;
+    if(!["preview-request","preview-stop","prepare-export","assignment","prepare-mix","mix-assignment","stop"].includes(m.type))return false;
     const b=m.body;
     try{
       if(m.type==="stop"){await this.stop();return true;}
@@ -46,6 +46,30 @@ class FrameOwnerBridge{
         const before=this.phase;++this.serial;this.phase="preview-closing";
         if(before!=="preview-pending"&&await this.player.stop()!==true)throw Error("PREVIEW_CLOSE");
         this.phase="media";this.send("preview-stopped",this.choice);this.choice=null;return true;
+      }
+      if(m.type==="prepare-mix"&&this.phase==="media"&&this.player.closed){
+        if(!this.fields(b,["scope","mix_revision_id","mix_plan_sha256"])||!this.equalScope(b.scope)||
+           !/^[0-9a-f]{64}$/.test(b.mix_plan_sha256)||typeof b.mix_revision_id!=="string")throw Error("MIX_REQUEST");
+        this.mixChoice=b;this.phase="mix-preparing";
+        const r=await this.rpc("prepare-mix",b);
+        if(this.phase!=="mix-preparing")return true;
+        if(r.type!=="mix-ready"||!this.fields(r.body,["scope","mix_revision_id","mix_plan_sha256"])||
+          !this.equalScope(r.body.scope)||r.body.mix_revision_id!==b.mix_revision_id||
+          r.body.mix_plan_sha256!==b.mix_plan_sha256)throw Error("MIX_READY");
+        this.phase="mix-ready";this.send("mix-ready",r.body);return true;
+      }
+      if(m.type==="mix-assignment"&&this.phase==="mix-ready"){
+        if(!this.fields(b,["scope","mix_revision_id","mix_plan_sha256","ref","request_id"])||
+          !this.equalScope(b.scope)||b.mix_revision_id!==this.mixChoice.mix_revision_id||
+          b.mix_plan_sha256!==this.mixChoice.mix_plan_sha256)throw Error("MIX_ASSIGNMENT");
+        this.phase="mix-running";const r=await this.rpc("mix-assignment",b);
+        if(this.phase!=="mix-running")return true;
+        if(r.type!=="mix-result"||!this.fields(r.body,["scope","ref","status","receipt_sha256","binding"])||
+           !this.equalScope(r.body.scope)||r.body.status!=="succeeded"||
+           !this.fields(r.body.binding,["representation_id","mix_revision_id","mix_plan_sha256","sha256","size_bytes"])||
+           r.body.binding.mix_revision_id!==b.mix_revision_id||r.body.binding.mix_plan_sha256!==b.mix_plan_sha256)
+           throw Error("MIX_RESULT");
+        this.mixChoice=null;this.phase="media";this.send("mix-result",r.body);return true;
       }
       if(m.type==="prepare-export"&&this.phase==="media"&&this.player.closed){
         if(!this.fields(b,["scope","recipe_revision_id","snapshot_sha256"])||!this.correlation(b))

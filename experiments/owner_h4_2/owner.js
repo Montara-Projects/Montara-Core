@@ -15,6 +15,8 @@ let peer=null, peerOrigin=null, channel=null;
 let session=null, project=null, invitation=null, scope=null, ref=null, requestId=null, jobId=null;
 let projectCandidate=null, media=null, saved=null, draft=[], dirty=false, loaded=false, outputDuration=0;
 let pendingExport=null, exportUntil=0, previewIdentity=null;
+let originals=null,mixRevision=null,masterBinding=null,pendingMix=null,mixUntil=0,closedPreview=null;
+let controls=[];
 const EXPORT_BUDGET=60000;
 const PROFILE={width:1920,height:1080,fps:30,video_codec:"h264",audio_codec:"aac",container:"mp4"};
 // Exact experimental schema2 attestation of the existing pinned Core; this is a
@@ -67,17 +69,19 @@ function render(){
     $("session").disabled=busy||fault||phase!=="linked";
     $("choose-project").disabled=busy||fault||phase!=="choose";
     $("link").disabled=busy||fault||phase!=="ready";
-    $("footage").hidden=!(["active","media","mix-choice","song-choice","editing","preview-requested","preview-active","preview-stopping","export-preparing","assigning","running","complete"].includes(phase));
-    $("mix").hidden=!(["mix-choice","song-choice","editing","preview-requested","preview-active","preview-stopping","export-preparing","assigning","running","complete"].includes(phase));
+    $("footage").hidden=!(["active","media","mix-choice","mix-preparing","mix-assigning","mix-running","song-choice","editing","preview-requested","preview-active","preview-stopping","export-preparing","assigning","running","complete"].includes(phase));
+    $("mix").hidden=!(["mix-choice","mix-preparing","mix-assigning","mix-running","song-choice","editing","preview-requested","preview-active","preview-stopping","export-preparing","assigning","running","complete"].includes(phase));
     $("cameras").hidden=!(["song-choice","editing","preview-requested","preview-active","preview-stopping","export-preparing","assigning","running","complete"].includes(phase));
     $("frames").hidden=!(["editing","preview-requested","preview-active","preview-stopping","export-preparing","assigning","running","complete"].includes(phase));
     $("mount").disabled=busy||fault||phase!=="active";
     $("useMix").disabled=busy||fault||phase!=="mix-choice";
+    $("changeMix").disabled=busy||fault||phase!=="editing"||!mixRevision||!!previewIdentity;
+    for(const element of $("strips").querySelectorAll("input,select,button"))element.disabled=busy||fault||phase!=="mix-choice";
     $("continueCameras").disabled=busy||fault||phase!=="song-choice";
     const editing=!busy&&!fault&&phase==="editing";
     $("save").disabled=!editing||!dirty;
-    $("reopen").disabled=!editing||!saved;
-    $("renderFrames").disabled=!editing||!saved||dirty||!loaded;
+    $("reopen").disabled=!editing||!saved||!masterBinding||saved.master_representation_id!==masterBinding.representation_id;
+    $("renderFrames").disabled=!editing||!saved||dirty||!loaded||!closedPreview||closedPreview.recipe_revision_id!==saved.id;
     $("preview").disabled=!editing||!saved||dirty||!loaded;
     $("preview-stop").disabled=busy||fault||phase!=="preview-active";
     for(const id of ["musicCuts","frameGrid"])for(const element of $(id).querySelectorAll("input,select,button"))element.disabled=!editing;
@@ -265,12 +269,12 @@ $("mount").addEventListener("click",()=>operation(async()=>{
     await checkSession();
     waitFor("media",300000);
     send("prepare-av",{scope});
-    text("status","Confirma los tres originales sintéticos y el destino local en Companion.");
+    text("status","Confirma las dos cámaras, las dos pistas PCM y el destino local en Companion.");
 }));
 function positive(v){return Number.isSafeInteger(v)&&v>0;}
 function validMedia(m,index){
     return fields(m,["kind","representation_id","revision","sha256","size_bytes"])&&
-        m.kind===["video","video","audio"][index]&&uuid(m.representation_id)&&m.revision===1&&hex(m.sha256)&&
+        m.kind===["video","video","audio","audio"][index]&&uuid(m.representation_id)&&m.revision===1&&hex(m.sha256)&&
         positive(m.size_bytes)&&m.size_bytes<=32*1024*1024;
 }
 function canonical(v){
@@ -290,29 +294,127 @@ function editNotice(s){text("edit-status",s);}
 function draw(){
     FrameEditor.mount($("musicCuts"),$("frameGrid"),draft,editorContext(),{
         disabled:()=>busy||fault||phase!=="editing",
-        change:next=>{need(validShots(next));draft=next;dirty=!saved||canonical(draft)!==canonical(saved.shots);loaded=!!saved;draw();},
+        change:next=>{need(validShots(next));draft=next;dirty=!saved||saved.master_representation_id!==masterBinding.representation_id||canonical(draft)!==canonical(saved.shots);loaded=!!saved;closedPreview=null;draw();},
         seek:tick=>{const s=FrameEditor.sourceAt(draft,tick);if(s)editNotice("Canción f"+tick+" · plano "+(s.index+1)+" · fuente f"+s.source_frame+" (posición de edición, no previa).");},
         status:s=>text("musicCutStatus",s)
     });
     text("revision",saved?"Revisión guardada "+saved.revision:"Sin revisión guardada");render();
 }
-function useRecipe(r){need(validRecipe(r));saved=r;draft=r.shots.map(s=>({...s}));dirty=false;loaded=true;draw();}
+function useRecipe(r){need(validRecipe(r));saved=r;draft=r.shots.map(s=>({...s}));dirty=false;loaded=true;closedPreview=null;draw();}
+function validBinding(b,r){
+    return fields(b,["representation_id","mix_revision_id","mix_plan_sha256","sha256","size_bytes"])&&
+        uuid(b.representation_id)&&b.mix_revision_id===r.id&&b.mix_plan_sha256===r.mix_plan_sha256&&
+        hex(b.sha256)&&positive(b.size_bytes)&&b.size_bytes<=32*1024*1024;
+}
+function validMix(r){
+    return fields(r,["id","project_id","revision","parent_id","device_id","plan","mix_plan_sha256","binding"])&&
+        uuid(r.id)&&r.project_id===project.id&&r.device_id===scope.device&&positive(r.revision)&&
+        (r.revision===1?r.parent_id===null:uuid(r.parent_id))&&hex(r.mix_plan_sha256)&&r.plan&&
+        r.plan.mix_revision_id===r.id&&r.plan.sample_rate===48000&&r.plan.song_start_sample===0&&
+        r.plan.sample_count===FIXTURE_FRAMES*1600&&Array.isArray(r.plan.tracks)&&r.plan.tracks.length===2&&
+        (r.binding===null||validBinding(r.binding,r));
+}
+function drawMix(){
+    $("strips").replaceChildren();
+    controls.forEach((c,i)=>{
+        const strip=document.createElement("div");strip.className="strip";
+        const label=document.createElement("label");label.textContent="Pista "+(i+1)+" · "+c.role+" · ajuste dB ";
+        const gain=document.createElement("input");gain.type="range";gain.min="-60";gain.max="12";gain.step="1";
+        gain.id="mix-fader-"+i;gain.value=String(c.fader_db);
+        const value=document.createElement("output");value.textContent=gain.value+" dB";
+        gain.addEventListener("input",()=>{if(phase!=="mix-choice"||busy||fault)return;c.fader_db=Number(gain.value);value.textContent=gain.value+" dB";});
+        const mute=document.createElement("input");mute.type="checkbox";mute.id="mix-mute-"+i;mute.checked=c.mute;
+        mute.addEventListener("change",()=>{if(phase==="mix-choice"&&!busy&&!fault)c.mute=mute.checked;});
+        const muteLabel=document.createElement("label");muteLabel.textContent=" Silenciar ";muteLabel.append(mute);
+        label.append(gain,value);strip.append(label,muteLabel);$("strips").append(strip);
+    });render();
+}
 async function receiveMedia(body){
     need(phase==="media"&&fields(body,["scope","representations"])&&sameScope(body.scope));
     const rows=body.representations;
-    need(Array.isArray(rows)&&rows.length===3&&rows.every(validMedia)&&new Set(rows.map(m=>m.representation_id)).size===3);
-    clearTimer();media=rows;phase="mix-choice";
+    need(Array.isArray(rows)&&rows.length===4&&rows.every(validMedia)&&new Set(rows.map(m=>m.representation_id)).size===4);
+    clearTimer();originals=rows;phase="mix-choice";
     $("videoFiles").replaceChildren();$("audioFiles").replaceChildren();
-    rows.forEach((m,i)=>{const li=document.createElement("li");li.textContent=(i<2?"Cámara "+(i+1):"Máster PCM sintético")+" · "+m.size_bytes+" bytes";$(i<2?"videoFiles":"audioFiles").append(li);});
-    text("status","Fuentes consentidas. El MIX de dos pistas no está conectado; elige el máster sintético existente.");
+    rows.forEach((m,i)=>{const li=document.createElement("li");li.textContent=(i<2?"Cámara "+(i+1):"Pista PCM "+(i-1))+" · "+m.size_bytes+" bytes";$(i<2?"videoFiles":"audioFiles").append(li);});
+    controls=rows.slice(2).map((m,i)=>MixLevels.prepare({representation_id:m.representation_id,offset_samples:0,
+          role:i===0?"bass":"keys",auto_gain_db:0,fader_db:0,mute:false}));
+    drawMix();text("status","Fuentes consentidas. Configura la mezcla de dos pistas; el máster será derivado y autorizado por Core.");
+}
+function mixCorrelation(r){return {scope,mix_revision_id:r.id,mix_plan_sha256:r.mix_plan_sha256};}
+function sameMix(b,c){return c&&fields(b,["scope","mix_revision_id","mix_plan_sha256"])&&sameScope(b.scope)&&
+    b.mix_revision_id===c.mix_revision_id&&b.mix_plan_sha256===c.mix_plan_sha256;}
+async function getMix(id){
+    const r=await api("/api/companion/get-mix-recipe",{project_id:project.id,mix_revision_id:id,consent:true});
+    need(validMix(r)&&r.id===id);return r;
 }
 $("useMix").addEventListener("click",()=>operation(async()=>{
-    need(phase==="mix-choice"&&media);await checkSession();phase="song-choice";
+    need(phase==="mix-choice"&&originals&&!previewIdentity&&!workAuthorized);
+    const parent=mixRevision;
+    const tracks=controls.map(c=>({representation_id:c.representation_id,offset_samples:c.offset_samples,
+      role:c.role,fader_db:MixLevels.offset(c),mute:c.mute}));
+    const r=await api("/api/companion/save-mix-recipe",{project_id:project.id,expected_revision:parent?parent.id:null,
+         device_id:scope.device,song_start_sample:0,sample_count:FIXTURE_FRAMES*1600,tracks,consent:true});
+    need(validMix(r)&&r.binding===null&&r.parent_id===(parent?parent.id:null)&&r.revision===(parent?parent.revision+1:1));
+    for(const t of tracks){
+        const x=r.plan.tracks.find(v=>v.representation_id===t.representation_id),source=originals.find(v=>v.representation_id===t.representation_id);
+        need(x&&source&&Object.keys(t).every(k=>x[k]===t[k])&&x.sha256===source.sha256&&x.size_bytes===source.size_bytes);
+    }
+    const exact=await getMix(r.id);need(canonical(exact)===canonical(r));
+    mixRevision=exact;masterBinding=null;closedPreview=null;pendingMix=mixCorrelation(exact);mixUntil=performance.now()+EXPORT_BUDGET;
+    waitFor("mix-preparing",EXPORT_BUDGET);send("prepare-mix",pendingMix);
+    text("mixStatusText","Mezcla "+r.revision+" guardada y reabierta. Esperando consentimiento y capacidad local.");
+}));
+function mixFresh(){guard();need(pendingMix&&performance.now()<mixUntil);}
+async function mixMutation(path,body){
+    await checkSession();mixFresh();const value=await raw(path,body);
+    mixFresh();await checkSession();mixFresh();return value;
+}
+async function mixReady(body){
+    need(phase==="mix-preparing"&&sameMix(body,pendingMix));mixFresh();
+    const exact=await getMix(mixRevision.id);mixFresh();need(canonical(exact)===canonical(mixRevision)&&exact.binding===null);
+    phase="mix-assigning";render();requestId="h42-"+crypto.randomUUID();
+    workAuthorized=true;terminalReported=false;
+    const job=await mixMutation("/api/companion/create-mix-job",{project_id:project.id,key:requestId,mix_revision_id:mixRevision.id,consent:true});
+    need(fields(job,["id","project_id","state","generation","result","attempt_id","task_id"])&&
+      uuid(job.id)&&job.project_id===project.id&&job.state==="queued"&&job.generation===0&&job.result===null&&job.attempt_id===null&&uuid(job.task_id));
+    jobId=job.id;
+    ref=await mixMutation("/api/companion/claim",{job_id:job.id,consent:true});
+    need(fields(ref,REF)&&ref.job_id===job.id&&ref.task_id===job.task_id&&uuid(ref.id)&&ref.generation===1);
+    const assigned=await mixMutation("/api/companion/assign",{device_id:scope.device,ref,request_id:requestId,consent:true});
+    need(fields(assigned,["assigned"])&&assigned.assigned===true);mixFresh();
+    const choice=pendingMix;pendingMix=null;mixUntil=0;
+    waitFor("mix-running",300000);
+    send("mix-assignment",{...choice,ref,request_id:requestId});
+    text("mixStatusText","Mixer ejecuta localmente la revisión "+mixRevision.revision+". No repetir si se pierde la respuesta.");
+}
+async function mixResult(body){
+    need(phase==="mix-running"&&fields(body,["scope","ref","status","receipt_sha256","binding"])&&sameScope(body.scope)&&
+         same(body.ref,ref,REF)&&body.status==="succeeded"&&hex(body.receipt_sha256)&&validBinding(body.binding,mixRevision));
+    // Receipt is reported by Companion; owner independently reopens exact Core binding.
+    const exact=await getMix(mixRevision.id);
+    need(canonical({...exact,binding:null})===canonical(mixRevision)&&validBinding(exact.binding,exact)&&
+         canonical(exact.binding)===canonical(body.binding));
+    clearTimer();mixRevision=exact;masterBinding=exact.binding;
+    media=[...originals.slice(0,2),{kind:"audio",revision:1,representation_id:masterBinding.representation_id,
+          sha256:masterBinding.sha256,size_bytes:masterBinding.size_bytes}];
+    workAuthorized=false;terminalReported=false;ref=null;requestId=null;jobId=null;closedPreview=null;
+    phase="song-choice";text("mixStatusText","Máster real de mezcla "+mixRevision.revision+" autorizado y reabierto desde Core.");
+    text("status","El máster derivado exacto se utilizará en la previa y en la exportación.");
+}
+$("changeMix").addEventListener("click",()=>operation(async()=>{
+    need(phase==="editing"&&!previewIdentity&&mixRevision&&!workAuthorized);
+    await checkSession();closedPreview=null;phase="mix-choice";drawMix();
+    text("mixStatusText","Cambia los controles y crea una nueva revisión explícita. Se conserva la receta anterior.");
 }));
 $("continueCameras").addEventListener("click",()=>operation(async()=>{
     need(phase==="song-choice"&&media);phase="editing";
     const latest=await api("/api/projects/"+project.id+"/recipe");
-    if(latest!==null){useRecipe(latest);editNotice("Revisión recuperada de Core.");}
+    if(latest!==null){
+        if(saved&&canonical(latest)===canonical(saved)&&saved.master_representation_id!==masterBinding.representation_id){
+            need(validShots(draft));dirty=true;loaded=false;draw();
+            editNotice("Conserva los cortes. Guarda una nueva revisión vinculada al nuevo máster.");
+        }else{useRecipe(latest);editNotice("Revisión recuperada de Core.");}
+    }
     else{
         // Banco sintético de 6s, fuentes alineadas al mismo t0 acreditado.
         // No inferir esta correspondencia para originales reales.
@@ -339,8 +441,7 @@ $("save").addEventListener("click",()=>{
 });
 $("reopen").addEventListener("click",()=>operation(async()=>{
     need(phase==="editing"&&saved);
-    const latest=await api("/api/projects/"+project.id+"/recipe");need(validRecipe(latest));
-    const exact=await api("/api/recipes/"+latest.id);need(canonical(exact)===canonical(latest));
+    const exact=await api("/api/recipes/"+saved.id);need(validRecipe(exact)&&canonical(exact)===canonical(saved));
     useRecipe(exact);editNotice("Revisión "+saved.revision+" reabierta desde Core.");
 }));
 async function snapshotFor(recipe){
@@ -356,6 +457,8 @@ async function snapshotFor(recipe){
 }
 async function exactSaved(){
     need(saved&&loaded&&!dirty&&validRecipe(saved)&&canonical(draft)===canonical(saved.shots));
+    const reopenedMix=await getMix(mixRevision.id);
+    need(canonical(reopenedMix)===canonical(mixRevision)&&canonical(reopenedMix.binding)===canonical(masterBinding));
     const latest=await api("/api/projects/"+project.id+"/recipe");need(validRecipe(latest)&&canonical(latest)===canonical(saved));
     const recipe=await api("/api/recipes/"+saved.id);need(validRecipe(recipe)&&canonical(recipe)===canonical(saved));
     return {recipe,...await snapshotFor(recipe)};
@@ -365,7 +468,7 @@ function sameCorrelation(b,c){return c&&fields(b,["scope","recipe_revision_id","
     b.recipe_revision_id===c.recipe_revision_id&&b.snapshot_sha256===c.snapshot_sha256;}
 $("preview").addEventListener("click",()=>operation(async()=>{
     need(phase==="editing");
-    const r=await exactSaved();previewIdentity=correlation(r);
+    const r=await exactSaved();closedPreview=null;previewIdentity=correlation(r);
     waitFor("preview-requested",20000);
     send("preview-request",{...previewIdentity,snapshot:r.snapshot});
     text("preview-status","Previa local solicitada. Aún no se ha acreditado reproducción.");
@@ -381,13 +484,14 @@ $("preview-stop").addEventListener("click",()=>operation(async()=>{
 }));
 async function previewStopped(body){
     need(phase==="preview-stopping"&&sameCorrelation(body,previewIdentity));
-    clearTimer();await checkSession();previewIdentity=null;phase="editing";
+    clearTimer();await checkSession();closedPreview=previewIdentity;previewIdentity=null;phase="editing";
     text("preview-status","Previa detenida; puedes editar.");
 }
 function exportFresh(){guard();need(pendingExport&&performance.now()<exportUntil);}
 $("renderFrames").addEventListener("click",()=>operation(async()=>{
     need(phase==="editing"&&!previewIdentity);
-    const r=await exactSaved();pendingExport=correlation(r);exportUntil=performance.now()+EXPORT_BUDGET;
+    const r=await exactSaved();pendingExport=correlation(r);
+    need(sameCorrelation(closedPreview,pendingExport));exportUntil=performance.now()+EXPORT_BUDGET;
     waitFor("export-preparing",EXPORT_BUDGET);
     send("prepare-export",pendingExport);
     text("status","Comprobando capacidad de ejecución por fotograma. Todavía no hay trabajo.");
@@ -477,7 +581,7 @@ window.addEventListener("message",event=>{
         return;
     }
     if(busy){halt();return;}
-    const handlers={"probe-ok":inviteAfterProbe,csr:approve,active:activated,media:receiveMedia,"preview-ready":previewReady,"preview-stopped":previewStopped,"export-ready":exportReady,result:finished};
+    const handlers={"probe-ok":inviteAfterProbe,csr:approve,active:activated,media:receiveMedia,"mix-ready":mixReady,"mix-result":mixResult,"preview-ready":previewReady,"preview-stopped":previewStopped,"export-ready":exportReady,result:finished};
     if(!Object.prototype.hasOwnProperty.call(handlers,m.type)){halt();return;}
     void operation(()=>handlers[m.type](m.body));
 });
