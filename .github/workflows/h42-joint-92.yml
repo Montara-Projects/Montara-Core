@@ -86,7 +86,7 @@ jobs:
           # Always attest cleanup, including an early STOP; preserve the
           # original gate exit status. Forced drain is not a clean teardown.
           cleanup(){
-            local pids p listed forced=0
+            local pids p listed name attempt forced=0
             if ! pids=$(sudo -n ip netns pids "$ns" 2>/dev/null); then
               echo H42_NAMESPACE_TEARDOWN=FAIL reason=pids_unavailable
               return 1
@@ -122,10 +122,12 @@ jobs:
               echo H42_NAMESPACE_TEARDOWN=FAIL reason=absence_unverified
               return 1
             fi
-            if printf '%s\n' "$listed" | awk -v ns="$ns" '$1==ns{found=1} END{exit !found}'; then
-              echo H42_NAMESPACE_TEARDOWN=FAIL reason=namespace_still_present
-              return 1
-            fi
+            while read -r name _; do
+              if [ "$name" = "$ns" ]; then
+                echo H42_NAMESPACE_TEARDOWN=FAIL reason=namespace_still_present
+                return 1
+              fi
+            done <<< "$listed"
             echo H42_NAMESPACE_REMOVED=PASS
             if [ "$forced" = 1 ]; then
               echo H42_NAMESPACE_TEARDOWN=FAIL reason=forced_drain
