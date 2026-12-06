@@ -2,6 +2,7 @@
 import os,sys,json,hashlib,time,ssl,sqlite3,socket,subprocess,secrets,shutil,threading,traceback,wave
 from pathlib import Path
 from contextlib import ExitStack,closing
+from collections import deque
 from http.server import BaseHTTPRequestHandler
 from urllib.parse import urlsplit
 from fractions import Fraction
@@ -14,7 +15,7 @@ os.umask(0o077)
 sys.path[:0]=[str(source/p) for p in ("experiments/companion_h4_2","experiments/av_h4_2","experiments/companion_h3_3","experiments/companion_h3_2","experiments/remote_h39_pilot","experiments/remote_h39_credentials","tests")]
 import numpy as np
 import soundfile as sf
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import sync_playwright, Error as PlaywrightError
 from montara_core.bootstrap.core import build_core
 from montara_core.bootstrap.config import Config
 from montara_core.bootstrap.channel import create_remote_channel_server,RemoteLimits
@@ -105,16 +106,145 @@ def verify_mp4(p,master,expected_codes):
     assert tone(dec,181)>20*max(tone(dec,443),tone(dec,543)),"camera audio contamination"
     return dict(frames=N,pts_exact=N,cut_codes=measured,aac_timeline_samples=N*1600,decoded_samples=len(dec),correlation=corr,mp4_sha256=file_sha(p),mp4_bytes=p.stat().st_size)
 
-def wait(page,expression,timeout=20000):
+# QA diagnostics only. Never print raw Playwright errors, URLs, payloads, page
+# text, cookies, invitation material, console logs, traces or screenshots.
+PHASES=frozenset(("idle info ready armed preparing csr confirming active registering media running result delivered stop opening handshake probing consent waiting linked choose mix-choice mix-preparing mix-assigning mix-running song-choice editing preview-requested preview-active preview-stopping export-preparing assigning complete revoking revoked").split())
+LOCAL_CODES=frozenset(("HANDOFF_TIMEOUT WINDOW_CLOSED PROBE_WINDOW PROBE_EXPIRED PROBE_STATE PROBE_LOCK PROFILE_EXISTS INVITE_WINDOW INVITE_INVALID SCOPE_MISMATCH BEGIN_LOCK PROFILE_CREATE PROFILE_PREPARE RPC_PROTOCOL RPC_NETWORK RPC_HTTP RPC_MAC RPC_RESPONSE LOCAL_STATE OWNER_STOP POPUP_UNAVAILABLE UNEXPECTED").split())
+OWNER_CODES=frozenset(("SESSION_PRE_PROBE PROBE_SEND PROBE_TIMEOUT PROBE_INVALID PROBE_EXPIRED SESSION_PRE_INVITE INVITE_HTTP_CONTEXT SESSION_POST_INVITE INVITE_RESPONSE INVITE_SEND CSR_TIMEOUT PEER_CLOSED LOCAL_STOP LOCAL_STOP_UNKNOWN UNEXPECTED").split())
+SAFE_CODES=LOCAL_CODES|OWNER_CODES|{f"LOCAL_{p.upper()}_{c}" for p in PHASES for c in LOCAL_CODES}
+def classify_browser_error(error):
+    # Return fixed labels only, never the source text (which can contain URLs).
+    msg=str(error).lower()
+    for needle,code in (
+        ("execution context was destroyed","NAVIGATION_CONTEXT_DESTROYED"),
+        ("cannot find context with specified id","NAVIGATION_CONTEXT_MISSING"),
+        ("target page, context or browser has been closed","TARGET_CLOSED"),
+        ("target closed","TARGET_CLOSED"),
+        ("frame was detached","FRAME_DETACHED"),
+        ("phase is not defined","PHASE_UNDEFINED"),
+        ("busy is not defined","BUSY_UNDEFINED"),
+        ("cannot access 'phase' before initialization","PHASE_TDZ"),
+        ("referenceerror","JS_REFERENCE_ERROR"),
+        ("syntaxerror","JS_SYNTAX_ERROR"),
+        ("typeerror","JS_TYPE_ERROR"),
+        ("securityerror","JS_SECURITY_ERROR"),
+        ("err_cert_","TLS_CERT_ERROR"),
+        ("err_connection_refused","CONNECTION_REFUSED"),
+        ("err_aborted","NAVIGATION_ABORTED"),
+        ("err_blocked","RESOURCE_BLOCKED"),
+        ("timeout","TIMEOUT"),
+    ):
+        if needle in msg:return code
+    return "OTHER_ERROR"
+class BrowserGateStop(RuntimeError):
+    """Fixed diagnostic category, no product mutation or recovery attempt."""
+    def __init__(self,code):
+        super().__init__(code);self.code=code
+def safe_stop_code(text):
+    # Existing owner/local STOP UI has fixed code grammar. No free text escapes.
+    if not isinstance(text,str):return None
+    if text.startswith("STOP ("):
+        parts=text[6:].split(").",1)[0].split(" / ")
+        if len(parts)==2 and parts[0] in PHASES and parts[1] in LOCAL_CODES:
+            return f"LOCAL_{parts[0].upper()}_{parts[1]}"
+    elif text.startswith("STOP "):
+        code=text[5:].split(".",1)[0]
+        if code in SAFE_CODES:return code
+    return None
+
+class BrowserDiagnostics:
+    """Bounded, passive diagnostics; snapshot before closing context/services."""
+    def __init__(self,context,local,local_base):
+        self.context=context;self.local=local;self.local_base=local_base
+        self.owner=None;self.events=deque(maxlen=32)
+    def route(self,url):
+        try:
+            u=urlsplit(url)
+            origin=u.scheme+"://"+u.netloc
+            if url=="about:blank":return "blank"
+            if origin==self.local_base:
+                return {"/":"local_document","/rpc":"local_rpc"}.get(u.path,"local_other")
+            if origin==ORIGIN:
+                return {"/h42/":"owner_document","/h42/owner.js":"owner_js",
+                    "/h42/frame-editor.js":"frame_editor_js","/h42/mix-levels.js":"mix_levels_js",
+                    "/h42/montara.css":"owner_css","/api/me":"api_me",
+                    "/api/projects":"api_projects","/auth/login":"auth_login",
+                    "/auth/callback":"auth_callback"}.get(u.path,"owner_other")
+            return "other"
+        except (ValueError,TypeError):return "invalid"
+    def event(self,*items):self.events.append(items)
+    def attach(self,page,role):
+        page.on("pageerror",lambda e:self.event(role,"pageerror",classify_browser_error(e)))
+        page.on("framenavigated",lambda f:self.event(role,"navigation",self.route(f.url)) if f==page.main_frame else None)
+        page.on("close",lambda *_:self.event(role,"closed"))
+        page.on("crash",lambda *_:self.event(role,"crash"))
+    def popup(self,page):
+        # Record the actual child of local, not an arbitrary context page.
+        if self.owner is None:self.owner=page;self.attach(page,"owner")
+        else:self.event("owner","unexpected_extra_popup")
+    def response(self,res):
+        route=self.route(res.url)
+        if route not in ("other","invalid"):self.event("http",route,int(res.status))
+    def request_failed(self,req):
+        self.event("request_failed",self.route(req.url),classify_browser_error(req.failure or ""))
+    def __enter__(self):
+        self.attach(self.local,"local")
+        self.local.on("popup",self.popup)
+        self.context.on("response",self.response)
+        self.context.on("requestfailed",self.request_failed)
+        return self
+    def snapshot(self,page):
+        if page is None:return {"page":"not_created"}
+        if page.is_closed():return {"page":"closed"}
+        route=self.route(page.url)
+        result={"page":route}
+        # Never inspect a document outside the two exact expected pages.
+        if route not in ("local_document","owner_document"):return result
+        try:
+            data=page.evaluate("""() => ({
+                ready:document.readyState,
+                phase:typeof phase==="undefined"?null:phase,
+                busy:typeof busy==="undefined"?null:busy,
+                opener:!!window.opener,
+                status:document.getElementById("status")?.textContent||""
+            })""")
+            result.update(ready=data["ready"] if data["ready"] in ("loading","interactive","complete") else "unknown",
+                phase=data["phase"] if isinstance(data["phase"],str) and data["phase"] in PHASES else "unavailable",
+                busy=data["busy"] if type(data["busy"]) is bool else None,
+                opener=data["opener"] is True,stop_code=safe_stop_code(data["status"]))
+        except PlaywrightError as error:
+            result["probe_error"]=classify_browser_error(error)
+        return result
+    def __exit__(self,kind,error,tb):
+        if kind is not None:
+            # Do not let a diagnostic failure mask the original exception.
+            try:
+                record={"stage":stage,"error":classify_browser_error(error),
+                    "gate_code":error.code if isinstance(error,BrowserGateStop) else None,
+                    "local":self.snapshot(self.local),"owner":self.snapshot(self.owner),
+                    "events":list(self.events)}
+                mark("H42_BROWSER_DIAGNOSTIC="+json.dumps(record,sort_keys=True))
+            except Exception:
+                mark("H42_BROWSER_DIAGNOSTIC=UNAVAILABLE")
+        return False
+
+def wait(page,expression,timeout=20000,*,expected_url=None):
     until=time.monotonic()+timeout/1000
+    # Guard lexical globals during initial script loading. Never retry a
+    # Playwright transport/evaluation error or reissue a click/RPC.
+    predicate='() => { if(typeof phase==="undefined"||typeof busy==="undefined")return "boot"; if(phase==="stop")return "stop"; return ('+expression+')?"ready":"wait"; }'
     while time.monotonic()<until:
-        if page.evaluate(expression):return
-        if page.evaluate('typeof phase!=="undefined"&&phase==="stop"'):
-            raise RuntimeError("owner/local STOP")
-        time.sleep(.05)
-    raise RuntimeError("browser condition timeout")
+        if page.is_closed():raise BrowserGateStop("PAGE_CLOSED")
+        if expected_url is not None and page.url!=expected_url:
+            raise BrowserGateStop("UNEXPECTED_DOCUMENT")
+        state=page.evaluate(predicate)
+        if state=="ready":return
+        if state=="stop":raise BrowserGateStop("PRODUCT_STOP")
+        if state not in ("boot","wait"):raise BrowserGateStop("INVALID_WAIT_RESULT")
+        page.wait_for_timeout(min(50,max(1,int((until-time.monotonic())*1000))))
+    raise BrowserGateStop("BROWSER_GLOBALS_UNAVAILABLE" if state=="boot" else "BROWSER_CONDITION_TIMEOUT")
 def owner_phase(page,value,timeout=20000):
-    wait(page,"phase==="+json.dumps(value)+"&&!busy",timeout)
+    wait(page,"phase==="+json.dumps(value)+"&&!busy",timeout,expected_url=ORIGIN+"/h42/")
 def click(page,selector,timeout=20000):page.locator(selector).click(timeout=timeout)
 def value(page,name):return page.evaluate("JSON.parse(JSON.stringify("+name+"))")
 def source_origin(page,index,start,cam=None):
@@ -248,13 +378,25 @@ def main():
                 else:d.dismiss()
             local.on("dialog",dialog)
             local_base="http://127.0.0.1:"+str(loop.server_port)
+            diagnostics=stack.enter_context(BrowserDiagnostics(context,local,local_base))
             enter("pair_and_consent")
             local.goto(local_base+"/#"+key.hex()+"-"+channel,timeout=20000)
             wait(local,'phase==="info"')
-            with context.expect_page(timeout=20000) as ev:click(local,"#open")
+            assert local.url==local_base+"/","local fragment not retired"
+            mark("H42_LOCAL_DOCUMENT_READY=PASS")
+            # One click; capture the popup from the actual local opener.
+            with local.expect_popup(timeout=20000) as ev:click(local,"#open")
             owner=ev.value
-            owner.wait_for_load_state('domcontentloaded',timeout=20000)
+            if diagnostics.owner is not owner or owner.opener() is not local:
+                raise BrowserGateStop("OWNER_POPUP_MISMATCH")
+            # DOMContentLoaded alone may describe about:blank. Require the exact
+            # committed HTTPS document before reading the owner's lexical phase.
+            owner.wait_for_url(ORIGIN+"/h42/",wait_until="domcontentloaded",timeout=20000)
+            if owner.url!=ORIGIN+"/h42/" or not owner.evaluate("!!window.opener&&!window.opener.closed"):
+                raise BrowserGateStop("OWNER_DOCUMENT_OR_OPENER_MISMATCH")
+            mark("H42_OWNER_DOCUMENT_AND_OPENER=PASS")
             owner_phase(owner,"choose")
+            mark("H42_OWNER_PREFLIGHT_CHOOSE=PASS")
             click(owner,"#choose-project");owner_phase(owner,"ready")
             click(owner,"#link");owner_phase(owner,"active",30000)
             assert p.scope["owner"]==me["account_id"] and p.scope["environment"]=="h42-lab"
@@ -361,7 +503,8 @@ def main():
 if __name__=="__main__":
     try:main()
     except BaseException as e:
-        print("H42_GATE_STOP phase="+stage+" error="+type(e).__name__,flush=True)
+        category=e.code if isinstance(e,BrowserGateStop) else classify_browser_error(e) if isinstance(e,PlaywrightError) else "NON_BROWSER_ERROR"
+        print("H42_GATE_STOP phase="+stage+" error="+type(e).__name__+" category="+category,flush=True)
         for f in traceback.extract_tb(e.__traceback__):
             print("TRACE="+Path(f.filename).name+":"+str(f.lineno)+":"+f.name,flush=True)
         raise SystemExit(1) from None
