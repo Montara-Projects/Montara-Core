@@ -30,7 +30,7 @@ class CoreServices:
     pairing: PairingService | None = None
 
 
-def build_core(config: Config, *, enable_companion=False, enable_channel=False, pairing_environment=None, enable_lifecycle=False, certificate_issuer=None, reopen_identity=None, enable_frame_recipes=False) -> CoreServices:
+def build_core(config: Config, *, enable_companion=False, enable_channel=False, pairing_environment=None, enable_lifecycle=False, certificate_issuer=None, reopen_identity=None, enable_frame_recipes=False, enable_mix=False) -> CoreServices:
     pairing_scope = None
     if pairing_environment is not None:
         if not (enable_companion and enable_channel and config.oidc is not None) or config.pilot is not None:
@@ -80,11 +80,11 @@ def build_core(config: Config, *, enable_companion=False, enable_channel=False, 
         from montara_core.adapters.local_fixture import LocalFixtureBank
         fixture_bank = LocalFixtureBank(config.pilot.fixture_bank_root, config.media_root)
     store = SQLiteCoreStore(config.sqlite_path, local=local, artifact_root=config.artifact_root,
-                            pilot=config.pilot, fixture_bank=fixture_bank, enable_companion=enable_companion, enable_channel=enable_channel, pairing_scope=pairing_scope, enable_lifecycle=enable_lifecycle, enable_invitations=certificate_issuer is not None, reopen_identity=reopen_identity, enable_frame_recipes=enable_frame_recipes)
+                            pilot=config.pilot, fixture_bank=fixture_bank, enable_companion=enable_companion, enable_channel=enable_channel, pairing_scope=pairing_scope, enable_lifecycle=enable_lifecycle, enable_invitations=certificate_issuer is not None, reopen_identity=reopen_identity, enable_frame_recipes=enable_frame_recipes, enable_mix=enable_mix)
     media = MediaService(store)
     pairing = PairingService(store,*pairing_scope,lifecycle=enable_lifecycle,certificate_issuer=certificate_issuer) if pairing_scope is not None else None
     return CoreServices(ProjectService(store), JobService(store), media,
                         PublicationService(store, media), store,
                         CompanionService(store) if enable_companion else None,
-                        ChannelService(store,pairing=pairing,lifecycle=enable_lifecycle,frame_recipes=enable_frame_recipes) if enable_channel else None,
+                        ChannelService(store,pairing=pairing,lifecycle=enable_lifecycle,frame_recipes=enable_frame_recipes,mix_enabled=enable_mix) if enable_channel else None,
                         pairing)

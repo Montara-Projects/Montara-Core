@@ -176,6 +176,8 @@ class SQLiteMediaStore(SQLiteDatabase):
         return recipe
 
     def _require_nominal_location(self,db, representation, kind):
+        if getattr(self,"_mix_enabled",False) and kind=="audio" and self._derived_record(db,representation=representation) is not None:
+            return
         if self._lifecycle_enabled and db.execute("SELECT 1 FROM lifecycle_originals WHERE representation_id=?",(representation,)).fetchone():
             return
         locations = db.execute(
@@ -185,7 +187,7 @@ class SQLiteMediaStore(SQLiteDatabase):
             raise InvalidValue("H2 requires MP4/MOV camera and WAV master locations")
 
     @staticmethod
-    def _validated_recipe_locations(db, recipe, *, companion=False, lifecycle=False):
+    def _validated_recipe_locations(db, recipe, *, companion=False, lifecycle=False, mix=False):
         """Validate stored snapshot without changing it or selecting newer revisions."""
         validate_recipe(recipe.master_representation_id, recipe.shots, recipe.profile)
         expected = {s.representation_id: "video" for s in recipe.shots}
@@ -208,6 +210,12 @@ class SQLiteMediaStore(SQLiteDatabase):
                 if not companion or expected.get(rep)!=kind:
                     raise InvalidValue("device original requires companion execution")
                 declared.add(rep)
+        if mix:
+            derived=db.execute("SELECT 1 FROM mix_tasks WHERE representation_id=?",(recipe.master_representation_id,)).fetchone()
+            if derived:
+                if not companion or shot_schema(recipe.shots)!=2:
+                    raise InvalidValue("derived master requires frame companion")
+                declared.add(recipe.master_representation_id)
         if ({row[0] for row in rows}|declared != set(expected)
                 or any(expected.get(row[0]) != row[4] for row in rows)):
             raise StorageError("missing authorized recipe inputs")
@@ -235,6 +243,11 @@ class SQLiteMediaStore(SQLiteDatabase):
                 raise TransitionError("explicit frame revision cannot be downgraded")
             if self._pilot is not None and latest and latest[1] >= MAX_RECIPES:
                 raise TransitionError("pilot recipe revision limit reached")
+            if getattr(self,"_mix_enabled",False):
+                if schema==2:
+                    self._validate_mix_master(db,actor,project,master,shots,current=True)
+                elif self._derived_record(db,representation=master) is not None:
+                    raise InvalidValue("derived master requires frame recipe")
             inputs = {master: "audio"}
             for shot in shots:
                 if shot.representation_id == master:

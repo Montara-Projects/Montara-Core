@@ -5,6 +5,7 @@ from montara_core.domain.channel import (CAPABILITIES, ChannelDenied, MAX_CREDEN
     fingerprint, validate_binding, negotiate, LIFECYCLE)
 from montara_core.domain.companion import CAPABILITY, PROTOCOL, FRAME_CAPABILITY
 from montara_core.domain.jobs import AttemptRef, validate_key
+from montara_core.domain.mix import MIX_CAPABILITY
 from montara_core.domain.projects import validate_id, InvalidValue
 
 FIELDS = {
@@ -18,11 +19,12 @@ FIELDS = {
 
 
 class ChannelService:
-    def __init__(self,store,*,pairing=None,lifecycle=False,frame_recipes=False):
+    def __init__(self,store,*,pairing=None,lifecycle=False,frame_recipes=False,mix_enabled=False):
         self._store=store
         self._pairing=pairing
         self._lifecycle=lifecycle
         self._frame_recipes=frame_recipes is True
+        self._mix_enabled=mix_enabled is True
 
     @property
     def lifecycle_enabled(self):
@@ -67,6 +69,9 @@ class ChannelService:
             "status":{"protocol","capabilities","ref"},
             "register-original":{"protocol","capabilities","selection_id","kind","role","sha256","size_bytes","consent"},
         }
+        if self._mix_enabled:
+            extensions.update({"read-mix-binding":{"protocol","capabilities","mix_revision_id"},
+                               "read-preview":{"protocol","capabilities","recipe_revision_id"}})
         fields=FIELDS.get(operation)
         if self._lifecycle and operation in extensions:
             fields=extensions[operation]
@@ -76,10 +81,10 @@ class ChannelService:
         if set(body)!=fields|{"nonce"}|({"issued_at"} if timed else set()):
             raise InvalidValue("invalid request schema")
         if operation=="hello":
-            caps=negotiate(body["protocol_min"],body["protocol_max"],body["capabilities"],lifecycle=self._lifecycle,frame_recipes=self._frame_recipes)
+            caps=negotiate(body["protocol_min"],body["protocol_max"],body["capabilities"],lifecycle=self._lifecycle,frame_recipes=self._frame_recipes,mix_enabled=self._mix_enabled)
         else:
-            caps=negotiate(body["protocol"],body["protocol"],body["capabilities"],lifecycle=self._lifecycle,frame_recipes=self._frame_recipes)
-        if FRAME_CAPABILITY in caps and not timed:
+            caps=negotiate(body["protocol"],body["protocol"],body["capabilities"],lifecycle=self._lifecycle,frame_recipes=self._frame_recipes,mix_enabled=self._mix_enabled)
+        if ({FRAME_CAPABILITY,MIX_CAPABILITY}.intersection(caps)) and not timed:
             raise ChannelDenied("frame capability requires timed lifecycle request")
         if (timed and LIFECYCLE not in caps) or (operation in extensions and (not timed or LIFECYCLE not in caps)):
             raise ChannelDenied("lifecycle capability required")
@@ -93,6 +98,12 @@ class ChannelService:
                 self._store.note_frame_hello(peer)
             return {"protocol":PROTOCOL,"capabilities":caps,"scope":peer.scope()}
         if operation in extensions:
+            if operation in ("read-mix-binding","read-preview"):
+                if MIX_CAPABILITY not in caps:
+                    raise ChannelDenied("MIX capability missing")
+                if operation=="read-mix-binding":
+                    return self._store.read_mix_binding(peer,body["mix_revision_id"])
+                return self._store.read_preview(peer,body["recipe_revision_id"])
             if operation=="register-original":
                 if not {"relink.sha256.v1",LIFECYCLE}.issubset(caps):
                     raise ChannelDenied("capability missing")

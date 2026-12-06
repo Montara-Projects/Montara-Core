@@ -66,6 +66,8 @@ class PairingService:
                 validate_id(body["rotate_device_id"])
             return self._store.approve_pairing(actor,context,secret_hash(body["code"]),
                 fingerprint(body["fingerprint"]),body["project_id"],body["rotate_device_id"])
+        if self._lifecycle and operation in ("save-mix-recipe","get-mix-recipe","create-mix-job"):
+            return self._store.mix_owner_request(actor,operation,body)
         if self._lifecycle and operation in ("save-recipe","save-frame-recipe","create-job","claim"):
             return self._store.lifecycle_owner_request(actor,operation,body)
         if operation=="revoke" and set(body)=={"device_id","consent"}:
