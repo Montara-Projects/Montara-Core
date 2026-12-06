@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="es">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Montara · Vinculación y montaje</title>
+<h1>Montara · Companion</h1>
+<p>Vincula el Companion que acabas de abrir. Los originales y el resultado permanecerán en tu equipo.</p>
+<p><a href="/auth/login" target="_blank" rel="noopener noreferrer">Iniciar sesión Google (si es necesario)</a>
+<button id="session" disabled>Comprobar sesión</button></p>
+<p id="owner"></p>
+<p id="project"></p>
+<p><button id="choose-project" disabled>Usar proyecto de prueba H4.1</button></p>
+<p id="device"></p>
+<p id="status" role="status">Esperando al Companion local…</p>
+<button id="link" disabled>Vincular este Companion al proyecto</button>
+<button id="mount" disabled>Preparar fuentes sintéticas locales</button>
+<section id="editor" hidden>
+<h2>Receta editable · prueba compatible H4.1</h2>
+<p>Intervalos de fuente [inicio, fin) en milisegundos, múltiplos de 100. La salida concatena los planos en orden, velocidad 1, máster continuo desde cero. El banco de prueba dura 6 s. No es todavía la semántica final de Editor.</p>
+<p id="revision"></p>
+<div id="shots"></div>
+<button id="add-shot" disabled>Añadir plano</button>
+<button id="remove-shot" disabled>Quitar último plano</button>
+<button id="save" disabled>Guardar revisión</button>
+<button id="reopen" disabled>Reabrir revisión guardada</button>
+<button id="export" disabled>Exportar revisión reabierta</button>
+<p id="edit-status" role="status"></p>
+</section>
+<button id="revoke" disabled>Desvincular este Companion</button>
+<button id="stop" disabled>Detener y solicitar cancelación</button>
+<p id="result"></p>
+<p id="recovery" hidden></p>
+<p>Si algo se interrumpe, conserva el estado. No vuelvas a vincular ni repitas el montaje sin conciliación.</p>
+<script src="/pairing-auto.js" defer></script>
+</html>
