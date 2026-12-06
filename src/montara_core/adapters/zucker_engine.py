@@ -24,7 +24,7 @@ if TYPE_CHECKING:
 
 from montara_core.domain.execution import (
     ENGINE_REVISION, ENGINE_VERSION, RENDERER_REVISION, STAGE_SEMANTICS,
-    stage_semantics as _stage_semantics, snapshot_digest, spec_document,
+    stage_semantics as _stage_semantics, snapshot_digest, spec_document, shot_schema,
 )
 
 class EngineExecutionError(RuntimeError):
@@ -216,27 +216,37 @@ def _plan(spec):
     cameras = {}
     segments = []
     elapsed = 0
+    schema = shot_schema(spec.shots)
     for shot in spec.shots:
         if (shot.representation_id not in inputs
                 or shot.representation_id == spec.master_representation_id):
             raise EngineExecutionError("Unknown camera representation")
-        a, b = shot.start_ms, shot.end_ms
-        if (type(a) is not int or type(b) is not int or a < 0 or b <= a
-                or a * 30 % 1000 or b * 30 % 1000):
-            raise EngineExecutionError("H2 requires frame-aligned positive intervals")
+        if schema == 2:
+            a, count, song = shot.source_start_frame, shot.frame_count, shot.song_start_frame
+            if (any(type(x) is not int for x in (a,count,song))
+                    or a < 0 or count <= 0 or song != elapsed or a+count > 86400*30):
+                raise EngineExecutionError("Invalid exact frame interval")
+            b, scale = a+count, 30
+        else:
+            a, b = shot.start_ms, shot.end_ms
+            if (type(a) is not int or type(b) is not int or a < 0 or b <= a
+                    or a * 30 % 1000 or b * 30 % 1000):
+                raise EngineExecutionError("H2 requires frame-aligned positive intervals")
+            scale = 1000
         key = cameras.setdefault(shot.representation_id, len(cameras))
-        segments.append({"source": key, "clip_start_sec": a / 1000,
-                         "duration_sec": (b - a) / 1000,
-                         "master_start_sec": elapsed / 1000,
+        segments.append({"source": key, "clip_start_sec": a / scale,
+                         "duration_sec": (b - a) / scale,
+                         "master_start_sec": elapsed / scale,
                          "playback_speed": 1})
         elapsed += b - a
     if (not segments or len(segments) > 1000 or len(cameras) > 200
-            or elapsed > 21_600_000 or any(s.end_ms > 86_400_000 for s in spec.shots)):
+            or (schema == 2 and elapsed > 21600*30)
+            or (schema == 1 and (elapsed > 21_600_000 or any(s.end_ms > 86_400_000 for s in spec.shots)))):
         raise EngineExecutionError("Recipe exceeds initial renderer limits")
     recipe = {"version": 1, "engine": ENGINE_REVISION, "platform": "youtube",
               "sources": [{"key": key} for key in cameras.values()],
               "segments": segments}
-    return inputs, cameras, recipe, elapsed
+    return inputs, cameras, recipe, (Fraction(elapsed*1000,30) if schema == 2 else elapsed)
 
 
 def _verify_staged_input(item):
@@ -293,7 +303,7 @@ def _check_master(path, duration_ms):
             remaining -= n
 
 
-def _check_camera(path, end_ms):
+def _check_camera(path, end_ms, *, exact_end_frame=None):
     """H2 flat CFR30: verify decoded PTS coverage, no 150ms allowance."""
     info = _probe(path, "-show_streams", "-show_format")
     videos = [s for s in info["streams"] if s["codec_type"] == "video"]
@@ -312,16 +322,17 @@ def _check_camera(path, end_ms):
                    for s in stream.get("side_data_list", []))
             or stream.get("tags", {}).get("rotate", "0") != "0"):
         raise EngineExecutionError("Unsupported H2 camera (flat H264 CFR30 required)")
-    required = end_ms * 30 // 1000
+    required = end_ms * 30 // 1000 if exact_end_frame is None else exact_end_frame
     timebase = Fraction(stream["time_base"])
-    if Fraction(stream["duration_ts"]) * timebase < Fraction(end_ms, 1000):
+    if Fraction(stream["duration_ts"]) * timebase < (Fraction(end_ms, 1000) if exact_end_frame is None else Fraction(required,30)):
         raise EngineExecutionError("Camera does not cover recipe interval")
     frames = _probe(path, "-select_streams", "v:0", "-show_frames",
                     "-show_entries", "frame=best_effort_timestamp")["frames"]
     if len(frames) < required:
         raise EngineExecutionError("Camera decoded frames do not cover recipe interval")
     previous = None
-    for index, frame in enumerate(frames[:required]):
+    pts = []
+    for index, frame in enumerate(frames[:required if exact_end_frame is None else required+1]):
         if index % 1024 == 0:
             _observe_stop()
         timestamp = Fraction(frame["best_effort_timestamp"]) * timebase
@@ -329,9 +340,15 @@ def _check_camera(path, end_ms):
                 or abs(timestamp - Fraction(index, 30)) > min(timebase / 2, Fraction(1, 120))):
             raise EngineExecutionError("Camera timeline is not contiguous CFR30")
         previous = timestamp
+        if exact_end_frame is not None:
+            pts.append(int(frame["best_effort_timestamp"]))
+    if exact_end_frame is not None:
+        if not pts or pts[0] != 0:
+            raise EngineExecutionError("Frame source requires normalized PTS0")
+        return pts,timebase
 
 
-def _verify_manifest(root, recipe, sources, master):
+def _verify_manifest(root, recipe, sources, master, *, frame_schema=False):
     """Treat inherited omissions/proxy fallback as a failed candidate."""
     project = root / "work" / "edit.zuckervid"
     report = json.loads((project / "artifacts" / "export_manifest.json").read_text())
@@ -348,11 +365,12 @@ def _verify_manifest(root, recipe, sources, master):
         if (got.get("placeholder") or got.get("source_path") != sources[str(wanted["source"])]
                 or got.get("clip_path") != sources[str(wanted["source"])]
                 or any(abs(float(got.get(key, -1)) - wanted[key]) > 1e-6
-                       for key in ("clip_start_sec", "duration_sec", "master_start_sec", "playback_speed"))):
+                       for key in ("clip_start_sec", "duration_sec", "master_start_sec", "playback_speed"))
+                or (frame_schema and got.get("frame_count") != round(wanted["duration_sec"]*30))):
             raise EngineExecutionError("Engine changed required shot")
     stats = report["performance"]["segments"]
     if (len(stats) != len(actual)
-            or any(s["rendered_from"] not in ("original", "stream_copy") or s["cached"] for s in stats)
+            or any(s["rendered_from"] not in (("original",) if frame_schema else ("original","stream_copy")) or s["cached"] for s in stats)
             or any("proxy fallback" in w.lower() for w in report.get("warnings", []))):
         raise EngineExecutionError("Engine used unapproved fallback or cache")
 
@@ -363,10 +381,11 @@ class ZuckerEngineAdapter:
     No bundled upstream code; no dependency on V1 runtime or Companion service.
     Paths and interpreter are trusted deployment configuration, not user inputs.
     """
-    def __init__(self, renderer_root: Path, engine_root: Path, *, timeout: int = 180):
+    def __init__(self, renderer_root: Path, engine_root: Path, *, timeout: int = 180, enable_frame_recipes: bool = False):
         self.renderer_root = renderer_root
         self.engine_root = engine_root
         self.timeout = timeout
+        self.enable_frame_recipes = enable_frame_recipes is True
         self._native_ready = None
 
     def _check_runtime_path_budget(self, tools):
@@ -453,6 +472,10 @@ class ZuckerEngineAdapter:
                 (sys.platform, tuple(_tool(name) for name in ('ffmpeg', 'ffprobe')))):
             raise EngineExecutionError('Native execution requires successful preflight on this instance')
         check_workspace_path_budget(spec.workspace)
+        schema = shot_schema(spec.shots)
+        frame_schema = schema == 2
+        if frame_schema and (not self.enable_frame_recipes or _stop_scope.get() is None):
+            raise EngineExecutionError("Frame adapter requires explicit opt-in and stop observer")
         inputs, cameras, recipe, duration_ms = _plan(spec)
         for item in inputs.values():
             check_windows_path_budget(item.path)
@@ -483,6 +506,9 @@ class ZuckerEngineAdapter:
         layout.mkdir(mode=0o700)
         for name in ("local_video.py", "video_recipe.py"):
             shutil.copyfile(self.renderer_root / "companion" / name, layout / name)
+        if frame_schema:
+            from montara_core.adapters.frame_export import derive_runner
+            (layout / "local_video.py").write_text(derive_runner(self.renderer_root),encoding="utf-8")
         if native:
             # The pinned local_video runner only uses sibling engine for import
             # lookup and sibling brand for paths in its private config. Inject
@@ -510,10 +536,30 @@ class ZuckerEngineAdapter:
         if master_input.path.suffix.lower() != ".wav":
             raise EngineExecutionError("H2 master must be PCM WAV")
         master = master_input.path
-        _check_master(master, duration_ms)
-        for representation, key in cameras.items():
-            required_end = max(s.end_ms for s in spec.shots if s.representation_id == representation)
-            _check_camera(Path(sources[str(key)]), required_end)
+        adaptation = {}
+        if frame_schema:
+            from montara_core.adapters.pcm_wav import pcm_master_info
+            from montara_core.adapters.frame_export import ADAPTATION, seek_from_verified_pts
+            info = pcm_master_info(master,observe=_observe_stop)
+            total_frames = sum(s.frame_count for s in spec.shots)
+            if info["frames"] < total_frames*1600:
+                raise EngineExecutionError("Master does not cover exact frame samples")
+            windows=[]
+            for representation,key in cameras.items():
+                shots=[s for s in spec.shots if s.representation_id == representation]
+                required_end=max(s.source_start_frame+s.frame_count for s in shots)
+                pts,tb=_check_camera(Path(sources[str(key)]),None,exact_end_frame=required_end)
+                for shot in shots:
+                    seek,span=seek_from_verified_pts(pts,tb,shot.source_start_frame,shot.frame_count)
+                    windows.append(dict(path=sources[str(key)],song=shot.song_start_frame,
+                        source=shot.source_start_frame,count=shot.frame_count,seek=seek,duration=span))
+            adaptation={"frame_adaptation":dict(id=ADAPTATION,engine_root=str(self.engine_root),
+                                                windows=windows,total_frames=total_frames)}
+        else:
+            _check_master(master, duration_ms)
+            for representation, key in cameras.items():
+                required_end = max(s.end_ms for s in spec.shots if s.representation_id == representation)
+                _check_camera(Path(sources[str(key)]), required_end)
         output = root / "candidate.mp4"
         home = root / "home"
         home.mkdir(mode=0o700)
@@ -523,7 +569,7 @@ class ZuckerEngineAdapter:
         manifest.write_text(json.dumps({"recipe": recipe, "source_files": sources,
             "master": str(master), "work": str(root / "work"),
             "progress": str(root / "progress.json"), "output": str(output),
-            "branding": "none"}), encoding="utf-8")
+            "branding": "none", **adaptation}), encoding="utf-8")
         env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(home),
                "XDG_CONFIG_HOME": str(home / ".config"), "XDG_CACHE_HOME": str(home / ".cache"),
                "TMPDIR": str(temp), "PYTHONDONTWRITEBYTECODE": "1",
@@ -583,11 +629,13 @@ class ZuckerEngineAdapter:
                     or (video[0]["width"], video[0]["height"]) != (1920, 1080)
                     or video[0]["avg_frame_rate"] != "30/1"
                     or int(video[0]["nb_read_frames"]) != duration_ms * 30 // 1000
+                    or (frame_schema and (audio[0]["sample_rate"] != "48000"
+                        or Fraction(audio[0]["duration_ts"])*Fraction(audio[0]["time_base"]) != Fraction(total_frames,30)))
                     or abs(Fraction(audio[0]["duration_ts"]) * Fraction(audio[0]["time_base"])
                            - Fraction(duration_ms, 1000)) > Fraction(1, 30)
                     or abs(float(probe["format"]["duration"]) - duration_ms / 1000) > 1 / 30):
                 raise EngineExecutionError("Candidate profile or duration mismatch")
-            _verify_manifest(root, recipe, sources, master)
+            _verify_manifest(root, recipe, sources, master, frame_schema=frame_schema)
             _media_capture([_tool("ffmpeg"), "-nostdin", "-v", "error", "-xerror", "-i", str(output),
                             "-map", "0:v:0", "-map", "0:a:0", "-f", "null", "-"], timeout=180)
             for item in inputs.values():
@@ -604,7 +652,7 @@ class ZuckerEngineAdapter:
                            "snapshot_sha256": spec.snapshot_sha256,
                            "attempt_id": spec.attempt_id, "generation": spec.generation,
                            "candidate": {k: v for k, v in candidate.items() if k != "path"},
-                           "stage_semantics": _stage_semantics()}, stream, sort_keys=True)
+                           "stage_semantics": _stage_semantics(schema)}, stream, sort_keys=True)
             return candidate
         except (OSError, subprocess.SubprocessError, ValueError, KeyError) as exc:
             raise EngineExecutionError("Engine execution or candidate verification failed") from exc
