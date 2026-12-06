@@ -15,7 +15,7 @@ assert root.resolve()==root and transfer.resolve()==transfer
 assert set(x[1] for x in socket.if_nameindex())=={"lo"}
 os.umask(0o077)
 sys.path[:0]=[str(slot/"experiments/remote_h39_pilot"),str(slot/"experiments/remote_h39_credentials"),
- str(source/"experiments/companion_h3_3"),str(source/"experiments/companion_h3_2"),str(source/"tests")]
+ str(source/"experiments/remote_h39_credentials"),str(source/"experiments/companion_h3_3"),str(source/"experiments/companion_h3_2"),str(source/"tests")]
 import montara_core
 from persistent_issuer import PersistentIssuer,copy_authority
 from lab import server_fixture,SERVICE
@@ -55,6 +55,7 @@ def copy_db(src,dst):
     put(dst,b"")
     with closing(sqlite3.connect(src.as_uri()+"?mode=ro",uri=True)) as a,closing(sqlite3.connect(dst.as_uri()+"?mode=rw",uri=True)) as b:
         a.backup(b,pages=128)
+        assert b.execute("PRAGMA journal_mode=DELETE").fetchone()==("delete",)
     assert logical(src)==logical(dst)
 def copy_file(p,q):return put(q,p.read_bytes())
 def rows(db,sql):
@@ -191,7 +192,7 @@ def run_source():
             except ChannelRejected:pass
             else:raise AssertionError("revoked source accepted")
     verify_ledger(state/"core.db")
-    assert not any((state/n).iterdir() for n in ("media","work","artifacts"))
+    assert all(not any((state/n).iterdir()) for n in ("media","work","artifacts"))
     # Transfer only new synthetic custody, not source live paths or private production data.
     assert not any(transfer.iterdir())
     copy_db(state/"core.db",transfer/"core.db")
@@ -302,7 +303,7 @@ def run_destination():
     assert rows(state/"core.db","SELECT count(*) FROM oidc_identities")==[(2,)]
     assert digest(state/"authority/authority.json")==meta["files"]["authority/authority.json"]
     assert {str(p.relative_to(transfer)):digest(p) for p in transfer.rglob("*") if p.is_file() and p.name!="checkpoint.json"}==meta["files"]
-    assert not any((state/n).iterdir() for n in ("media","work","artifacts"))
+    assert all(not any((state/n).iterdir()) for n in ("media","work","artifacts"))
     emit("PORTABILITY_DESTINATION_PASS NO_AV_NO_REEXEC_NO_PUBLIC_DIALS")
 if mode=="source":run_source()
 else:run_destination()
