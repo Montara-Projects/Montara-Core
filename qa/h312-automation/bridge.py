@@ -478,8 +478,8 @@ class Ceremony:
         if self.phase=='armed' and time.monotonic()>=self.armed_until: return 'PROBE_EXPIRED'
         return None
     def dispatch(self,packet):
-        need(fields(packet,('v','channel','type','body')) and type(packet['v']) is int and packet['v']==1 and
-             packet['channel']==self.channel and type(packet['body']) is dict,'protocol')
+        stop_need(fields(packet,('v','channel','type','body')) and type(packet['v']) is int and packet['v']==1 and
+             packet['channel']==self.channel and type(packet['body']) is dict,'RPC_PROTOCOL')
         typ,body=packet['type'],packet['body']
         def reply(kind,b): return message(self.channel,kind,b)
         if typ=='info' and self.phase=='idle' and body=={}:
@@ -561,6 +561,10 @@ class Rpc:
 
 class ExclusiveHTTP(HTTPServer):
     allow_reuse_address=False
+    def handle_error(self,request,client_address):
+        # BaseServer otherwise emits raw traceback and peer address.
+        # Unauthenticated socket errors must not poison an active ceremony.
+        pass
     def server_bind(self):
         if os.name=='nt':
             self.socket.setsockopt(socket.SOL_SOCKET,socket.SO_EXCLUSIVEADDRUSE,1)
@@ -612,7 +616,14 @@ def handler(rpc,assets,script_hash=None):
                 response,signature=rpc.exchange(seq[0],sig[0],raw)
             except (ValueError,OSError):
                 self.output(403,b'Unavailable');return
-            self.output(200,response,'application/json',signature)
+            try:
+                self.output(200,response,'application/json',signature)
+            except OSError:
+                # A verified request may have had effects; no replay after loss.
+                if not rpc.failed:
+                    rpc.failed=True
+                    phase=getattr(getattr(rpc.dispatch,'__self__',None),'phase','stop')
+                    rpc.failure=stop_body(phase,'RPC_NETWORK')
         def do_OPTIONS(self):
             self.output(403,b'Unavailable')
     return Handler
@@ -626,7 +637,7 @@ def main():
     p.add_argument('--close-at',required=True,type=int)
     p.add_argument('--approval',required=True)
     a=p.parse_args()
-    need(a.approval=='FER_APPROVED_H312_SYNTHETIC_WAN','explicit FER/JM authorization')
+    need(a.approval=='FER_APPROVED_H312_PRECSR_CONTINUATION','explicit FER/JM authorization')
     physical=Physical(a.root,{'endpoint':a.endpoint,'origin':a.origin,'close_at':a.close_at})
     key=secrets.token_bytes(32)
     channel=secrets.token_hex(32)

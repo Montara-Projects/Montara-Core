@@ -6,6 +6,7 @@ import json
 import pathlib
 import subprocess
 import time
+import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -80,6 +81,34 @@ class Boundary(unittest.TestCase):
     def test_probe_bad_challenge_or_replay(self):
         self.ready();self.assertEqual(self.call('probe',{'challenge':'bad'})['body']['code'],'PROBE_STATE')
         self.assertFalse(self.p.events)
+    def test_probe_replay_and_absolute_window(self):
+        self.ready()
+        self.call('probe',{'challenge':CH})
+        self.assertEqual(self.call('probe',{'challenge':CH})['body']['code'],'PROBE_STATE')
+        self.assertFalse(self.p.events)
+        self.clock.advance(1000)
+        self.assertEqual(self.c.waiting_stop(180),'WINDOW_CLOSED')
+    def test_real_probe_is_read_only_and_guards_lock_profile(self):
+        p=object.__new__(b.Physical)
+        p.close_at=2000
+        with tempfile.TemporaryDirectory() as td:
+            p.state=pathlib.Path(td)
+            p.folder=p.state/'new';p.export=p.state/'export'
+            p.native=SimpleNamespace(verify_private=lambda _:None)
+            p.life=SimpleNamespace(private=lambda x:x,installation_lock=lambda x:contextlib.nullcontext())
+            lock=p.state/'companion.lock'
+            lock.write_bytes(b'0')
+            before=set(p.state.iterdir());p.probe()
+            self.assertEqual(before,set(p.state.iterdir()))
+            p.folder.mkdir()
+            with self.assertRaises(b.PhaseStop) as err:p.probe()
+            self.assertEqual(err.exception.code,'PROFILE_EXISTS')
+            p.folder.rmdir();lock.write_bytes(b'')
+            with self.assertRaises(b.PhaseStop) as err:p.probe()
+            self.assertEqual(err.exception.code,'PROBE_LOCK')
+            p.close_at=1360
+            with self.assertRaises(b.PhaseStop) as err:p.probe()
+            self.assertEqual(err.exception.code,'PROBE_WINDOW')
     def test_diagnostics_do_not_serialize_exception(self):
         self.ready();self.call('probe',{'challenge':CH})
         self.p.begin=lambda x:(_ for _ in ()).throw(RuntimeError('PRIVATE_SECRET_SENTINEL'))

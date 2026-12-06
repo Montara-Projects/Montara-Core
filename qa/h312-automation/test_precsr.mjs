@@ -9,6 +9,7 @@ const sign=(direction,n,raw)=>createHmac("sha256",Buffer.from(secret,"hex")).upd
 async function setup(mode){
  const nodes=Object.fromEntries(ids.map(id=>[id,{textContent:"",disabled:false,hidden:false,events:{},addEventListener(k,f){this.events[k]=f;}}]));
  const events={},outgoing=[],calls=[];
+ let unblock=null;
  const popup={closed:false,postMessage(m,target){assert.equal(target,origin);outgoing.push(JSON.parse(JSON.stringify(m)));}};
  const location={hash:"#"+secret+"-"+channel,protocol:"http:",hostname:"127.0.0.1",pathname:"/"};
  const window={open(){return popup;},addEventListener(k,f){events[k]=f;}};
@@ -17,6 +18,7 @@ async function setup(mode){
    assert.equal(o.headers["X-Montara-Mac"],sign("request",seq,raw));assert.ok(!raw.toString().includes(secret));
    const m=JSON.parse(raw);calls.push(m.type);
    if(m.type==="probe"&&mode==="dead")throw new Error("PRIVATE_SECRET_SENTINEL");
+   if(m.type==="probe"&&mode==="delay")await new Promise(resolve=>{unblock=resolve;});
    const bodies={info:{origin,destination:"local",link_until:Math.floor(Date.now()/1000)+600},ready:{},probe:{challenge},invite:{csr:"fixture"}};
    let out={v:1,channel,type:{probe:"probe-ok",invite:"csr"}[m.type]||m.type,body:bodies[m.type]};
    if(m.type==="probe"&&mode==="guard")out={v:1,channel,type:"stop",body:{reason:"STOP",phase:"ready",code:"PROBE_LOCK"}};
@@ -30,7 +32,7 @@ async function setup(mode){
  await nodes.open.events.click();
  const receive=(type,body,src=popup,o=origin)=>events.message({origin:o,source:src,data:{v:1,channel,type,body}});
  await receive("ready",{});
- return {nodes,outgoing,calls,receive,popup};
+ return {nodes,outgoing,calls,receive,popup,unblock:()=>unblock?.(),isBlocked:()=>unblock!==null};
 }
 const good=await setup("ok");
 await good.receive("probe",{challenge},{});await good.receive("probe",{challenge},good.popup,"https://wrong.example");
@@ -46,4 +48,11 @@ for(const [mode,code] of [["dead","RPC_NETWORK"],["guard","PROBE_LOCK"],["wrong"
  assert.match(x.nodes.status.textContent,new RegExp(code));assert.ok(!JSON.stringify(x.outgoing).includes("PRIVATE_SECRET_SENTINEL"));
  await x.receive("invite",{});assert.deepEqual(x.calls,["info","ready","probe"]);
 }
+const late=await setup("delay");
+const inFlight=late.receive("probe",{challenge});
+while(!late.isBlocked())await new Promise(resolve=>setImmediate(resolve));
+await late.receive("stop",{reason:"STOP"});
+late.unblock();await inFlight;
+assert.ok(!late.outgoing.some(x=>x.type==="probe-ok"));
+await late.receive("invite",{});assert.deepEqual(late.calls,["info","ready","probe"]);
 console.log("H312_PRECSR_JS_FRESH_PROBE_DIAGNOSTICS=PASS");

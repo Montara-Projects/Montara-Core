@@ -105,19 +105,22 @@ window.addEventListener("message",async event=>{
   if(m.type==="stop"){stop(new LocalStop("OWNER_STOP",phase),false);return;}
   try{
     if(m.type==="ready"&&phase==="handshake"&&fields(m.body,[])){
-      clearInterval(timer);phase="ready";$("status").textContent="Autoriza el vínculo en Montara.";return;
+      clearInterval(timer);phase="ready";$("status").textContent="Autoriza el vínculo en Montara cuando estés listo. Comprobaremos la conexión al pulsar; no hay que darse prisa.";return;
     }
     if(m.type==="ready")return; // identical non-mutating handshake ACK
     if(m.type==="probe"&&phase==="ready"){
       need(fields(m.body,["challenge"])&&HEX.test(m.body.challenge),"RPC_PROTOCOL");
       phase="probing";$("status").textContent="Comprobando que Companion sigue disponible...";
       const r=await rpc("probe",m.body);
+      if(phase!=="probing")return; // STOP during an in-flight probe is irreversible.
       need(r.type==="probe-ok"&&fields(r.body,["challenge"])&&r.body.challenge===m.body.challenge,"RPC_RESPONSE");
       clearTimeout(linkTimer);phase="armed";send(r);return;
     }
     if(m.type==="invite"&&phase==="armed"){
       phase="preparing";$("status").textContent="Generando la clave local...";
-      const r=await rpc("invite",m.body);need(r.type==="csr");phase="csr";send(r);return;
+      const r=await rpc("invite",m.body);
+      if(phase!=="preparing")return; // An uncertain effect is preserved, never replayed.
+      need(r.type==="csr");phase="csr";send(r);return;
     }
     if(m.type==="certificate"&&phase==="csr"){
       phase="confirming";$("status").textContent="Verificando y activando certificado...";
