@@ -17,8 +17,9 @@ import zipfile
 
 HERE=Path(__file__).resolve().parent
 RECIPE=HERE.parent.parent
-CORE="25c3a0457dee9c0132a019fb272e8953cca53fcd"
-TREE="02adf074fa7926b54aa8c7400f81a3efa679615f"
+sys.path.insert(0,str(HERE))
+import protected_release as protected
+CORE,TREE=protected.CORE,protected.TREE
 OLD="a4051f60143619869fd80499deddeefcf407825362ab5940f2206068c8a29dc8"
 OLD_SEAL="eca3ea4548573a315d67a77836e718e74f7f42e45578c85bd4b9e254427e2595"
 FLOOR=2*1024**3
@@ -50,7 +51,7 @@ def payload_paths():
         ("av_h4_2",("mix_pcm.py",))):
         for name in names:result["app/"+folder+"/"+name]=RECIPE/"experiments"/folder/name
     for name in ("bridge.py","local.js","local.html"):result["app/h41/"+name]=RECIPE/"release/companion-h4.1"/name
-    for name in ("physical.py","slot_runtime.py","launch.py"):result["app/h43/"+name]=HERE/name
+    for name in ("physical.py","slot_runtime.py","launch.py","protected_release.py","protected-bundle-manifest.json"):result["app/h43/"+name]=HERE/name
     result["app/h43/package_helper.py"]=RECIPE/"release/companion-h3.10-wan/package.py"
     return result
 
@@ -87,9 +88,8 @@ def identity(root,revision,tree):
     pkg=selector.pkg
     git=selector.environment(root)
     selector.checkout(RECIPE,revision,tree)
-    need(pkg.command([git,"-C",RECIPE,"rev-parse",CORE+"^{tree}"])==TREE and
-         not pkg.command([git,"-C",RECIPE,"diff","--name-only",CORE,"HEAD","--","src","pyproject.toml","README.md"]),
-         "Core source changed from accepted MAIN")
+    protected.verify_source(pkg.command,git,RECIPE)
+    protected.verify_provenance(HERE/"protected-bundle-manifest.json")
     need(pkg.inventory(old,native)==seal["files"],"old slot integrity")
     native.verify_private(root/"state");native.verify_private(root/"state/companion.lock")
     need((root/"state/companion.lock").stat().st_size==1,"historic lock")
@@ -163,21 +163,23 @@ def build(a,ctx,plan,found,update):
         pkg.inventory(src,native,normalize=True)
         base=root/"runtime/python.exe"
         wheel_dir=scratch/"wheel";native.make_private(wheel_dir)
-        pinned=update/"core-wheel/montara_core-0.1.0-py3-none-any.whl"
-        if pinned.exists():
+        pinned=update/"core-wheel"/protected.WHEEL
+        if os.path.lexists(pinned):
             native.verify_private(pinned)
-            need(pinned.stat().st_size==129924 and sha(pinned)=="371ffdbc2a86046ecdddb15c26df937e1fef8eafe779ca276381069aeb6c026b",
-                 "Efrain universal wheel pin")
+            protected.verify_wheel(pinned)
             cw=pinned
         else:
             buildenv=scratch/"build-venv"
             run(pkg,[base,"-I","-B","-m","venv","--copies",buildenv],scratch)
             bp=buildenv/"Scripts/python.exe"
             run(pkg,[bp,"-I","-B","-m","pip","--isolated","install","--no-index","--no-deps","--no-compile","--no-cache-dir",*build_tools],scratch)
-            os.environ["SOURCE_DATE_EPOCH"]=run(pkg,[git,"-C",RECIPE,"show","-s","--format=%ct",CORE],scratch)
+            os.environ.update(SOURCE_DATE_EPOCH=run(pkg,[git,"-C",RECIPE,"show","-s","--format=%ct",CORE],scratch),
+                              PYTHONHASHSEED="0",TZ="UTC")
             run(pkg,[bp,"-I","-B","-m","pip","--isolated","wheel","--no-index","--no-build-isolation","--no-deps",
                      "--no-cache-dir","--wheel-dir",wheel_dir,src],scratch)
             cw=list(wheel_dir.glob("*.whl"));need(len(cw)==1,"one Core wheel");cw=cw[0]
+        # A local build is NOT a second authority; exact protected bytes or STOP.
+        protected.verify_wheel(cw)
         space()
         expected={f.relative_to(src/"src").as_posix():sha(f) for f in (src/"src/montara_core").rglob("*") if f.is_file()}
         with zipfile.ZipFile(cw) as z:
@@ -189,8 +191,10 @@ def build(a,ctx,plan,found,update):
         versions={k:{"version":v["version"],"sha256":v["sha256"],"bytes":v["bytes"],"file":p.name} for k,(p,v) in found.items()}
         versions["montara-core"]={"version":pkg.wheel_info(cw)["version"],"sha256":sha(cw),"bytes":cw.stat().st_size,"file":cw.name}
         manifest={"format":5,"scope":"private-synthetic-windows","layout":"short-v1","core_commit":CORE,"core_tree":TREE,
+            "core_manifest_sha256":protected.MANIFEST_SHA256,
             "recipe_commit":a.recipe_commit,"recipe_tree":a.recipe_tree,"baseline_seal_sha256":OLD_SEAL,
             "release_decision_sha256":a.closure_sha256,"runtime":runtime,"tools":tools,"wheels":versions,"files":files}
+        protected.verify_slot_manifest(manifest)
         raw=enc(manifest);digest=hashlib.sha256(raw).hexdigest()
         slot=root/"slots"/digest
         native.make_private(slot)
@@ -235,6 +239,9 @@ def verify_candidate(a,ctx,update):
     manifest=slot/"manifest.json";seal=slot/"installed.json"
     native.verify_private(manifest);native.verify_private(seal)
     s=read(seal);m=read(manifest)
+    protected.verify_slot_manifest(m)
+    protected.verify_wheel(slot/"wheels"/protected.WHEEL)
+    protected.verify_provenance(slot/"app/h43/protected-bundle-manifest.json")
     need(sha(manifest)==a.manifest_sha256 and sha(seal)==a.seal_sha256 and
          s["format"]==5 and s["manifest_sha256"]==a.manifest_sha256 and
          m["recipe_commit"]==a.recipe_commit and m["recipe_tree"]==a.recipe_tree and
@@ -255,6 +262,7 @@ def main():
     a=p.parse_args()
     ctx=identity(a.root,a.recipe_commit,a.recipe_tree)
     plan=read(HERE/"wheel-plan.json");update=RECIPE.parent
+    protected.verify_plan(plan)
     if a.mode=="verify":
         verify_candidate(a,ctx,update);return
     need(len(plan["historical"])==22 and len(plan["additional"])==4 and plan["core_commit"]==CORE,"wheel plan")

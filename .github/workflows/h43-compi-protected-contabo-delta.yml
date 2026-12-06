@@ -1,0 +1,27 @@
+name: H4.3 protected Core and Contabo profile delta
+on:
+  push:
+    branches: [compi-004/h43-protected-contabo]
+permissions:
+  contents: read
+jobs:
+  delta:
+    runs-on: windows-2022
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12.10"
+      - name: Protected pin and remote profile only
+        shell: pwsh
+        run: |
+          git config core.autocrlf false
+          git reset --hard HEAD
+          $env:PYTHONPATH="$pwd\src;$pwd\experiments\companion_h3_2;$pwd\experiments\companion_h3_3;$pwd\experiments\companion_h4_2;$pwd\experiments\av_h4_2;$pwd\release\companion-h4.3"
+          python -B -c "import ast,pathlib; [ast.parse(p.read_bytes(),filename=p.name) for p in pathlib.Path('release/companion-h4.3').glob('*.py')]; print('H43_DELTA_SYNTAX=PASS')"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B release/companion-h4.3/test_protected_contabo_delta.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

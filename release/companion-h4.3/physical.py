@@ -1,4 +1,4 @@
-"""H4.3 attended synthetic native profile; no installation or public WAN.
+"""H4.3 attended synthetic native profile; explicit pinned WAN or private dial.
 Only a private, independently pinned configuration and four locally chosen
 synthetic originals. Existing H4.1 Ceremony and H4.2 execution are reused.
 """
@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 import webbrowser
 
-from client import check,uuid4_value,sha_value,RemoteService,validate_remote_endpoint
+from client import check,uuid4_value,sha_value,remote_service_option,validate_remote_endpoint
 from lifecycle import private,installation_lock
 from local import regular,hash_stream,mkdir_at,sync_dir,locator
 from composition import (accepted_bridge,FrameAdapter,IntegratedCeremony,
@@ -23,7 +23,9 @@ from mix_session import MixWorker
 from montara_core.adapters.native_engine_process import plain_path
 from montara_core.adapters.zucker_engine import check_windows_path_budget,check_workspace_path_budget
 
-ENV="h43-physical"  # candidate; owner/Core must agree before authorization
+ENV="h43-physical"
+PILOT_NAME="montara-wan-pilot.invalid"
+PILOT_PORT=28444
 KINDS=("video","video","audio","audio")
 MAX_SOURCE=8*1024**2
 MAX_TOTAL=16*1024**2
@@ -36,7 +38,8 @@ CONFIG_FIELDS={"schema","platform","environment","owner","project","origin","hos
 def fields(value,keys):return type(value) is dict and set(value)==set(keys)
 
 def config_shape(value,now,*,target):
-    check(fields(value,CONFIG_FIELDS) and type(value["schema"]) is int and value["schema"]==1 and
+    check((fields(value,CONFIG_FIELDS) or fields(value,CONFIG_FIELDS|{"pilot_endpoint"})) and
+          type(value["schema"]) is int and value["schema"]==1 and
           value["platform"]==target and target in ("win32","darwin") and
           value["environment"]==ENV and uuid4_value(value["owner"]) and uuid4_value(value["project"]),
           "physical synthetic configuration")
@@ -45,7 +48,11 @@ def config_shape(value,now,*,target):
           origin=="https://"+u.netloc and not u.path and not u.query and not u.fragment,
           "exact HTTPS origin")
     check(type(value["close_at"]) is int and now+360<value["close_at"]<=now+3600,"physical window")
-    service=RemoteService(value["service_name"],value["service_port"])
+    if "pilot_endpoint" in value:
+        check(type(value["pilot_endpoint"]) is str and bool(value["pilot_endpoint"]) and
+              value["service_name"]==PILOT_NAME and value["service_port"]==PILOT_PORT and
+              value["port"]==PILOT_PORT,"explicit Contabo pilot service profile")
+    service=remote_service_option(value["service_name"],value["service_port"],value.get("pilot_endpoint"))
     validate_remote_endpoint(value["host"],value["port"],service=service)
     anchors=value["anchors"]
     check(fields(anchors,{"server-ca.pem","client-ca.pem"}) and

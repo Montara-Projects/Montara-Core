@@ -1,8 +1,8 @@
 {
   "schema": 1,
   "scope": "private-synthetic-preparation-only",
-  "core_commit": "25c3a0457dee9c0132a019fb272e8953cca53fcd",
-  "core_tree": "02adf074fa7926b54aa8c7400f81a3efa679615f",
+  "core_commit": "5895e883e21d3cb3e59f154c832cb8e6016428a1",
+  "core_tree": "94c8678e72a21401975fdcf080f8e67a0df61945",
   "baseline": {
     "candidate_sha256": "a4051f60143619869fd80499deddeefcf407825362ab5940f2206068c8a29dc8",
     "seal_sha256": "eca3ea4548573a315d67a77836e718e74f7f42e45578c85bd4b9e254427e2595",
@@ -472,5 +472,12 @@
   "mixer_notices_blob": "aa6c300a96ba8193ce1c043c50803f0b95dfe241",
   "wrapper_pin": "7113fd2801558cc31bf9b2c1bfab360c7faa40ca",
   "renderer_pin": "1fb15f87eb8df9e1ac08123fb7a8e79ffad1c24d",
-  "engine_pin": "9af275b18535005e36bd289a68ceb4a1d2f6c506"
+  "engine_pin": "9af275b18535005e36bd289a68ceb4a1d2f6c506",
+  "core_manifest_sha256": "25ce2b486a9632622324ff0bf1e69c51d9d3b191bd972546bbe922aa46691a0f",
+  "core_wheel": {
+    "version": "0.1.0",
+    "file": "montara_core-0.1.0-py3-none-any.whl",
+    "bytes": 130142,
+    "sha256": "4bf80e34cb3a97283dd86ddd121e3ad6189a6e779f3de5f8c12f3834c15ee79b"
+  }
 }

@@ -14,8 +14,9 @@ HERE=Path(__file__).resolve().parent
 APP=HERE.parent
 SLOT=APP.parent
 ROOT=SLOT.parent.parent
-CORE="25c3a0457dee9c0132a019fb272e8953cca53fcd"
-TREE="02adf074fa7926b54aa8c7400f81a3efa679615f"
+sys.path.insert(0,str(HERE))
+import protected_release as protected
+CORE,TREE=protected.CORE,protected.TREE
 BASE_PY="4d6f5f81a4bca11191c4c7c6b43632694d0a4ce74e068619d8fdc161d469859a"
 GIT="177bc8a9af84fa3a400c694c975fda731d048279c074e1a93947ce8b067ebb48"
 BASE_SLOT="a4051f60143619869fd80499deddeefcf407825362ab5940f2206068c8a29dc8"
@@ -68,6 +69,9 @@ def preflight(expected_manifest,*,seal_sha=None):
     manifest=SLOT/"manifest.json";native.verify_private(manifest)
     need(sha(manifest)==expected_manifest==SLOT.name,"candidate identity")
     m=read(manifest)
+    protected.verify_slot_manifest(m)
+    protected.verify_wheel(SLOT/"wheels"/protected.WHEEL)
+    protected.verify_provenance(HERE/"protected-bundle-manifest.json")
     need(m["format"]==5 and m["scope"]=="private-synthetic-windows" and
          m["core_commit"]==CORE and m["core_tree"]==TREE and m["layout"]=="short-v1" and
          m["baseline_seal_sha256"]==BASE_SEAL and m["runtime"]==target() and m["tools"]==tools(),
