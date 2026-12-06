@@ -61,7 +61,12 @@ jobs:
           pyee==13.0.1 --hash=sha256:af2f8fede4171ef667dfded53f96e2ed0d6e6bd7ee3bb46437f77e3b57689228
           typing_extensions==4.16.0 --hash=sha256:481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8
           LOCK
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ffmpeg
           python -m pip install --only-binary=:all: --require-hashes -r "$RUNNER_TEMP/preview-browser.txt"
+          if ! command -v google-chrome >/dev/null && ! command -v chromium >/dev/null; then
+            python -m playwright install --with-deps chromium
+          fi
           export PYTHONPATH="$PWD/contract/src:$PWD/avdonor/experiments/av_h4_2:$PWD/experiments/companion_h3_2:$PWD/experiments/companion_h3_3:$PWD/experiments/companion_h4_2"
           cd experiments/companion_h4_2
           python -B test_preview_browser.py

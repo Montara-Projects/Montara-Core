@@ -68,9 +68,8 @@ def main():
             base="http://127.0.0.1:"+str(server.server_port)
             try:
                 chrome=shutil.which("google-chrome") or shutil.which("chromium")
-                assert chrome,"installed browser unavailable"
                 with sync_playwright() as pw:
-                    browser=pw.chromium.launch(executable_path=chrome)
+                    browser=pw.chromium.launch(**({"executable_path":chrome} if chrome else {}))
                     context=browser.new_context()
                     page=context.new_page()
                     requests=[]
