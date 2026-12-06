@@ -235,6 +235,18 @@ def frame_snapshot(snapshot):
             sum(i["size_bytes"] for i in inputs)<=96*1024**2,"frame input set")
     return cursor
 
+def derived_binding(source):
+    """Only frame master; never accepted by register-original."""
+    b=source.get("mix_binding")
+    require(source.get("role")=="derived-master" and source.get("kind")=="audio" and
+            type(b) is dict and set(b)=={"representation_id","mix_revision_id","mix_plan_sha256","sha256","size_bytes"} and
+            _uuid4(b["representation_id"]) and _uuid4(b["mix_revision_id"]) and
+            type(b["mix_plan_sha256"]) is str and re.fullmatch("[0-9a-f]{64}",b["mix_plan_sha256"]) is not None and
+            all(b[k]==source[k] for k in ("representation_id","sha256","size_bytes")),
+            "invalid derived master binding")
+    return b
+
+
 def frame_sources(snapshot,sources):
     frame_snapshot(snapshot)
     expected={i["representation_id"]:i for i in snapshot["inputs"]}
@@ -242,7 +254,12 @@ def frame_sources(snapshot,sources):
     seen=set()
     for source in sources:
         rep=source["representation_id"]
-        require(rep in expected and rep not in seen and source["role"]=="original" and
+        if source["role"]=="derived-master":
+            require(rep==snapshot["master_representation_id"],"derived source must be master")
+            derived_binding(source)
+        else:
+            require(source["role"]=="original" and "mix_binding" not in source,"invalid original role")
+        require(rep in expected and rep not in seen and
                 type(source["revision"]) is int and source["revision"]>0 and
                 source["kind"]==("audio" if rep==snapshot["master_representation_id"] else "video") and
                 {k:source[k] for k in ("representation_id","sha256","size_bytes")}==expected[rep],
@@ -265,6 +282,7 @@ class Registry:
         require(type(frame_enabled) is bool,"explicit frame mode")
         self.frame_enabled=frame_enabled
         self.bindings = {}
+        self.derived = {}
         self.max_file = max_file
         self.max_total = max_total
 
@@ -276,6 +294,17 @@ class Registry:
         require(len(context) == 4 and all(isinstance(x, str) and x for x in context),
                 "invalid local scope")
         require(source["role"] == "original", "HQ requires original")
+        self._register(context,source,root,filename)
+
+    def register_derived(self,context,source,root,filename):
+        # Trusted State resolver only, after independently authorized receipt.
+        require(self.frame_enabled,"derived master capability disabled")
+        b=derived_binding(source)
+        self._register(context,source,root,filename)
+        self.derived[self.key(context,source)]=dict(b)
+
+    def _register(self,context,source,root,filename):
+        require(len(context)==4 and all(isinstance(x,str) and x for x in context),"invalid local scope")
         root = Root(root)
         with root.open() as fd, regular(fd, filename) as stream:
             actual = hash_stream(stream, limit=self.max_file)
@@ -300,7 +329,8 @@ class Registry:
                 and {x["representation_id"] for x in sources} == set(expected),
                 "source set mismatch")
         require(sum(x["size_bytes"] for x in sources) <= self.max_total, "total byte limit")
-        require(all(x["role"] == "original" and 0 < x["size_bytes"] <= self.max_file
+        require(all((x["role"] == "original" or (is_frame and x["role"]=="derived-master" and
+                     self.derived.get(self.key(context,x))==derived_binding(x))) and 0 < x["size_bytes"] <= self.max_file
                     and expected[x["representation_id"]] == {
                         k: x[k] for k in ("representation_id", "sha256", "size_bytes")}
                     for x in sources), "source role or identity mismatch")
