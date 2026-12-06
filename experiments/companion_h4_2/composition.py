@@ -49,7 +49,7 @@ def exact_replace(text,old,new):
     check(text.count(old)==1,"local composition donor changed")
     return text.replace(old,new)
 
-def local_assets(h41_folder,local_folder,origin,*,native_platform=None):
+def local_assets(h41_folder,local_folder,origin,*,native_platform=None,source_labels=None):
     """Derive only local transport/presentation glue, preserve HMAC and pairing.
     The exact origin comes from trusted LAB config and is never wildcard.
     """
@@ -113,6 +113,12 @@ boot();''')
     html=pinned_bytes(Path(h41_folder)/"local.html",H41_BLOBS["local.html"]).decode()
     html=exact_replace(html,"Se utilizarán sólo los tres originales históricos: cámara A, cámara B y audio maestro. No se subirán los archivos.",
         "Se utilizarán dos cámaras y dos pistas PCM sintéticas consentidas. El máster será derivado por Mixer. No se subirán archivos.")
+    if source_labels is not None:
+        from html import escape
+        from local import locator
+        check(native and type(source_labels) is tuple and len(source_labels)==4,"local selection labels")
+        labels="".join("<li>"+escape(locator(name))+"</li>" for name in source_labels)
+        html=exact_replace(html,"No se subirán archivos.","No se subirán archivos.</p><ul>"+labels+"</ul><p>Confirma estos cuatro archivos y el destino local.")
     html=exact_replace(html,'<p id="result"></p>','''<section id="preview-controls" hidden>
 <h2>Previa local</h2><video id="preview-video" muted preload="auto"></video><audio id="preview-audio" preload="auto"></audio>
 <button id="preview-play">Reproducir</button><button id="preview-pause">Pausa</button>
@@ -291,8 +297,8 @@ class IntegratedCeremony:
                 self.base.phase="stop";raise
         return self.base.dispatch(packet)
 
-def loopback_server(accepted,ceremony,h41_folder,local_folder,*,key,origin,native_platform=None):
-    assets,script_hash=local_assets(h41_folder,local_folder,origin,native_platform=native_platform)
+def loopback_server(accepted,ceremony,h41_folder,local_folder,*,key,origin,native_platform=None,source_labels=None):
+    assets,script_hash=local_assets(h41_folder,local_folder,origin,native_platform=native_platform,source_labels=source_labels)
     rpc=accepted.Rpc(key,ceremony.channel,ceremony.dispatch)
     server=accepted.ExclusiveHTTP(("127.0.0.1",0),preview_handler(accepted.handler(rpc,assets,script_hash)))
     server.rpc=rpc

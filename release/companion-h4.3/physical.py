@@ -82,7 +82,7 @@ def checked_sources(rows):
         with root.open() as fd,regular(fd,locator(path.name)) as stream:
             from local import file_identity
             identity=tuple(file_identity(stream))
-            check(identity not in identities,"distinct local originals")
+            check(identity not in identities and os.fstat(stream.fileno()).st_nlink==1,"distinct local originals")
             identities.add(identity)
             check(hash_stream(stream,limit=MAX_SOURCE)==(row["sha256"],row["size_bytes"]),"source pin changed")
         result.append((path,row["kind"],row["sha256"],row["size_bytes"]))
@@ -125,6 +125,16 @@ class NativePhysical:
         self.service=config_shape(config,int(time.time()),target=sys.platform)
         self.accepted=accepted;self.config=config
         self.root=private(root);self.state=private(root/"state").path
+        if sys.platform=="win32":
+            import win32api
+            check(ctypes.windll.kernel32.GetDriveTypeW(str(root.anchor))==3 and
+                  win32api.GetVolumeInformation(str(root.anchor))[4].upper()=="NTFS",
+                  "local NTFS required")
+        else:
+            import plistlib,subprocess
+            device=subprocess.check_output(["/bin/df","-P",str(root)],text=True,timeout=10).splitlines()[-1].split()[0]
+            fs=plistlib.loads(subprocess.check_output(["/usr/sbin/diskutil","info","-plist",device],timeout=10))
+            check(fs.get("FilesystemType")=="apfs","local APFS required")
         self.profiles=private(root/"wan-profiles")
         self.trust=private(root/"h43-trust").path
         self.folder=self.profiles.path/"h43-physical"
@@ -189,7 +199,7 @@ def run(physical,accepted,adapter,worker,h41_folder,h42_folder):
     ceremony=IntegratedCeremony(accepted,base,sources=physical.sources,frame_adapter=adapter,mix_worker=worker,
                                 physical_environment=physical.environment)
     with loopback_server(accepted,ceremony,h41_folder,h42_folder,key=key,origin=physical.origin,
-                         native_platform=sys.platform) as server:
+                         native_platform=sys.platform,source_labels=tuple(row[0].name for row in physical.sources)) as server:
         server.timeout=1
         check(webbrowser.open("http://127.0.0.1:"+str(server.server_port)+"/#"+key.hex()+"-"+channel,new=1),"local browser refused")
         print("H43_LOCAL_READY; autoriza en Montara; no cierres Companion.",flush=True)
