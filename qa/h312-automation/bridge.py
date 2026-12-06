@@ -153,6 +153,27 @@ class ExactClient:
         return rows
 
 
+# Fixed, non-sensitive diagnostic vocabulary. Never print exception text.
+class PhaseStop(ValueError):
+    def __init__(self,code):
+        self.code=code
+        super().__init__('H312_STOP')
+
+def stop_need(ok,code):
+    if not ok: raise PhaseStop(code)
+
+STOP_CODES=frozenset(('HANDOFF_TIMEOUT','WINDOW_CLOSED','PROBE_WINDOW','PROBE_EXPIRED',
+    'PROBE_STATE','PROBE_LOCK','PROFILE_EXISTS','INVITE_WINDOW','INVITE_INVALID',
+    'SCOPE_MISMATCH','BEGIN_LOCK','PROFILE_CREATE','PROFILE_PREPARE','RPC_PROTOCOL',
+    'RPC_NETWORK','RPC_HTTP','RPC_MAC','RPC_RESPONSE','LOCAL_STATE','OWNER_STOP',
+    'POPUP_UNAVAILABLE','UNEXPECTED'))
+STOP_PHASES=frozenset(('idle','info','ready','armed','preparing','csr','confirming',
+    'active','registering','media','running','result','delivered','stop','opening',
+    'handshake','probing','consent'))
+def stop_body(phase,code):
+    return {'reason':'STOP','phase':phase if phase in STOP_PHASES else 'stop',
+            'code':code if code in STOP_CODES else 'UNEXPECTED'}
+
 class Physical:
     """All effects are through the installed APIs; historical profile/slot untouched."""
     def __init__(self,root,config):
@@ -242,19 +263,58 @@ class Physical:
              r['renderer_commit']==RENDERER and r['engine_commit']==ENGINE,'accepted candidate')
         return r
 
+    def probe(self):
+        stop_need(self.close_at-int(time.time())>360,'PROBE_WINDOW')
+        # Read-only preparation guard, including the existing stable lock.
+        # No profile, credential or invitation is created by a probe.
+        try:
+            self.native.verify_private(self.state/'companion.lock')
+            stop_need((self.state/'companion.lock').stat().st_size==1,'PROBE_LOCK')
+            with self.life.installation_lock(self.life.private(self.state)):
+                stop_need(not os.path.lexists(self.folder) and not os.path.lexists(self.export),
+                          'PROFILE_EXISTS')
+        except PhaseStop:
+            raise
+        except Exception:
+            raise PhaseStop('PROBE_LOCK') from None
+        stop_need(self.close_at-int(time.time())>360,'PROBE_WINDOW')
+
     def begin(self,invite):
-        need(self.close_at-int(time.time())>330,'window closing')
-        scope=self.creds.checked_invitation(invite,int(time.time()))
-        need(correlated_scope(scope,self.old,self.origin) and invite['expires_at']<self.close_at-30,
-             'scope or window mismatch')
-        # The owner explicitly approves this exact device handshake in the
-        # authenticated popup; the local user initiated this one-shot launch.
-        with self.life.installation_lock(self.life.private(self.state)):
-            need(not os.path.lexists(self.folder),'existing profile; preserve')
-            self.native.make_private(self.folder)
-            self.profile=self.creds.CredentialProfile(self.folder,self.state,self.trust/'server-ca.pem',
-                                                       self.trust/'client-ca.pem',self.service)
-            packet=self.profile.prepare(invite)
+        stop_need(self.close_at-int(time.time())>330,'INVITE_WINDOW')
+        try:
+            scope=self.creds.checked_invitation(invite,int(time.time()))
+        except Exception:
+            raise PhaseStop('INVITE_INVALID') from None
+        stop_need(correlated_scope(scope,self.old,self.origin),'SCOPE_MISMATCH')
+        stop_need(invite['expires_at']<self.close_at-30,'INVITE_WINDOW')
+        # Same owner consent, native custody and journal as the accepted path.
+        try:
+            self.native.verify_private(self.state/'companion.lock')
+            stop_need((self.state/'companion.lock').stat().st_size==1,'BEGIN_LOCK')
+            with self.life.installation_lock(self.life.private(self.state)):
+                stop_need(not os.path.lexists(self.folder) and not os.path.lexists(self.export),
+                          'PROFILE_EXISTS')
+                # Repeat temporal guard immediately before the first write.
+                stop_need(self.close_at-int(time.time())>330,'INVITE_WINDOW')
+                try:
+                    scope2=self.creds.checked_invitation(invite,int(time.time()))
+                except Exception:
+                    raise PhaseStop('INVITE_INVALID') from None
+                stop_need(scope2==scope,'SCOPE_MISMATCH')
+                try:
+                    self.native.make_private(self.folder)
+                except Exception:
+                    raise PhaseStop('PROFILE_CREATE') from None
+                try:
+                    self.profile=self.creds.CredentialProfile(self.folder,self.state,self.trust/'server-ca.pem',
+                                                               self.trust/'client-ca.pem',self.service)
+                    packet=self.profile.prepare(invite)
+                except Exception:
+                    raise PhaseStop('PROFILE_PREPARE') from None
+        except PhaseStop:
+            raise
+        except Exception:
+            raise PhaseStop('BEGIN_LOCK') from None
         self.scope,self.invite=scope,invite
         return packet
 
@@ -409,6 +469,14 @@ class Ceremony:
         self.p=physical
         self.channel=channel
         self.phase='idle'
+        self.armed_until=None
+        self.failure=None
+    def waiting_stop(self,first_deadline):
+        if time.time()>=self.p.close_at-5: return 'WINDOW_CLOSED'
+        if self.phase in ('idle','info') and time.monotonic()>first_deadline: return 'HANDOFF_TIMEOUT'
+        if self.phase=='ready' and time.time()>=self.p.close_at-330: return 'PROBE_WINDOW'
+        if self.phase=='armed' and time.monotonic()>=self.armed_until: return 'PROBE_EXPIRED'
+        return None
     def dispatch(self,packet):
         need(fields(packet,('v','channel','type','body')) and type(packet['v']) is int and packet['v']==1 and
              packet['channel']==self.channel and type(packet['body']) is dict,'protocol')
@@ -417,11 +485,20 @@ class Ceremony:
         if typ=='info' and self.phase=='idle' and body=={}:
             self.phase='info'
             return reply('info',{'origin':self.p.origin,'destination':str(self.p.export),
-                                 'device_label':'Companion Windows','mode':'initial'})
+                                 'device_label':'Companion Windows','mode':'initial','link_until':self.p.close_at-330})
         if typ=='ready' and self.phase=='info' and body=={}:
             self.phase='ready'
             return reply('ready',{})
-        if typ=='invite' and self.phase=='ready':
+        if typ=='probe':
+            stop_need(self.phase=='ready' and fields(body,('challenge',)) and
+                      type(body['challenge']) is str and HEX.fullmatch(body['challenge']),'PROBE_STATE')
+            self.p.probe()
+            self.armed_until=time.monotonic()+20
+            self.phase='armed'
+            return reply('probe-ok',{'challenge':body['challenge']})
+        if typ=='invite':
+            stop_need(self.phase=='armed','PROBE_STATE')
+            stop_need(time.monotonic()<self.armed_until,'PROBE_EXPIRED')
             self.phase='preparing'
             out=self.p.begin(body)
             self.phase='csr'
@@ -445,9 +522,10 @@ class Ceremony:
             self.phase='delivered'
             return reply('delivered',{})
         if typ=='stop' and body=={'reason':'STOP'} and self.phase not in ('running','result','delivered','stop'):
+            self.failure=stop_body(self.phase,'OWNER_STOP')
             self.phase='stop'
-            return reply('stop',{'reason':'STOP'})
-        raise ValueError('state transition')
+            return reply('stop',self.failure)
+        raise PhaseStop('RPC_PROTOCOL')
 
 
 class Rpc:
@@ -455,6 +533,7 @@ class Rpc:
         self.key,self.channel,self.dispatch=key,channel,dispatch
         self.seq=0
         self.failed=False
+        self.failure=None
     def exchange(self,seq,digest,raw):
         # Authenticate the raw bytes and consume sequence before effects.
         need(type(seq) is str and re.fullmatch(r'[1-9][0-9]{0,8}',seq) and int(seq)==self.seq+1 and
@@ -462,14 +541,20 @@ class Rpc:
              hmac.compare_digest(mac(self.key,'request',seq,raw),digest),'RPC authentication')
         self.seq=int(seq)
         if self.failed:
-            out=message(self.channel,'stop',{'reason':'STOP'})
+            out=message(self.channel,'stop',self.failure)
         else:
             try:
-                packet=json.loads(raw,object_pairs_hook=unique_pairs)
+                try:
+                    packet=json.loads(raw,object_pairs_hook=unique_pairs)
+                except Exception:
+                    raise PhaseStop('RPC_PROTOCOL') from None
                 out=self.dispatch(packet)
-            except Exception:
+            except Exception as exc:
                 self.failed=True
-                out=message(self.channel,'stop',{'reason':'STOP'})
+                # dispatch is the bound Ceremony method; no input-derived phase.
+                phase=getattr(getattr(self.dispatch,'__self__',None),'phase','stop')
+                self.failure=stop_body(phase,exc.code if isinstance(exc,PhaseStop) else 'UNEXPECTED')
+                out=message(self.channel,'stop',self.failure)
         response=canonical(out)
         return response,mac(self.key,'response',seq,response)
 
@@ -569,8 +654,10 @@ def main():
         # Bounded initial handoff and result delivery. No service left running.
         first_deadline=time.monotonic()+180
         delivery_deadline=None
-        while time.time()<physical.close_at-5 and not rpc.failed and ceremony.phase not in ('stop','delivered'):
-            if ceremony.phase in ('idle','info','ready') and time.monotonic()>first_deadline:
+        while not rpc.failed and ceremony.phase not in ('stop','delivered'):
+            reason=ceremony.waiting_stop(first_deadline)
+            if reason:
+                ceremony.failure=stop_body(ceremony.phase,reason)
                 break
             if ceremony.phase=='result':
                 if delivery_deadline is None: delivery_deadline=time.monotonic()+20
@@ -582,7 +669,8 @@ def main():
             try: os.startfile(str(physical.export))
             except OSError: print('H312_OPEN_FOLDER=NOT_OPENED; RESULT_PRESERVED',flush=True)
         else:
-            print('H312_STOP; PRESERVE; NO_RETRY; CONSULT_OWNER',flush=True)
+            failure=rpc.failure or ceremony.failure or stop_body(ceremony.phase,'UNEXPECTED')
+            print('H312_STOP_PHASE='+failure['phase']+'; CODE='+failure['code']+'; PRESERVE; NO_RETRY; CONSULT_OWNER',flush=True)
             raise SystemExit(1)
 
 

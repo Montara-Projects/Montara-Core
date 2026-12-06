@@ -9,6 +9,8 @@ import bridge as b
 class Physical:
     origin='https://h3.example.test'
     export='private output'
+    close_at=4102444800
+    def probe(self): pass
     scope={'owner':'11111111-1111-4111-8111-111111111111',
            'project':'22222222-2222-4222-8222-222222222222',
            'device':'33333333-3333-4333-8333-333333333333','origin':origin,'environment':b.ENV}
@@ -35,15 +37,16 @@ class Tests(unittest.TestCase):
     def test_exact_flow_and_no_replay(self):
         self.assertEqual(self.call(1,'info',{})['type'],'info')
         self.assertEqual(self.call(2,'ready',{})['type'],'ready')
-        self.assertEqual(self.call(3,'invite',{})['type'],'csr')
-        raw,sig=self.request(3,'invite',{})
-        with self.assertRaises(ValueError):self.rpc.exchange('3',sig,raw)
-        self.assertEqual(self.call(4,'certificate',{})['type'],'active')
-        self.assertEqual(self.call(5,'prepare-av',{'scope':self.p.scope})['type'],'media')
-        self.assertEqual(self.call(6,'assignment',{'scope':self.p.scope,'ref':{},'request_id':'x'})['type'],'result')
+        self.assertEqual(self.call(3,'probe',{'challenge':'c'*64})['type'],'probe-ok')
+        self.assertEqual(self.call(4,'invite',{})['type'],'csr')
+        raw,sig=self.request(4,'invite',{})
+        with self.assertRaises(ValueError):self.rpc.exchange('4',sig,raw)
+        self.assertEqual(self.call(5,'certificate',{})['type'],'active')
+        self.assertEqual(self.call(6,'prepare-av',{'scope':self.p.scope})['type'],'media')
+        self.assertEqual(self.call(7,'assignment',{'scope':self.p.scope,'ref':{},'request_id':'x'})['type'],'result')
         self.assertEqual(self.p.events,['begin','activate','media','run'])
-        self.assertEqual(self.call(7,'delivered',{})['type'],'delivered')
-        self.assertEqual(self.call(8,'assignment',{})['type'],'stop')
+        self.assertEqual(self.call(8,'delivered',{})['type'],'delivered')
+        self.assertEqual(self.call(9,'assignment',{})['type'],'stop')
         self.assertEqual(self.p.events,['begin','activate','media','run'])
     def test_complete_rejects_mismatched_invite_before_install(self):
         inv={'invitation':'a'*43,'expires_at':1300,'scope':self.p.scope}
