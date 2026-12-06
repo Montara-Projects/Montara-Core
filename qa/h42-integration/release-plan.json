@@ -1,0 +1,160 @@
+{
+  "format": 1,
+  "scope": "H4.2-preparation-only",
+  "status": "NOT_APPROVED_FOR_BUILD_OR_DEPLOY",
+  "installed_core": {
+    "commit": "fb3300667e01f54742ccc1f0d41cbcfa9fbc1ec4",
+    "tree": "b0647da1db7ce0e4c4f1f0d28ec3ca9f224b0908",
+    "schema": 10
+  },
+  "integrated_base": {
+    "commit": "cf9ac17f5ea41515d47dac1c3ec86a1e05fe765a",
+    "tree": "e0a918b2a6ccb79f65e43a0e341c8243ce243773",
+    "ci": 47660020063
+  },
+  "runtime_delta": {
+    "src/montara_core/adapters/sqlite_media.py": "5780968123966a328a416691901c97562b73501a",
+    "src/montara_core/api/authenticated.py": "d134e55a760c91520e1f318e9739f2c5b1820fb3",
+    "src/montara_core/application/media.py": "b3e08fa6968ad9da6e59f771a178176e0245dcc1",
+    "src/montara_core/application/media_ports.py": "4b86aaccd58860b163ab62b7a2fd191007c78fe8"
+  },
+  "unchanged": {
+    "release/wan-h3.10a/core-package/prepare.sh": "3cc38f6957aa1f48380b4e436eccc8f3a76eed8c",
+    "release/wan-h3.10a/core-package/install.sh": "8b823d0cd4e14ad5d761172d758bbed080928096",
+    "release/manifests/h2.7-python-lock.json": "81731b789adba706f2971e3260e56345f2b0381c",
+    "release/companion-h3.10-wan/wheel-lock.json": "22cedda3c41e3b7094a5c00a84b9acc65844d652"
+  },
+  "owner_assets": {
+    "/pairing-auto": {
+      "path": "experiments/owner_h4_1/pairing-auto.html",
+      "blob": "cf8aabb34e556408f9a3ebe725be2586c78bf11c",
+      "type": "text/html; charset=utf-8"
+    },
+    "/pairing-auto.js": {
+      "path": "experiments/owner_h4_1/pairing-auto.js",
+      "blob": "53082c624b45ead6244e7585b7f681990b0c56be",
+      "type": "application/javascript; charset=utf-8"
+    }
+  },
+  "companion_overlay": {
+    "release/companion-h4.1/bridge.py": "816959e669cbc3eebf8649575d16999117e73334",
+    "release/companion-h4.1/launch.ps1": "db2cd2b875ce3b2b505d83f0ebcaf6d38af5a946",
+    "release/companion-h4.1/local.html": "d0ca264a99e65cfa8a4fa7c656bc21d78757c34b",
+    "release/companion-h4.1/local.js": "09b3ae0ac2cb78797e7c97bf75b73bcf6ba73b28"
+  },
+  "retained": {
+    "companion_windows_slot": "a4051f60143619869fd80499deddeefcf407825362ab5940f2206068c8a29dc8",
+    "companion_windows_seal": "eca3ea4548573a315d67a77836e718e74f7f42e45578c85bd4b9e254427e2595",
+    "companion_runtime": "6814747b69349bb1c528c7648f0a54f171396c65",
+    "python_server": "3.12.12",
+    "python_client": "3.12.10",
+    "engine": "9af275b18535005e36bd289a68ceb4a1d2f6c506",
+    "renderer": "1fb15f87eb8df9e1ac08123fb7a8e79ffad1c24d",
+    "mixer_donor": "f15ff91c1b80fc5f157099dcd9451d958d553ae6",
+    "v1_main": "7113fd2801558cc31bf9b2c1bfab360c7faa40ca",
+    "v1_g14": "19b7c9855a2af81900f6900b12ce1a375c556d6f"
+  },
+  "donors_not_deployable": {
+    "g14": {
+      "web/index.html": "48901bdd4026d4a27824928f431455de0657ea43",
+      "web/montara.js": "24f444f596bfbf99d02f236302551eaa5c81bbfb",
+      "web/montara.css": "4d55e6937b43c030d7e5b4ccb3db8155379cd1ef",
+      "web/cut-editor.js": "e5c22fa51fe5abc30a8a3f9f415ccdb4092340ec",
+      "web/full-session.js": "03e3f6f8acf3ad91158b27ca6606f25f087d3d43",
+      "web/companion.js": "3e39b833cbb6d4e4b137ae50786b69430a30d8b9",
+      "web/mix-levels.js": "b524381e98700eba1532131e5314fbdcb6220103",
+      "web/native-export.js": "9f23770fba1d0ffe344a8749e5d90c350a395417"
+    },
+    "mixer": {
+      "jam_mix_pipeline.py": "b0b7583f20cd56b9e9dae29dc3f3df8bb0d22102",
+      "requirements_app.txt": "a9b111e12485ba1d353232bb924804abbf8242d0",
+      "LICENSE": "f288702d2fa16d3cdf0035b15a9fcbc552cd88e7"
+    }
+  },
+  "route_contract": {
+    "scope": "H4.1 reference, not production edge; final H4.2 routes pending",
+    "get": [
+      "/auth/login",
+      "/auth/callback",
+      "/api/me",
+      "/api/projects",
+      "/health"
+    ],
+    "get_uuid_templates": [
+      "/api/recipes/{uuid}",
+      "/api/projects/{uuid}/recipe"
+    ],
+    "post": [
+      "/auth/logout",
+      "/api/projects",
+      "/api/companion/invite",
+      "/api/companion/invite-approve",
+      "/api/companion/invite-recovery-status",
+      "/api/companion/invite-recover",
+      "/api/companion/save-recipe",
+      "/api/companion/create-job",
+      "/api/companion/claim",
+      "/api/companion/assign",
+      "/api/companion/revoke"
+    ],
+    "query_only": "/auth/callback",
+    "max_body": 131072,
+    "request_headers": [
+      "accept",
+      "origin",
+      "content-type"
+    ],
+    "response_headers_required": [
+      "X-Montara-Session-Context",
+      "Set-Cookie",
+      "Cache-Control"
+    ],
+    "core_cookies": [
+      "__Host-montara-session",
+      "__Host-montara-login"
+    ],
+    "pending_routes": [
+      "/api/companion/save-frame-recipe",
+      "MIX derived representation registration"
+    ]
+  },
+  "mixer_dependency_plan": {
+    "status": "PENDING_OS_ABI_HASH_LICENSE_AND_REAL_LOAD",
+    "existing_windows": {
+      "numpy": "1.26.4",
+      "scipy": "1.17.1",
+      "flask": "3.1.3",
+      "cffi": "2.1.1",
+      "pycparser": "3.12",
+      "packaging": "26.4"
+    },
+    "candidate_additions_from_v1_linux_lock": {
+      "soundfile": "0.14.0",
+      "pyloudnorm": "0.2.0"
+    },
+    "native": "libsndfile bundled or independently pinned for OS/arch; verify loader origin",
+    "optional_not_approved": [
+      "matchering",
+      "numba",
+      "llvmlite",
+      "librosa",
+      "faster-whisper",
+      "GUI/updater"
+    ],
+    "targets": [
+      "Windows x64 CPython 3.12",
+      "macOS arm64 CPython 3.12",
+      "macOS x86_64 only if authorized and actual architecture verified"
+    ],
+    "license": "GPL-3.0 source license observed; distribution review with complete dependency/FFmpeg closure pending"
+  },
+  "pending": {
+    "assembled_candidate": null,
+    "frame_capability": null,
+    "mix_capability": null,
+    "asset_manifest": null,
+    "os_wheel_locks": null,
+    "bundle_sha256": null,
+    "release_acceptance": null
+  }
+}

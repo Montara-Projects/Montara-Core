@@ -1,0 +1,47 @@
+name: H4.2 #91 incremental planning only
+on:
+  push:
+    branches: ['efrain-004/h42-release-plan-91']
+    paths: ['qa/h42-integration/**','.github/workflows/h42-release-plan-91.yml']
+permissions:
+  contents: read
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Exact H4.1 and plan-only changes, isolated fixture
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(id -u)" != 0
+          base=cf9ac17f5ea41515d47dac1c3ec86a1e05fe765a
+          test "$(git rev-parse "$base^{tree}")" = e0a918b2a6ccb79f65e43a0e341c8243ce243773
+          test "$(git diff --name-only "$base" HEAD | sort)" = "$(printf '%s\n' .github/workflows/h42-release-plan-91.yml qa/h42-integration/release-plan.json qa/h42-integration/verify_plan.py | sort)"
+          ns="h42-plan-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          sudo -n ip netns add "$ns"
+          cleanup(){
+            pids=$(sudo -n ip netns pids "$ns")
+            if [ -n "$pids" ]; then
+              echo NAMESPACE_HAS_PROCESSES=FAIL
+              for p in $pids; do sudo -n kill -TERM "$p" 2>/dev/null || true; done
+              sleep 1
+              for p in $(sudo -n ip netns pids "$ns"); do sudo -n kill -KILL "$p" 2>/dev/null || true; done
+              sudo -n ip netns del "$ns"; return 1
+            fi
+            sudo -n ip netns del "$ns"
+          }
+          trap cleanup EXIT
+          sudo -n ip -n "$ns" link set lo up
+          test "$(sudo -n ip -n "$ns" -o link show | wc -l)" = 1
+          test -z "$(sudo -n ip -n "$ns" route show default)"
+          test -z "$(sudo -n ip -n "$ns" -6 route show default)"
+          sudo -n ip netns exec "$ns" runuser -u "$(id -un)" -- env PATH="$PATH" python3 -I -B "$PWD/qa/h42-integration/verify_plan.py" "$PWD"
+          cleanup
+          trap - EXIT
+          echo H42_PLAN_NAMESPACE_TEARDOWN=PASS
