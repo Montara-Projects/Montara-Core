@@ -200,6 +200,13 @@ class NativePhysical:
         self.invite=None
         return scope
 
+def terminal_failure(accepted,ceremony,rpc,waiting_reason):
+    # RPC failure has precedence; explicit pre-effect STOP and the actual
+    # waiting fence must not be discarded in favour of generic UNEXPECTED.
+    return rpc.failure or ceremony.base.failure or accepted.stop_body(
+        ceremony.phase,waiting_reason or "UNEXPECTED")
+
+
 def run(physical,accepted,adapter,worker,h41_folder,h42_folder):
     key=secrets.token_bytes(32);channel=secrets.token_hex(32)
     base=accepted.Ceremony(physical,channel)
@@ -210,15 +217,16 @@ def run(physical,accepted,adapter,worker,h41_folder,h42_folder):
         server.timeout=1
         check(webbrowser.open("http://127.0.0.1:"+str(server.server_port)+"/#"+key.hex()+"-"+channel,new=1),"local browser refused")
         print("H43_LOCAL_READY; autoriza en Montara; no cierres Companion.",flush=True)
-        first=time.monotonic()+180;delivery=None
+        first=time.monotonic()+180;delivery=None;waiting_reason=None
         while not server.rpc.failed and ceremony.phase not in ("stop","delivered"):
-            if ceremony.waiting_stop(first):break
+            waiting_reason=ceremony.waiting_stop(first)
+            if waiting_reason:break
             if ceremony.phase=="result":
                 if delivery is None:delivery=time.monotonic()+20
                 if time.monotonic()>delivery:break
             server.handle_request()
         if ceremony.phase not in ("result","delivered"):
-            failure=server.rpc.failure or accepted.stop_body(ceremony.phase,"UNEXPECTED")
+            failure=terminal_failure(accepted,ceremony,server.rpc,waiting_reason)
             print("H43_STOP_PHASE="+failure["phase"]+"; CODE="+failure["code"]+"; PRESERVE; NO_RETRY",flush=True)
             raise RuntimeError("physical session stopped; preserve")
         print("H43_LOCAL_RESULT=PASS; recibo y MP4 local; reproduccion humana y revocacion pendientes.",flush=True)

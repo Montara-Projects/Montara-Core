@@ -68,6 +68,11 @@ def local_assets(h41_folder,local_folder,origin,*,native_platform=None,source_la
     base=exact_replace(base,'window.open(origin+"/pairing-auto","_blank")','window.open(origin+"/h42/","_blank")')
     label={"win32":"Companion Windows","darwin":"Companion Mac"}.get(native_platform,"Companion laboratorio Linux")
     base=base.replace("Companion Windows",label)
+    if native:
+        # Preserve the authenticated, bounded local STOP diagnostic before any
+        # invite. Do not send another RPC after a potentially committed effect.
+        base=exact_replace(base,'rpc("stop",{reason:"STOP"}).catch(()=>{});',
+                                'rpc("stop",detail).catch(()=>{});')
     base=exact_replace(base,'  if(m.type==="stop"){stop(new LocalStop("OWNER_STOP",phase),false);return;}',
       '''  if(phase==="media"&&integrated){
     if(await integrated.handle(event))return;
@@ -281,6 +286,18 @@ class IntegratedCeremony:
         return {"scope":scope,"representations":rows}
     def dispatch(self,packet):
         check(not self.cutoff(),"window closed")
+        if self.environment=="h43-physical" and self.base.phase in ("info","ready") and packet.get("type")=="stop":
+            detail=packet.get("body")
+            if self.accepted.fields(detail,("reason","phase","code")):
+                self.accepted.stop_need(
+                    packet==self.accepted.message(self.channel,"stop",detail) and
+                    type(packet.get("v")) is int and
+                    type(detail["phase"]) is str and type(detail["code"]) is str and
+                    detail["phase"] in ("idle","info","opening","handshake","ready") and
+                    detail==self.accepted.stop_body(detail["phase"],detail["code"]),
+                    "RPC_PROTOCOL")
+                self.base.failure=dict(detail);self.base.phase="stop"
+                return self.accepted.message(self.channel,"stop",self.base.failure)
         if self.base.phase=="active" and packet.get("type")=="prepare-av":
             check(packet==self.accepted.message(self.channel,"prepare-av",{"scope":self.base.p.scope}),"media scope")
             self.base.phase="registering"
