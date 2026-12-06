@@ -183,6 +183,22 @@ def verify_master(path, expected, plan, plan_sha):
     return master["sha256"]
 
 
+def verify_bound_master(path, manifest, plan, plan_sha, binding):
+    """The caller supplies the authorized derived representation independently.
+    
+    This comparison is not itself authority: the caller must obtain and verify
+    the immutable binding through Core and local consent before either use.
+    """
+    require(set(binding) == {"representation_id", "mix_revision_id", "mix_plan_sha256",
+                             "sha256", "size_bytes"}, "invalid authorized master binding")
+    uid(binding["representation_id"])
+    require(binding["mix_revision_id"] == plan["mix_revision_id"]
+            and binding["mix_plan_sha256"] == plan_sha
+            and binding["sha256"] == manifest["master"]["sha256"]
+            and binding["size_bytes"] == manifest["master"]["size_bytes"], "wrong authorized master")
+    return verify_master(path, manifest, plan, plan_sha)
+
+
 def execute(plan, plan_sha, sources, root, v1, mixer, ffmpeg, ffprobe):
     """One fresh worker/process; trusted private paths from caller, no remote I/O."""
     validate_plan(plan, plan_sha)
@@ -208,6 +224,7 @@ def execute(plan, plan_sha, sources, root, v1, mixer, ffmpeg, ffprobe):
     from mixer_adapter.single_song import SingleSongMix
     import track_types
     import soundfile as sf
+    import numpy as np
 
     tracks = root / "tracks"
     tracks.mkdir()
@@ -229,8 +246,28 @@ def execute(plan, plan_sha, sources, root, v1, mixer, ffmpeg, ffprobe):
                                  original_info[rid]["channels"], 48000, str(out))
         subprocess.run(command, check=True, timeout=60)
         info = sf.info(str(out))
-        require(info.format == "WAV" and info.subtype == "FLOAT" and info.samplerate == 48000
-                and info.frames == plan["sample_count"], "extracted track length or format mismatch")
+        print("EXTRACTED_PCM=" + canonical(dict(format=info.format, subtype=info.subtype,
+             sample_rate=info.samplerate, frames=info.frames, channels=info.channels)), flush=True)
+        require(info.format in ("WAV", "WAVEX") and info.subtype == "FLOAT" and info.samplerate == 48000
+                and info.frames == plan["sample_count"]
+                and info.channels == original_info[rid]["channels"], "extracted track length or format mismatch")
+        # A WAVEX container is not a lossy codec. Independently validate the
+        # exact physical sample sequence (PCM16/24 fit exactly in float32).
+        # Check before DSP, in bounded blocks, including intentional silence.
+        with sf.SoundFile(str(sources[rid])) as original, sf.SoundFile(str(out)) as extracted:
+            position = 0
+            while position < plan["sample_count"]:
+                count = min(65536, plan["sample_count"] - position)
+                wanted = np.zeros((count, info.channels), dtype=np.float32)
+                a, b = max(position, delay), min(position + count, delay + overlap)
+                if b > a:
+                    original.seek(source_start + a - delay)
+                    block = original.read(b-a, dtype="float32", always_2d=True)
+                    require(len(block) == b-a, "source PCM window truncated")
+                    wanted[a-position:b-position] = block
+                actual = extracted.read(count, dtype="float32", always_2d=True)
+                require(np.array_equal(wanted, actual), "extracted PCM samples differ from authorized window")
+                position += count
         roles[name] = {"type": row["role"], "side": "", "chosen": True}
         faders[name], mutes[name] = row["fader_db"], row["mute"]
     job = SingleSongMix(tracks, root / "mix", track_types=track_types.validate(roles))

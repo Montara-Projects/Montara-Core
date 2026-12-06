@@ -17,7 +17,7 @@ import numpy as np
 import soundfile as sf
 
 from mix_pcm import (MIXER_PIN, WRAPPER_PIN, PROFILE, plan_digest, digest,
-                     validate_plan, verify_master, pcm_info, git, verify_checkout)
+                     validate_plan, verify_master, verify_bound_master, pcm_info, git, verify_checkout)
 from frame_contract import plan_frames, source_window
 from montara_core.adapters.native_engine_process import native_env, run_native
 
@@ -92,8 +92,15 @@ def mix_gate(root, v1, mixer, ffmpeg, ffprobe):
             raise AssertionError("real MIX worker failed")
         master = dest / "master.wav"
         manifest = json.loads((dest / "master-manifest.json").read_text())
-        # Two independent consumer calls against the same committed expectation.
-        assert verify_master(master, manifest, current, sha) == verify_master(master, manifest, current, sha)
+        # Simulated independently supplied immutable representation binding,
+        # not actual Core registration. Both consumers must match it.
+        binding = dict(representation_id=str(uuid.UUID(int=201+index)),
+                       mix_revision_id=current["mix_revision_id"], mix_plan_sha256=sha,
+                       sha256=manifest["master"]["sha256"], size_bytes=manifest["master"]["size_bytes"])
+        assert verify_bound_master(master, manifest, current, sha, binding) == binding["sha256"]
+        assert verify_bound_master(master, manifest, current, sha, binding) == binding["sha256"]
+        bad_binding = dict(binding, sha256="0"*64)
+        rejected(lambda: verify_bound_master(master,manifest,current,sha,bad_binding))
         data, rate = sf.read(str(master), dtype="float64", always_2d=True)
         assert rate == RATE and data.shape == (16*RATE, 2)
         # Exact extraction check of both windows, including delayed entry.
@@ -141,13 +148,15 @@ def frame_gate(root, engine, ffmpeg):
     # #417's color-marker principle extended to unique per-frame values.
     # This is a new tiny source-only fixture, no Stage/MP4 output render.
     video=root/"frame-source.mp4"
-    raw=b"".join(bytes([20+n])*64*64 for n in range(96))
-    subprocess.run([str(ffmpeg),"-v","error","-nostdin","-n","-f","rawvideo","-pix_fmt","gray",
+    # Generate and decode the same pixel format directly: conversion between
+    # full-range gray and limited-range YUV collapses some unique markers.
+    raw=b"".join(bytes([20+n])*64*64 + bytes([128])*(64*64//2) for n in range(96))
+    subprocess.run([str(ffmpeg),"-v","error","-nostdin","-n","-f","rawvideo","-pix_fmt","yuv420p",
                     "-s","64x64","-r","30","-i","pipe:0","-c:v","libx264","-qp","0",
                     "-pix_fmt","yuv420p",str(video)],input=raw,check=True,timeout=60)
-    out_args=["-map","0:v:0","-an","-pix_fmt","gray","-f","rawvideo","pipe:1"]
+    out_args=["-map","0:v:0","-an","-pix_fmt","yuv420p","-f","rawvideo","pipe:1"]
     decoded=call([str(ffmpeg),"-v","error","-i",str(video),*out_args])
-    frame_bytes=64*64
+    frame_bytes=64*64*3//2
     frames=[decoded[i:i+frame_bytes] for i in range(0,len(decoded),frame_bytes)]
     assert len(frames)==96 and len(set(frames))==96
     shots=[dict(representation_id="A",song_start_frame=0,source_start_frame=0,frame_count=61),
@@ -158,12 +167,12 @@ def frame_gate(root, engine, ffmpeg):
     rejected(lambda: plan_frames(shots,{"A":96,"B":96},needed-1,48000))
     bad=copy.deepcopy(shots); bad[1]["song_start_frame"]=60
     rejected(lambda: plan_frames(bad,{"A":96,"B":96},needed,48000))
-    for start in (61,62):
-        end=start+7
+    for start,count in ((61,7),(62,7),(62,1)):
+        end=start+count
         expected=b"".join(frames[start:end])
         exact=call([str(ffmpeg),"-v","error","-i",str(video),"-vf",source_window(start,end),*out_args])
         assert exact==expected
-        cmd=make_command(str(ffmpeg),str(video),{"clip_start_sec":start/30,"playback_speed":1},7/30)
+        cmd=make_command(str(ffmpeg),str(video),{"clip_start_sec":start/30,"playback_speed":1},count/30)
         # Remove progress output only (it shares stdout with raw decoded frames).
         i=cmd.index("-progress"); del cmd[i:i+2]
         legacy=call([*cmd,*out_args])
