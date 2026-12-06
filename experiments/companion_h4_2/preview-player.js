@@ -1,0 +1,161 @@
+"use strict";
+// Local-only controller. Integrator supplies existing HMAC rpc and local
+// media elements; owner receives only ready/state, never blobs or session IDs.
+// Exact timeline mapping; browser decode/seek is NOT an HQ frame oracle.
+function previewPoint(snapshot,frame){
+  if(!Number.isInteger(frame)||frame<0)throw Error("PREVIEW_FRAME");
+  const shot=snapshot.shots.find(s=>s.song_start_frame<=frame&&frame<s.song_start_frame+s.frame_count);
+  if(!shot)throw Error("PREVIEW_FRAME");
+  return {representation_id:shot.representation_id,source_frame:shot.source_start_frame+frame-shot.song_start_frame};
+}
+class LocalPreview{
+  constructor({rpc,audio,video,report,alive,clock=()=>performance.now()}){
+    this.rpc=rpc;this.audio=audio;this.video=video;this.report=report;this.alive=alive;this.clock=clock;
+    this.urls=new Map();this.epoch=0;this.closed=true;this.video.muted=true;
+  }
+  guard(epoch){
+    if(this.closed||epoch!==this.epoch||!this.alive()||this.clock()>=this.deadline)throw Error("PREVIEW_STOP");
+  }
+  signal(type,body={}){
+    // Strict metadata allowlist, no path, URL, session, bytes or snapshot.
+    this.report(type,{...this.choice,...body});
+  }
+  async open(request,consent){
+    if(consent!==true||!this.closed||!this.alive())throw Error("PREVIEW_CONSENT");
+    const epoch=++this.epoch;this.closed=false;this.session=null;
+    this.choice={scope:request.scope,recipe_revision_id:request.recipe_revision_id,snapshot_sha256:request.snapshot_sha256};
+    this.snapshot=request.snapshot;
+    this.deadline=this.clock()+30000;
+    try{
+      const answer=await this.rpc("preview-open",{request,consent:true});
+      this.guard(epoch);
+      const b=answer.body;
+      if(answer.type!=="preview-opened"||typeof b.session!=="string"||
+         !Number.isInteger(b.remaining_ms)||b.remaining_ms<=0||b.remaining_ms>30000||
+         !Number.isInteger(b.frames)||b.frames<=0)throw Error("PREVIEW_RESPONSE");
+      this.session=b.session;this.frames=b.frames;this.deadline=Math.min(this.deadline,this.clock()+b.remaining_ms);
+      this.timer=setTimeout(()=>this.stop(),Math.max(0,this.deadline-this.clock()));
+      for(const src of b.sources){
+        this.guard(epoch);
+        const wanted=this.snapshot.inputs.find(x=>x.representation_id===src.representation_id);
+        if(!wanted||wanted.sha256!==src.sha256||wanted.size_bytes!==src.size_bytes||
+           this.urls.has(src.representation_id)||!["audio/wav","video/mp4","video/quicktime"].includes(src.mime)||
+           !Number.isSafeInteger(src.size_bytes)||src.size_bytes<=0||src.size_bytes>8*1024*1024)throw Error("PREVIEW_SOURCE");
+        const buffer=new Uint8Array(src.size_bytes);let offset=0;
+        while(offset<buffer.length){
+          this.guard(epoch);
+          const res=await this.rpc("preview-read",{session:this.session,representation_id:src.representation_id,offset});
+          this.guard(epoch);
+          const c=res.body;
+          if(res.type!=="preview-bytes"||c.session!==this.session||c.representation_id!==src.representation_id||
+             c.offset!==offset||typeof c.bytes_b64!=="string")throw Error("PREVIEW_CHUNK");
+          const bytes=Uint8Array.from(atob(c.bytes_b64),x=>x.charCodeAt(0));
+          if(!bytes.length||bytes.length>32768||offset+bytes.length>buffer.length||
+             c.done!==(offset+bytes.length===buffer.length))throw Error("PREVIEW_CHUNK");
+          buffer.set(bytes,offset);offset+=bytes.length;
+        }
+        const digest=Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",buffer)),
+          x=>x.toString(16).padStart(2,"0")).join("");
+        this.guard(epoch);
+        if(digest!==src.sha256)throw Error("PREVIEW_HASH");
+        this.urls.set(src.representation_id,URL.createObjectURL(new Blob([buffer],{type:src.mime})));
+      }
+      if(this.urls.size!==this.snapshot.inputs.length||!this.urls.has(this.snapshot.master_representation_id))
+        throw Error("PREVIEW_INPUTS");
+      await this.load(this.audio,this.urls.get(this.snapshot.master_representation_id),epoch);
+      if(this.audio.duration<this.frames/30)throw Error("PREVIEW_MASTER_COVERAGE");
+      await this.seekFrame(0);
+      this.guard(epoch);this.signal("preview-ready");
+      // Recheck only during an explicitly active local view, not idle Companion.
+      this.liveTimer=setInterval(()=>this.recheck(epoch),5000);
+    }catch(error){this.stop();throw Error("PREVIEW_STOP");}
+  }
+  async waitMedia(element,event,action,epoch){
+    this.guard(epoch);
+    await new Promise((resolve,reject)=>{
+      let timer;
+      const clean=()=>{clearTimeout(timer);element.removeEventListener(event,ok);element.removeEventListener("error",bad);};
+      const ok=()=>{clean();resolve();},bad=()=>{clean();reject(Error("PREVIEW_MEDIA"));};
+      element.addEventListener(event,ok,{once:true});element.addEventListener("error",bad,{once:true});
+      timer=setTimeout(bad,3000);
+      try{action();}catch{bad();}
+    });
+    this.guard(epoch);
+  }
+  async load(element,url,epoch){
+    if(element.src===url&&element.readyState>=1)return;
+    await this.waitMedia(element,"loadedmetadata",()=>{element.src=url;element.load();},epoch);
+    if(!Number.isFinite(element.duration)||element.duration<=0)throw Error("PREVIEW_MEDIA");
+  }
+  async align(frame,epoch){
+    const p=previewPoint(this.snapshot,frame),url=this.urls.get(p.representation_id);
+    if(!url)throw Error("PREVIEW_CAMERA");
+    await this.load(this.video,url,epoch);
+    const shot=this.snapshot.shots.find(s=>s.song_start_frame<=frame&&frame<s.song_start_frame+s.frame_count);
+    if(this.video.duration<(shot.source_start_frame+shot.frame_count)/30)throw Error("PREVIEW_COVERAGE");
+    const time=p.source_frame/30;
+    if(Math.abs(this.video.currentTime-time)>0.000001)
+      await this.waitMedia(this.video,"seeked",()=>{this.video.currentTime=time;},epoch);
+    this.current=p.representation_id;
+  }
+  async seekFrame(frame){
+    const epoch=this.epoch;this.guard(epoch);
+    this.pause();
+    const target=frame/30;previewPoint(this.snapshot,frame);
+    if(Math.abs(this.audio.currentTime-target)>0.000001)
+      await this.waitMedia(this.audio,"seeked",()=>{this.audio.currentTime=target;},epoch);
+    await this.align(frame,epoch);
+    this.guard(epoch);this.signal("preview-state",{frame,state:"paused"});
+  }
+  async play(){
+    const epoch=this.epoch;this.guard(epoch);
+    if(this.playing)return;
+    try{
+      const frame=Math.floor(this.audio.currentTime*30);
+      await this.align(frame,epoch);
+      await this.video.play();this.guard(epoch);await this.audio.play();this.guard(epoch);
+      this.playing=true;this.tick(epoch);
+    }catch{this.stop();}
+  }
+  async tick(epoch){
+    try{
+      this.guard(epoch);if(!this.playing)return;
+      const frame=Math.floor(this.audio.currentTime*30);
+      if(frame>=this.frames||this.audio.ended){this.pause();this.signal("preview-state",{frame:this.frames-1,state:"ended"});return;}
+      const p=previewPoint(this.snapshot,frame);
+      if(this.current!==p.representation_id||Math.abs(this.video.currentTime-p.source_frame/30)>2/30){
+        // Audio master is the authority; pause rather than show wrong camera.
+        this.audio.pause();this.video.pause();
+        await this.align(frame,epoch);this.guard(epoch);
+        if(!this.playing)return;
+        await this.video.play();this.guard(epoch);await this.audio.play();this.guard(epoch);
+      }
+      if(frame!==this.lastFrame){this.lastFrame=frame;this.signal("preview-state",{frame,state:"playing"});}
+      this.animation=requestAnimationFrame(()=>this.tick(epoch));
+    }catch{this.stop();}
+  }
+  pause(){this.playing=false;cancelAnimationFrame(this.animation);this.audio.pause();this.video.pause();}
+  async recheck(epoch){
+    if(this.checking||this.closed)return;
+    this.checking=true;
+    try{
+      this.guard(epoch);
+      const r=await this.rpc("preview-check",{session:this.session});
+      this.guard(epoch);
+      if(r.type!=="preview-live"||r.body.session!==this.session||
+         !Number.isInteger(r.body.remaining_ms)||r.body.remaining_ms<=0)throw Error("PREVIEW_REVOKED");
+      this.deadline=Math.min(this.deadline,this.clock()+r.body.remaining_ms);
+    }catch{this.stop();}finally{this.checking=false;}
+  }
+  stop(){
+    if(this.closed)return;
+    this.closed=true;++this.epoch;this.pause();clearTimeout(this.timer);clearInterval(this.liveTimer);
+    for(const element of [this.audio,this.video]){element.removeAttribute("src");element.load();}
+    for(const url of this.urls.values())URL.revokeObjectURL(url);
+    this.urls.clear();
+    const session=this.session;this.session=null;
+    this.signal("preview-state",{frame:0,state:"stopped"});
+    // Nonmutating cleanup only; server expiry also drops bytes if ACK is lost.
+    if(session&&!this.checking)this.rpc("preview-close",{session}).catch(()=>{});
+  }
+}
