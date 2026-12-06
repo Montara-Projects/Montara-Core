@@ -28,8 +28,10 @@ class SQLiteCoreStore(SQLiteProjectStore, SQLiteJobStore, SQLiteMediaStore, SQLi
         if enable_frame_recipes and not (enable_lifecycle and pairing_scope is not None and enable_channel and enable_companion):
             raise ValueError("frame recipes require isolated lifecycle")
         if enable_mix and not (enable_frame_recipes and enable_lifecycle and pairing_scope is not None
-                               and reopen_identity is None and pilot is None):
+                               and pilot is None):
             raise ValueError("MIX requires isolated frame laboratory")
+        if enable_mix and reopen_identity is not None and not enable_invitations:
+            raise ValueError("protected MIX requires isolated certificate issuer")
         self._mix_enabled = enable_mix is True
         self._mix_ready = {}
         self._frame_enabled = enable_frame_recipes is True

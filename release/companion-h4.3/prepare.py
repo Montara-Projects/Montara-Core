@@ -1,0 +1,281 @@
+"""Private Windows successor. PLAN is read-only. BUILD is later authorized,
+offline, in a new slot; no physical action has been performed by this recipe.
+No downloads, archive upload, global install, cleanup, activation or render.
+"""
+import argparse
+import ctypes
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import shutil
+import stat
+import subprocess
+import sys
+import zipfile
+
+HERE=Path(__file__).resolve().parent
+RECIPE=HERE.parent.parent
+sys.path.insert(0,str(HERE))
+import protected_release as protected
+CORE,TREE=protected.CORE,protected.TREE
+OLD="a4051f60143619869fd80499deddeefcf407825362ab5940f2206068c8a29dc8"
+OLD_SEAL="eca3ea4548573a315d67a77836e718e74f7f42e45578c85bd4b9e254427e2595"
+FLOOR=2*1024**3
+
+def need(ok,msg):
+    if not ok:raise RuntimeError(msg)
+def sha(path):
+    with path.open("rb") as f:return hashlib.file_digest(f,"sha256").hexdigest()
+def enc(value):return json.dumps(value,sort_keys=True,separators=(",",":"),ensure_ascii=True).encode()
+def read(path):
+    need(path.is_file() and path.stat().st_size<=8*1024**2,"bounded metadata")
+    def unique(pairs):
+        result={}
+        for k,v in pairs:
+            need(k not in result,"duplicate metadata")
+            result[k]=v
+        return result
+    return json.loads(path.read_bytes(),object_pairs_hook=unique)
+def load(name,path):
+    spec=importlib.util.spec_from_file_location(name,path);module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module);return module
+
+def payload_paths():
+    result={}
+    for folder,names in (
+        ("companion_h3_2",("local.py","native_fs.py")),
+        ("companion_h3_3",("client.py","credentials.py","lifecycle.py","pairing.py")),
+        ("companion_h4_2",("composition.py","integrated_client.py","integrated_state.py","mix_session.py",
+            "frame_session.py","preview.py","slice.py","owner-bridge.js","preview-player.js")),
+        ("av_h4_2",("mix_pcm.py",))):
+        for name in names:result["app/"+folder+"/"+name]=RECIPE/"experiments"/folder/name
+    for name in ("bridge.py","local.js","local.html"):result["app/h41/"+name]=RECIPE/"release/companion-h4.1"/name
+    for name in ("physical.py","slot_runtime.py","launch.py","protected_release.py","protected-bundle-manifest.json"):result["app/h43/"+name]=HERE/name
+    result["app/h43/package_helper.py"]=RECIPE/"release/companion-h3.10-wan/package.py"
+    return result
+
+def wheels(root,update,plan,*,require_extra=False):
+    found={};missing=[]
+    for group,folder in ((plan["historical"],root/"wheels"),(plan["additional"],update/"delta-wheels")):
+        for name,row in sorted(group.items()):
+            p=folder/Path(row["file"]).name
+            if not p.exists() and name in plan["additional"]:
+                missing.append(name);continue
+            need(p.is_file() and p.stat().st_size==row["bytes"] and sha(p)==row["sha256"],"wheel identity")
+            found[name]=(p,row)
+    need(not require_extra or not missing,"four approved delta wheels required")
+    return found,missing
+
+def identity(root,revision,tree):
+    need(sys.platform=="win32" and sys.flags.isolated and sys.flags.dont_write_bytecode and
+         sys.getwindowsversion().build==19045 and not ctypes.windll.shell32.IsUserAnAdmin(),
+         "ordinary physical Windows only")
+    need(root.is_absolute() and root.resolve()==root and root.name=="MontaraV2Lab" and
+         RECIPE==root/"updates"/revision/"recipe","private recipe path")
+    old=root/"slots"/OLD
+    sealpath=old/"installed.json"
+    need(sha(sealpath)==OLD_SEAL and Path(sys.prefix).resolve()==old/"venv" and
+         Path(sys.executable).resolve()==old/"venv/Scripts/python.exe","exact previous slot")
+    seal=read(sealpath)
+    helper=old/"app/companion_h3_2/native_fs.py"
+    need(sha(helper)==seal["files"]["app/companion_h3_2/native_fs.py"]["sha256"] and
+         sha(Path(sys.executable))==seal["files"]["venv/Scripts/python.exe"]["sha256"],"old executable/helper")
+    sys.path[:0]=[str(old/"app/companion_h3_3"),str(helper.parent)]
+    import native_fs as native
+    native.verify_private(root);native.verify_private(old);native.verify_private(sealpath)
+    selector=load("h310_selector",RECIPE/"release/companion-h3.10-wan/selector.py")
+    pkg=selector.pkg
+    git=selector.environment(root)
+    selector.checkout(RECIPE,revision,tree)
+    protected.verify_source(pkg.command,git,RECIPE)
+    protected.verify_provenance(HERE/"protected-bundle-manifest.json")
+    need(pkg.inventory(old,native)==seal["files"],"old slot integrity")
+    native.verify_private(root/"state");native.verify_private(root/"state/companion.lock")
+    need((root/"state/companion.lock").stat().st_size==1,"historic lock")
+    runtime=pkg.target();tools=pkg.tools()
+    for path in (RECIPE,RECIPE.parent,root/"wheels",root/"build-tools"):
+        native.verify_private(path)
+    return old,native,selector,pkg,git,runtime,tools
+
+def durable(path,data,native):
+    with path.open("xb") as f:f.write(data);f.flush();os.fsync(f.fileno())
+    native.own_new(path)
+
+def run(pkg,args,cwd):
+    return pkg.command(args,cwd=cwd)
+
+def donor_status(root,pkg,git,plan):
+    rows={"renderer":plan["renderer_pin"],"engine":plan["engine_pin"],
+          "mix-wrapper-h43":plan["wrapper_pin"],"mixer-h43":plan["mixer_pin"]}
+    missing=[]
+    for name,pin in rows.items():
+        path=root/"checkouts"/name
+        if not path.exists():missing.append(name);continue
+        pkg.checkout(path,pin)
+    if "mixer-h43" not in missing:
+        m=root/"checkouts/mixer-h43"
+        for name,key in (("LICENSE","mixer_license_blob"),("THIRD_PARTY_NOTICES.md","mixer_notices_blob")):
+            need(run(pkg,[git,"-C",m,"rev-parse","HEAD:"+name],root)==plan[key],"MIX notices pin")
+    return missing
+
+def build(a,ctx,plan,found,update):
+    old,native,selector,pkg,git,runtime,tools=ctx
+    root=a.root
+    need(a.approval=="FER_APPROVED_H43_PRIVATE_BUILD" and a.closure is not None and
+         a.closure_sha256 is not None,"separate authorized private build required")
+    native.verify_private(a.closure)
+    need(sha(a.closure)==a.closure_sha256,"private release decision changed")
+    decision=read(a.closure)
+    need(decision=={"schema":1,"scope":"private-synthetic-windows","status":"GO_PRIVATE_BUILD",
+                    "recipe_commit":a.recipe_commit,"recipe_tree":a.recipe_tree},"release decision not applicable")
+    need(len(found)==26 and not donor_status(root,pkg,git,plan),"complete private inputs required")
+    for p,row in found.values():native.verify_private(p)
+    build_tools=[]
+    for name,h in pkg.PROVIDERS["build_tools"].items():
+        p=root/"build-tools"/name;native.verify_private(p);need(sha(p)==h,"build tool pin");build_tools.append(p)
+    # Reuse the proven disk estimate; no separate user prompt in this approved block.
+    provision=load("h310_provision",RECIPE/"release/companion-h3.10-wan/provision.py")
+    budget=provision.budget(root,old,[p for p,_ in found.values()],build_tools)
+    need(budget["admissible"],"insufficient space")
+    from lifecycle import installation_lock,private
+    with installation_lock(private(root/"state")):
+        before=selector.state_snapshot(root)
+        need(not any(os.path.lexists(update/n) for n in ("h43-build","h43-started.json","candidate-h43.json")),
+             "previous build preserved")
+        durable(update/"h43-started.json",enc({"recipe":a.recipe_commit,"budget":budget}),native)
+        scratch=update/"h43-build";native.make_private(scratch)
+        free0=shutil.disk_usage(root).free
+        def space():
+            free=shutil.disk_usage(root).free
+            need(free>=FLOOR and free0-free<=budget["peak_budget_bytes"],"space budget exhausted")
+        sourcezip=scratch/"source.zip"
+        run(pkg,[git,"-C",RECIPE,"archive","--format=zip","--output="+str(sourcezip),CORE,"--","src","pyproject.toml","README.md"],scratch)
+        native.own_new(sourcezip)
+        src=scratch/"src";native.make_private(src)
+        with zipfile.ZipFile(sourcezip) as z:
+            infos=z.infolist()
+            need(len(infos)<30000 and sum(i.file_size for i in infos)<64*1024**2,"source archive bounds")
+            for i in infos:
+                pkg.filename(i.filename.rstrip("/"))
+                need(stat.S_IFMT(i.external_attr>>16) in (0,stat.S_IFREG,stat.S_IFDIR),"nonregular archive member")
+            z.extractall(src)
+        pkg.inventory(src,native,normalize=True)
+        base=root/"runtime/python.exe"
+        wheel_dir=scratch/"wheel";native.make_private(wheel_dir)
+        pinned=update/"core-wheel"/protected.WHEEL
+        if os.path.lexists(pinned):
+            native.verify_private(pinned)
+            protected.verify_wheel(pinned)
+            cw=pinned
+        else:
+            buildenv=scratch/"build-venv"
+            run(pkg,[base,"-I","-B","-m","venv","--copies",buildenv],scratch)
+            bp=buildenv/"Scripts/python.exe"
+            run(pkg,[bp,"-I","-B","-m","pip","--isolated","install","--no-index","--no-deps","--no-compile","--no-cache-dir",*build_tools],scratch)
+            os.environ.update(SOURCE_DATE_EPOCH=run(pkg,[git,"-C",RECIPE,"show","-s","--format=%ct",CORE],scratch),
+                              PYTHONHASHSEED="0",TZ="UTC")
+            run(pkg,[bp,"-I","-B","-m","pip","--isolated","wheel","--no-index","--no-build-isolation","--no-deps",
+                     "--no-cache-dir","--wheel-dir",wheel_dir,src],scratch)
+            cw=list(wheel_dir.glob("*.whl"));need(len(cw)==1,"one Core wheel");cw=cw[0]
+        # A local build is NOT a second authority; exact protected bytes or STOP.
+        protected.verify_wheel(cw)
+        space()
+        expected={f.relative_to(src/"src").as_posix():sha(f) for f in (src/"src/montara_core").rglob("*") if f.is_file()}
+        with zipfile.ZipFile(cw) as z:
+            names=[n for n in z.namelist() if n.startswith("montara_core/") and not n.endswith("/")]
+            need(len(names)==len(set(names)) and set(names)==set(expected) and
+                 all(hashlib.sha256(z.read(n)).hexdigest()==expected[n] for n in names),"Core wheel exact source")
+        members=payload_paths();members["wheels/"+cw.name]=cw
+        files={rel:{"bytes":p.stat().st_size,"sha256":sha(p)} for rel,p in sorted(members.items())}
+        versions={k:{"version":v["version"],"sha256":v["sha256"],"bytes":v["bytes"],"file":p.name} for k,(p,v) in found.items()}
+        versions["montara-core"]={"version":pkg.wheel_info(cw)["version"],"sha256":sha(cw),"bytes":cw.stat().st_size,"file":cw.name}
+        manifest={"format":5,"scope":"private-synthetic-windows","layout":"short-v1","core_commit":CORE,"core_tree":TREE,
+            "core_manifest_sha256":protected.MANIFEST_SHA256,
+            "recipe_commit":a.recipe_commit,"recipe_tree":a.recipe_tree,"baseline_seal_sha256":OLD_SEAL,
+            "release_decision_sha256":a.closure_sha256,"runtime":runtime,"tools":tools,"wheels":versions,"files":files}
+        protected.verify_slot_manifest(manifest)
+        raw=enc(manifest);digest=hashlib.sha256(raw).hexdigest()
+        slot=root/"slots"/digest
+        native.make_private(slot)
+        for rel,p in members.items():
+            pkg.filename(rel)
+            target=slot/rel
+            target.parent.mkdir(parents=True,exist_ok=True)
+            with p.open("rb") as source,target.open("xb") as dest:shutil.copyfileobj(source,dest)
+            need(sha(target)==files[rel]["sha256"],"payload changed")
+        durable(slot/"manifest.json",raw,native)
+        run(pkg,[base,"-I","-B","-m","venv","--copies",slot/"venv"],scratch)
+        py=slot/"venv/Scripts/python.exe"
+        run(pkg,[py,"-I","-B","-m","pip","--isolated","install","--no-index","--no-deps","--no-compile","--no-cache-dir",
+                 *[p for p,_ in found.values()],slot/"wheels"/cw.name],scratch)
+        run(pkg,[py,"-I","-B","-m","pip","check"],scratch);space()
+        pkg.inventory(slot,native,normalize=True)
+        result=run(pkg,[py,"-I","-B",slot/"app/h43/slot_runtime.py",digest],scratch)
+        need("H43_NATIVE_PREFLIGHT=PASS; MIX_ABI=PASS; AV=0" in result.splitlines(),"installed native preflight")
+        need(selector.state_snapshot(root)==before and sha(old/"installed.json")==OLD_SEAL and
+             pkg.inventory(old,native)==read(old/"installed.json")["files"],"historic evidence changed")
+        selector.checkout(RECIPE,a.recipe_commit,a.recipe_tree)
+        inventory=pkg.inventory(slot,native)
+        durable(slot/"installed.json",enc({"format":5,"manifest_sha256":digest,"files":inventory}),native)
+        seal=sha(slot/"installed.json")
+        need(pkg.inventory(slot,native)==inventory,"new seal changed");space()
+        durable(update/"candidate-h43.json",enc({"format":5,"manifest_sha256":digest,"seal_sha256":seal,
+             "recipe_commit":a.recipe_commit,"recipe_tree":a.recipe_tree,"scope":"private-synthetic-windows",
+             "activation":"NOT_AUTHORIZED"}),native)
+        print("H43_CANDIDATE_PREPARED=PASS; AV=0; ACTIVATION=NO; MANIFEST="+digest+"; SEAL="+seal,flush=True)
+
+def verify_candidate(a,ctx,update):
+    old,native,selector,pkg,git,runtime,tools=ctx
+    need(a.manifest_sha256 is not None and a.seal_sha256 is not None,"exact candidate and seal required")
+    need(pkg.HEX.fullmatch(a.manifest_sha256) and pkg.HEX.fullmatch(a.seal_sha256),"candidate digests")
+    record=update/"candidate-h43.json";native.verify_private(record)
+    row=read(record)
+    need(row=={"format":5,"manifest_sha256":a.manifest_sha256,"seal_sha256":a.seal_sha256,
+               "recipe_commit":a.recipe_commit,"recipe_tree":a.recipe_tree,"scope":"private-synthetic-windows",
+               "activation":"NOT_AUTHORIZED"},"candidate record")
+    slot=a.root/"slots"/a.manifest_sha256
+    native.verify_private(slot)
+    manifest=slot/"manifest.json";seal=slot/"installed.json"
+    native.verify_private(manifest);native.verify_private(seal)
+    s=read(seal);m=read(manifest)
+    protected.verify_slot_manifest(m)
+    protected.verify_wheel(slot/"wheels"/protected.WHEEL)
+    protected.verify_provenance(slot/"app/h43/protected-bundle-manifest.json")
+    need(sha(manifest)==a.manifest_sha256 and sha(seal)==a.seal_sha256 and
+         s["format"]==5 and s["manifest_sha256"]==a.manifest_sha256 and
+         m["recipe_commit"]==a.recipe_commit and m["recipe_tree"]==a.recipe_tree and
+         s["files"]==pkg.inventory(slot,native),"candidate verification")
+    for rel,source in payload_paths().items():
+        need(m["files"][rel]=={"bytes":source.stat().st_size,"sha256":sha(source)} and
+             s["files"][rel]==m["files"][rel],"installed source identity")
+    need(m["runtime"]==runtime and m["tools"]==tools,"shared profile drift")
+    print("H43_CANDIDATE_VERIFY=PASS; AV=0; ACTIVATION=NO",flush=True)
+
+def main():
+    p=argparse.ArgumentParser(allow_abbrev=False)
+    p.add_argument("--root",type=Path,required=True)
+    p.add_argument("--recipe-commit",required=True);p.add_argument("--recipe-tree",required=True)
+    p.add_argument("--mode",choices=("plan","build","verify"),default="plan")
+    p.add_argument("--approval");p.add_argument("--closure",type=Path);p.add_argument("--closure-sha256")
+    p.add_argument("--manifest-sha256");p.add_argument("--seal-sha256")
+    a=p.parse_args()
+    ctx=identity(a.root,a.recipe_commit,a.recipe_tree)
+    plan=read(HERE/"wheel-plan.json");update=RECIPE.parent
+    protected.verify_plan(plan)
+    if a.mode=="verify":
+        verify_candidate(a,ctx,update);return
+    need(len(plan["historical"])==22 and len(plan["additional"])==4 and plan["core_commit"]==CORE,"wheel plan")
+    found,missing=wheels(a.root,update,plan,require_extra=a.mode=="build")
+    old,native,selector,pkg,git,runtime,tools=ctx
+    donors=donor_status(a.root,pkg,git,plan)
+    print("H43_PLAN="+json.dumps({"reused_wheels":22,"additional_wheels":4,"missing_delta":missing,
+        "missing_donors":donors,"additional_compressed_bytes":sum(x["bytes"] for x in plan["additional"].values()),
+        "free_bytes":shutil.disk_usage(a.root).free,"activation":"NOT_AUTHORIZED","AV":0},sort_keys=True),flush=True)
+    if a.mode=="build":build(a,ctx,plan,found,update)
+
+if __name__=="__main__":
+    try:main()
+    except (Exception,KeyboardInterrupt) as exc:
+        print("H43_PREPARE_STOP="+type(exc).__name__+"; PRESERVE; NO_RETRY",flush=True)
+        raise SystemExit(1) from None

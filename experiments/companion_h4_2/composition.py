@@ -49,21 +49,25 @@ def exact_replace(text,old,new):
     check(text.count(old)==1,"local composition donor changed")
     return text.replace(old,new)
 
-def local_assets(h41_folder,local_folder,origin):
+def local_assets(h41_folder,local_folder,origin,*,native_platform=None,source_labels=None):
     """Derive only local transport/presentation glue, preserve HMAC and pairing.
     The exact origin comes from trusted LAB config and is never wildcard.
     """
     parsed=urlsplit(origin)
-    check(parsed.scheme=="https" and parsed.hostname in ("localhost","127.0.0.1","montara.test") and
+    native=native_platform in ("win32","darwin") and native_platform==sys.platform
+    check((native_platform is None or native) and parsed.scheme=="https" and
+          (native or parsed.hostname in ("localhost","127.0.0.1","montara.test")) and
+          bool(parsed.hostname) and parsed.username is None and parsed.password is None and
           origin=="https://"+parsed.netloc and not parsed.path and not parsed.query and not parsed.fragment,
-          "synthetic loopback HTTPS owner required")
+          "exact synthetic HTTPS owner required")
     base=pinned_bytes(Path(h41_folder)/"local.js",H41_BLOBS["local.js"]).decode()
     base=exact_replace(base,'let key,channel,origin,popup,seq=0,phase="idle",busy=false,timer=null,pending=null,linkTimer=null;',
       'let key,channel,origin,popup,seq=0,phase="idle",busy=false,timer=null,pending=null,linkTimer=null;\\nlet integrated=null,localPlayer=null;'.replace("\\n","\n"))
     base=exact_replace(base,'need(url.protocol==="https:"&&url.origin===origin&&!url.port);',
       'need(url.protocol==="https:"&&url.origin===origin&&origin==='+json.dumps(origin)+');')
     base=exact_replace(base,'window.open(origin+"/pairing-auto","_blank")','window.open(origin+"/h42/","_blank")')
-    base=base.replace("Companion Windows","Companion laboratorio Linux")
+    label={"win32":"Companion Windows","darwin":"Companion Mac"}.get(native_platform,"Companion laboratorio Linux")
+    base=base.replace("Companion Windows",label)
     base=exact_replace(base,'  if(m.type==="stop"){stop(new LocalStop("OWNER_STOP",phase),false);return;}',
       '''  if(phase==="media"&&integrated){
     if(await integrated.handle(event))return;
@@ -109,6 +113,12 @@ boot();''')
     html=pinned_bytes(Path(h41_folder)/"local.html",H41_BLOBS["local.html"]).decode()
     html=exact_replace(html,"Se utilizarán sólo los tres originales históricos: cámara A, cámara B y audio maestro. No se subirán los archivos.",
         "Se utilizarán dos cámaras y dos pistas PCM sintéticas consentidas. El máster será derivado por Mixer. No se subirán archivos.")
+    if source_labels is not None:
+        from html import escape
+        from local import locator
+        check(native and type(source_labels) is tuple and len(source_labels)==4,"local selection labels")
+        labels="".join("<li>"+escape(locator(name))+"</li>" for name in source_labels)
+        html=exact_replace(html,"No se subirán archivos.","No se subirán archivos.</p><ul>"+labels+"</ul><p>Confirma estos cuatro archivos y el destino local.")
     html=exact_replace(html,'<p id="result"></p>','''<section id="preview-controls" hidden>
 <h2>Previa local</h2><video id="preview-video" muted preload="auto"></video><audio id="preview-audio" preload="auto"></audio>
 <button id="preview-play">Reproducir</button><button id="preview-pause">Pausa</button>
@@ -122,7 +132,7 @@ class FrameAdapter:
     """Admission is exact imported module bytes, pinned donors and tools,
     not a stub callback or merely the presence of the schema2 model.
     """
-    def __init__(self,renderer,engine,ffmpeg,ffprobe,*,module_blobs,tool_sha256):
+    def __init__(self,renderer,engine,ffmpeg,ffprobe,*,module_blobs,tool_sha256,native_platform=None):
         from montara_core.adapters import zucker_engine,frame_export,pcm_wav
         self.modules={"zucker_engine":zucker_engine,"frame_export":frame_export,"pcm_wav":pcm_wav}
         check(set(module_blobs)==set(self.modules),"exact frame-adapter-v1 profile required")
@@ -130,17 +140,26 @@ class FrameAdapter:
         check(set(tool_sha256)=={"ffmpeg","ffprobe"},"exact media tool profile")
         self.tool_sha256=dict(tool_sha256)
         self.renderer,self.engine,self.ffmpeg,self.ffprobe=map(Path,(renderer,engine,ffmpeg,ffprobe))
+        check(native_platform is None or native_platform==sys.platform and native_platform in ("win32","darwin"),
+              "explicit native frame profile required")
+        self.native_platform=native_platform
+        self._native_preflight_done=False
         self.adapter=zucker_engine.ZuckerEngineAdapter(self.renderer,self.engine,enable_frame_recipes=True)
     def admit(self):
         from montara_core.domain.execution import RENDERER_REVISION,ENGINE_REVISION
         from montara_core.adapters.zucker_engine import _checked_checkout
-        check(sys.platform=="linux" and self.adapter.enable_frame_recipes is True,"explicit frame lab profile")
+        check((sys.platform=="linux" and self.native_platform is None or
+               self.native_platform==sys.platform and sys.platform in ("win32","darwin")) and
+              self.adapter.enable_frame_recipes is True,"explicit frame profile")
         for key,module in self.modules.items():pinned_bytes(Path(module.__file__).resolve(),self.blobs[key])
         _checked_checkout(self.renderer,RENDERER_REVISION);_checked_checkout(self.engine,ENGINE_REVISION)
         for name,path in (("ffmpeg",self.ffmpeg),("ffprobe",self.ffprobe)):
             check(path.is_absolute() and path.resolve(strict=True)==path and Path(shutil.which(name) or "").resolve()==path and
                   file_sha(path)==self.tool_sha256[name],
                   "frame tool resolution changed")
+        if self.native_platform is not None and not self._native_preflight_done:
+            self.adapter.preflight_native()
+            self._native_preflight_done=True
         return FRAME_CAPABILITY
     def execute(self,spec,*,stop_requested):
         check(self.admit()==FRAME_CAPABILITY and not stop_requested(),"frame admission/authority")
@@ -206,7 +225,11 @@ class IntegratedCeremony:
     No alternative pairing method or fabricated scope. Local four-source
     selection is provided by explicit trusted lab configuration, never web.
     """
-    def __init__(self,accepted,base,*,sources,frame_adapter,mix_worker):
+    def __init__(self,accepted,base,*,sources,frame_adapter,mix_worker,physical_environment=None):
+        check(physical_environment is None or
+              (physical_environment=="h43-physical" and sys.platform in ("win32","darwin") and
+               base.p.environment==physical_environment),"explicit physical synthetic profile")
+        self.environment=physical_environment or "h42-lab"
         self.accepted,self.base=accepted,base
         self.sources=tuple(sources);self.frame_adapter,self.mix_worker=frame_adapter,mix_worker
         self.channel=base.channel
@@ -222,7 +245,7 @@ class IntegratedCeremony:
         return self.base.waiting_stop(first_deadline)
     def _prepare(self):
         p=self.base.p
-        check(not self.cutoff() and p.scope["environment"]=="h42-lab","synthetic active scope required")
+        check(not self.cutoff() and p.scope["environment"]==self.environment,"synthetic active scope required")
         # Selected credential is real and still tied to the accepted scope.
         folder,scope=p.profile.selected()
         check(scope==p.scope,"selected credential scope changed")
@@ -274,7 +297,9 @@ class IntegratedCeremony:
                 self.base.phase="stop";raise
         return self.base.dispatch(packet)
 
-def loopback_server(accepted,ceremony,h41_folder,local_folder,*,key,origin):
-    assets,script_hash=local_assets(h41_folder,local_folder,origin)
+def loopback_server(accepted,ceremony,h41_folder,local_folder,*,key,origin,native_platform=None,source_labels=None):
+    assets,script_hash=local_assets(h41_folder,local_folder,origin,native_platform=native_platform,source_labels=source_labels)
     rpc=accepted.Rpc(key,ceremony.channel,ceremony.dispatch)
-    return accepted.ExclusiveHTTP(("127.0.0.1",0),preview_handler(accepted.handler(rpc,assets,script_hash)))
+    server=accepted.ExclusiveHTTP(("127.0.0.1",0),preview_handler(accepted.handler(rpc,assets,script_hash)))
+    server.rpc=rpc
+    return server

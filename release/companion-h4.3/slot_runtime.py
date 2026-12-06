@@ -1,0 +1,134 @@
+"""Admission of a private installed H4.3 slot. Preflight has no pairing or AV."""
+import hashlib
+import importlib
+import importlib.metadata
+import json
+import os
+from pathlib import Path
+import platform
+import shutil
+import sys
+import sysconfig
+
+HERE=Path(__file__).resolve().parent
+APP=HERE.parent
+SLOT=APP.parent
+ROOT=SLOT.parent.parent
+sys.path.insert(0,str(HERE))
+import protected_release as protected
+CORE,TREE=protected.CORE,protected.TREE
+BASE_PY="4d6f5f81a4bca11191c4c7c6b43632694d0a4ce74e068619d8fdc161d469859a"
+GIT="177bc8a9af84fa3a400c694c975fda731d048279c074e1a93947ce8b067ebb48"
+BASE_SLOT="a4051f60143619869fd80499deddeefcf407825362ab5940f2206068c8a29dc8"
+BASE_SEAL="eca3ea4548573a315d67a77836e718e74f7f42e45578c85bd4b9e254427e2595"
+def need(ok,msg):
+    if not ok:raise RuntimeError(msg)
+def sha(path):
+    with path.open("rb") as f:return hashlib.file_digest(f,"sha256").hexdigest()
+def read(path):
+    need(path.is_file() and path.stat().st_size<=8*1024**2,"bounded metadata")
+    def unique(pairs):
+        result={}
+        for k,v in pairs:
+            need(k not in result,"duplicate metadata")
+            result[k]=v
+        return result
+    return json.loads(path.read_bytes(),object_pairs_hook=unique)
+
+def paths():
+    need(sys.flags.isolated and sys.flags.dont_write_bytecode and sys.platform=="win32" and
+         platform.machine().lower()=="amd64" and sys.version_info[:3]==(3,12,10),
+         "private installed Windows x64 interpreter")
+    need(ROOT.name=="MontaraV2Lab" and SLOT.parent.name=="slots" and
+         Path(sys.prefix).resolve()==SLOT/"venv" and
+         Path(sys.executable).resolve()==SLOT/"venv/Scripts/python.exe" and
+         Path(sys._base_executable).resolve()==ROOT/"runtime/python.exe" and
+         sha(ROOT/"runtime/python.exe")==BASE_PY,"exact private installation")
+    sys.path[:0]=[str(APP/"companion_h3_3"),str(APP/"companion_h3_2"),str(APP/"companion_h4_2"),
+                  str(APP/"av_h4_2"),str(HERE)]
+    import native_fs
+    from package_helper import plain,inventory,tools,target
+    need(Path(native_fs.__file__).resolve()==APP/"companion_h3_2/native_fs.py","native module origin")
+    native_fs.verify_private(ROOT);native_fs.verify_private(SLOT)
+    need(sha(ROOT/"slots"/BASE_SLOT/"installed.json")==BASE_SEAL,"historical seal changed")
+    git=ROOT/"git/cmd/git.exe"
+    native_fs.verify_private(git);need(sha(git)==GIT,"private Git bytes")
+    system=Path(os.environ["SystemRoot"])
+    for k in tuple(os.environ):
+        if k.startswith(("GIT_","PYTHON","PIP_")):del os.environ[k]
+    os.environ.update(PATH=os.pathsep.join(map(str,(ROOT/"media",ROOT/"runtime",git.parent,system/"System32",system))),
+        HOME=str(ROOT/"home"),USERPROFILE=str(ROOT/"home"),APPDATA=str(ROOT/"appdata"),
+        LOCALAPPDATA=str(ROOT/"localdata"),TEMP=str(ROOT/"tmp"),TMP=str(ROOT/"tmp"),
+        GIT_CONFIG_NOSYSTEM="1",GIT_CONFIG_GLOBAL=os.devnull,GIT_OPTIONAL_LOCKS="0",
+        GIT_CONFIG_COUNT="1",GIT_CONFIG_KEY_0="core.autocrlf",GIT_CONFIG_VALUE_0="false",GIT_TERMINAL_PROMPT="0")
+    return native_fs,git
+
+def preflight(expected_manifest,*,seal_sha=None):
+    native,git=paths()
+    from package_helper import inventory,tools,target
+    manifest=SLOT/"manifest.json";native.verify_private(manifest)
+    need(sha(manifest)==expected_manifest==SLOT.name,"candidate identity")
+    m=read(manifest)
+    protected.verify_slot_manifest(m)
+    protected.verify_wheel(SLOT/"wheels"/protected.WHEEL)
+    protected.verify_provenance(HERE/"protected-bundle-manifest.json")
+    need(m["format"]==5 and m["scope"]=="private-synthetic-windows" and
+         m["core_commit"]==CORE and m["core_tree"]==TREE and m["layout"]=="short-v1" and
+         m["baseline_seal_sha256"]==BASE_SEAL and m["runtime"]==target() and m["tools"]==tools(),
+         "manifest profile")
+    if seal_sha is not None:
+        p=SLOT/"installed.json";native.verify_private(p);s=read(p)
+        need(sha(p)==seal_sha and s["format"]==5 and s["manifest_sha256"]==expected_manifest and
+             s["files"]==inventory(SLOT,native),"sealed candidate inventory")
+    for rel,row in m["files"].items():
+        from package_helper import filename
+        filename(rel)
+        p=SLOT/rel;native.verify_private(p)
+        need(p.stat().st_size==row["bytes"] and sha(p)==row["sha256"],"candidate payload changed")
+    site=Path(sysconfig.get_path("purelib")).resolve()
+    need(site.is_relative_to(SLOT/"venv"),"private site-packages")
+    for dist,row in m["wheels"].items():
+        need(importlib.metadata.version(dist)==row["version"],"wheel version mismatch")
+    for name in ("numpy","scipy","cv2","PIL","cryptography","jwt","win32api","soundfile","pyloudnorm",
+                 "future","typing_extensions","montara_core"):
+        mod=importlib.import_module(name)
+        need(Path(mod.__file__).resolve().is_relative_to(site),"dependency imported outside slot")
+    for name,folder in (("client","companion_h3_3"),("lifecycle","companion_h3_3"),("credentials","companion_h3_3"),
+                        ("local","companion_h3_2"),("composition","companion_h4_2"),("mix_session","companion_h4_2"),
+                        ("mix_pcm","av_h4_2")):
+        mod=importlib.import_module(name)
+        need(Path(mod.__file__).resolve()==APP/folder/(name+".py"),"client import outside slot")
+    # Verify the actual mapped libsndfile DLL, not just a filename on disk.
+    import ctypes,soundfile
+    dll=site/"_soundfile_data/libsndfile_x64.dll"
+    k=ctypes.WinDLL("kernel32",use_last_error=True)
+    k.GetModuleHandleW.argtypes=[ctypes.c_wchar_p];k.GetModuleHandleW.restype=ctypes.c_void_p
+    k.GetModuleFileNameW.argtypes=[ctypes.c_void_p,ctypes.c_wchar_p,ctypes.c_uint32]
+    k.GetModuleFileNameW.restype=ctypes.c_uint32
+    handle=k.GetModuleHandleW(dll.name);buf=ctypes.create_unicode_buffer(32768)
+    length=k.GetModuleFileNameW(handle,buf,len(buf)) if handle else 0
+    need(0<length<len(buf) and Path(buf.value).resolve()==dll and
+         soundfile.__libsndfile_version__=="1.2.2" and
+         sha(dll)=="22518c16f9d13eda5ae5adf999c4740d7d16cc2d6b178b36dd4ac2f759a38559",
+         "MIX native DLL identity")
+    from physical import MODULE_BLOBS
+    from composition import FrameAdapter
+    from mix_session import MixWorker
+    renderer=ROOT/"checkouts/renderer";engine=ROOT/"checkouts/engine"
+    ffmpeg=ROOT/"media/ffmpeg.exe";ffprobe=ROOT/"media/ffprobe.exe"
+    hashes={n:v["sha256"] for n,v in m["tools"].items()}
+    adapter=FrameAdapter(renderer,engine,ffmpeg,ffprobe,module_blobs=MODULE_BLOBS,
+                         tool_sha256=hashes,native_platform="win32")
+    worker=MixWorker(worker=APP/"av_h4_2/mix_pcm.py",v1=ROOT/"checkouts/mix-wrapper-h43",
+        mixer=ROOT/"checkouts/mixer-h43",ffmpeg=ffmpeg,ffprobe=ffprobe,git=git,
+        worker_sha256=m["files"]["app/av_h4_2/mix_pcm.py"]["sha256"],
+        tool_sha256={**hashes,"git":GIT},native_platform="win32")
+    adapter.admit();worker.admit()
+    print("H43_NATIVE_PREFLIGHT=PASS; MIX_ABI=PASS; AV=0",flush=True)
+    return adapter,worker
+
+if __name__=="__main__":
+    try:preflight(sys.argv[1])
+    except (Exception,KeyboardInterrupt) as exc:
+        print("H43_PREFLIGHT_STOP="+type(exc).__name__+"; PRESERVE; NO_RETRY",flush=True)
+        raise SystemExit(1) from None
