@@ -119,6 +119,39 @@ def donor_status(root,pkg,git,plan):
             need(run(pkg,[git,"-C",m,"rev-parse","HEAD:"+name],root)==plan[key],"MIX notices pin")
     return missing
 
+def locked_state_snapshot(root,selector,native):
+    """H4.3 only, called while installation_lock is held.
+    Windows locks the byte against reads through other handles, even in this
+    process. Observe the permanent lock by metadata/ACL, not file contents.
+    All other historical state and experiment entries retain the old snapshot.
+    """
+    import win32security
+    flags=win32security.OWNER_SECURITY_INFORMATION|win32security.DACL_SECURITY_INFORMATION
+    result={}
+    lock=root/"state/companion.lock"
+    for folder in (root/"state",root/"experiment"):
+        selector.pkg.plain(folder)
+        for p in sorted(folder.rglob("*")):
+            selector.pkg.plain(p)
+            need(p.is_dir() or p.is_file(),"unexpected state object")
+            key=p.relative_to(root).as_posix()
+            if p==lock:
+                native.verify_private(p)
+                info=p.lstat()
+                need(stat.S_ISREG(info.st_mode) and info.st_size==1 and
+                     info.st_ino!=0 and info.st_nlink==1,"stable installation lock identity")
+                acl=win32security.GetNamedSecurityInfo(str(p),win32security.SE_FILE_OBJECT,flags)
+                result[key]=("locked-metadata-v1",info.st_dev,info.st_ino,info.st_size,
+                             info.st_nlink,info.st_mode,info.st_mtime_ns,info.st_ctime_ns,
+                             getattr(info,"st_file_attributes",0),
+                             win32security.ConvertSecurityDescriptorToStringSecurityDescriptor(
+                                 acl,win32security.SDDL_REVISION_1,flags))
+            else:
+                result[key]=None if p.is_dir() else selector.sha(p)
+            need(len(result)<=30000,"state inventory limit")
+    need("state/companion.lock" in result,"installation lock missing")
+    return result
+
 def build(a,ctx,plan,found,update):
     old,native,selector,pkg,git,runtime,tools=ctx
     root=a.root
@@ -140,7 +173,7 @@ def build(a,ctx,plan,found,update):
     need(budget["admissible"],"insufficient space")
     from lifecycle import installation_lock,private
     with installation_lock(private(root/"state")):
-        before=selector.state_snapshot(root)
+        before=locked_state_snapshot(root,selector,native)
         need(not any(os.path.lexists(update/n) for n in ("h43-build","h43-started.json","candidate-h43.json")),
              "previous build preserved")
         durable(update/"h43-started.json",enc({"recipe":a.recipe_commit,"budget":budget}),native)
@@ -213,7 +246,7 @@ def build(a,ctx,plan,found,update):
         pkg.inventory(slot,native,normalize=True)
         result=run(pkg,[py,"-I","-B",slot/"app/h43/slot_runtime.py",digest],scratch)
         need("H43_NATIVE_PREFLIGHT=PASS; MIX_ABI=PASS; AV=0" in result.splitlines(),"installed native preflight")
-        need(selector.state_snapshot(root)==before and sha(old/"installed.json")==OLD_SEAL and
+        need(locked_state_snapshot(root,selector,native)==before and sha(old/"installed.json")==OLD_SEAL and
              pkg.inventory(old,native)==read(old/"installed.json")["files"],"historic evidence changed")
         selector.checkout(RECIPE,a.recipe_commit,a.recipe_tree)
         inventory=pkg.inventory(slot,native)
