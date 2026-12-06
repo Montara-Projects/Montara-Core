@@ -11,7 +11,8 @@ function previewPoint(snapshot,frame){
 class LocalPreview{
   constructor({rpc,audio,video,report,alive,clock=()=>performance.now()}){
     this.rpc=rpc;this.audio=audio;this.video=video;this.report=report;this.alive=alive;this.clock=clock;
-    this.urls=new Map();this.epoch=0;this.closed=true;this.video.muted=true;
+    this.urls=new Map();this.epoch=0;this.action=0;this.closed=true;this.video.muted=true;
+    this.inFlight=null;this.cleanup=Promise.resolve(true);
   }
   guard(epoch){
     if(this.closed||epoch!==this.epoch||!this.alive()||this.clock()>=this.deadline)throw Error("PREVIEW_STOP");
@@ -20,18 +21,23 @@ class LocalPreview{
     // Strict metadata allowlist, no path, URL, session, bytes or snapshot.
     this.report(type,{...this.choice,...body});
   }
+  async call(kind,body){
+    if(this.inFlight)throw Error("PREVIEW_BUSY");
+    const pending=this.rpc(kind,body);this.inFlight=pending;
+    try{return await pending;}finally{if(this.inFlight===pending)this.inFlight=null;}
+  }
   async open(request,consent){
     if(consent!==true||!this.closed||!this.alive())throw Error("PREVIEW_CONSENT");
     const epoch=++this.epoch;this.closed=false;this.session=null;
     this.choice={scope:request.scope,recipe_revision_id:request.recipe_revision_id,snapshot_sha256:request.snapshot_sha256};
     this.snapshot=request.snapshot;
-    this.deadline=this.clock()+30000;
+    this.deadline=this.clock()+90000;
     try{
-      const answer=await this.rpc("preview-open",{request,consent:true});
+      const answer=await this.call("preview-open",{request,consent:true});
       this.guard(epoch);
       const b=answer.body;
       if(answer.type!=="preview-opened"||typeof b.session!=="string"||
-         !Number.isInteger(b.remaining_ms)||b.remaining_ms<=0||b.remaining_ms>30000||
+         !Number.isInteger(b.remaining_ms)||b.remaining_ms<=0||b.remaining_ms>90000||
          !Number.isInteger(b.frames)||b.frames<=0)throw Error("PREVIEW_RESPONSE");
       this.session=b.session;this.frames=b.frames;this.deadline=Math.min(this.deadline,this.clock()+b.remaining_ms);
       this.timer=setTimeout(()=>this.stop(),Math.max(0,this.deadline-this.clock()));
@@ -44,7 +50,7 @@ class LocalPreview{
         const buffer=new Uint8Array(src.size_bytes);let offset=0;
         while(offset<buffer.length){
           this.guard(epoch);
-          const res=await this.rpc("preview-read",{session:this.session,representation_id:src.representation_id,offset});
+          const res=await this.call("preview-read",{session:this.session,representation_id:src.representation_id,offset});
           this.guard(epoch);
           const c=res.body;
           if(res.type!=="preview-bytes"||c.session!==this.session||c.representation_id!==src.representation_id||
@@ -64,8 +70,17 @@ class LocalPreview{
         throw Error("PREVIEW_INPUTS");
       await this.load(this.audio,this.urls.get(this.snapshot.master_representation_id),epoch);
       if(this.audio.duration<this.frames/30)throw Error("PREVIEW_MASTER_COVERAGE");
-      await this.seekFrame(0);
+      // Decode readiness and coverage of every referenced camera, not only
+      // the first shot. The master has not started yet.
+      for(const rep of new Set(this.snapshot.shots.map(s=>s.representation_id))){
+        await this.load(this.video,this.urls.get(rep),epoch);
+        const end=Math.max(...this.snapshot.shots.filter(s=>s.representation_id===rep)
+          .map(s=>s.source_start_frame+s.frame_count));
+        if(this.video.duration<end/30)throw Error("PREVIEW_COVERAGE");
+      }
+      await this.seekFrame(0,false);
       this.guard(epoch);this.signal("preview-ready");
+      this.signal("preview-state",{frame:0,state:"paused"});
       // Recheck only during an explicitly active local view, not idle Companion.
       this.liveTimer=setInterval(()=>this.recheck(epoch),5000);
     }catch(error){this.stop();throw Error("PREVIEW_STOP");}
@@ -83,8 +98,9 @@ class LocalPreview{
     this.guard(epoch);
   }
   async load(element,url,epoch){
-    if(element.src===url&&element.readyState>=1)return;
-    await this.waitMedia(element,"loadedmetadata",()=>{element.src=url;element.load();},epoch);
+    if(!url)throw Error("PREVIEW_SOURCE");
+    if(element.src===url&&element.readyState>=2)return;
+    await this.waitMedia(element,"loadeddata",()=>{element.src=url;element.load();},epoch);
     if(!Number.isFinite(element.duration)||element.duration<=0)throw Error("PREVIEW_MEDIA");
   }
   async align(frame,epoch){
@@ -96,26 +112,34 @@ class LocalPreview{
     const time=p.source_frame/30;
     if(Math.abs(this.video.currentTime-time)>0.000001)
       await this.waitMedia(this.video,"seeked",()=>{this.video.currentTime=time;},epoch);
+    if(this.video.readyState<2)throw Error("PREVIEW_NOT_DECODED");
     this.current=p.representation_id;
   }
-  async seekFrame(frame){
+  async seekFrame(frame,notify=true){
     const epoch=this.epoch;this.guard(epoch);
-    this.pause();
+    this.pause();const action=this.action;
     const target=frame/30;previewPoint(this.snapshot,frame);
     if(Math.abs(this.audio.currentTime-target)>0.000001)
       await this.waitMedia(this.audio,"seeked",()=>{this.audio.currentTime=target;},epoch);
     await this.align(frame,epoch);
-    this.guard(epoch);this.signal("preview-state",{frame,state:"paused"});
+    this.guard(epoch);
+    if(action!==this.action)return;
+    if(notify)this.signal("preview-state",{frame,state:"paused"});
   }
   async play(){
     const epoch=this.epoch;this.guard(epoch);
-    if(this.playing)return;
+    if(this.playing||this.starting)return;
+    this.starting=true;const action=++this.action;
     try{
       const frame=Math.floor(this.audio.currentTime*30);
       await this.align(frame,epoch);
-      await this.video.play();this.guard(epoch);await this.audio.play();this.guard(epoch);
+      if(action!==this.action)return;
+      await this.video.play();this.guard(epoch);
+      if(action!==this.action){this.video.pause();return;}
+      await this.audio.play();this.guard(epoch);
+      if(action!==this.action){this.audio.pause();this.video.pause();return;}
       this.playing=true;this.tick(epoch);
-    }catch{this.stop();}
+    }catch{this.stop();}finally{this.starting=false;}
   }
   async tick(epoch){
     try{
@@ -130,17 +154,19 @@ class LocalPreview{
         if(!this.playing)return;
         await this.video.play();this.guard(epoch);await this.audio.play();this.guard(epoch);
       }
-      if(frame!==this.lastFrame){this.lastFrame=frame;this.signal("preview-state",{frame,state:"playing"});}
+      if(frame!==this.lastFrame&&(!this.lastReport||this.clock()-this.lastReport>=250)){
+        this.lastFrame=frame;this.lastReport=this.clock();this.signal("preview-state",{frame,state:"playing"});
+      }
       this.animation=requestAnimationFrame(()=>this.tick(epoch));
     }catch{this.stop();}
   }
-  pause(){this.playing=false;cancelAnimationFrame(this.animation);this.audio.pause();this.video.pause();}
+  pause(){++this.action;this.playing=false;cancelAnimationFrame(this.animation);this.audio.pause();this.video.pause();}
   async recheck(epoch){
     if(this.checking||this.closed)return;
     this.checking=true;
     try{
       this.guard(epoch);
-      const r=await this.rpc("preview-check",{session:this.session});
+      const r=await this.call("preview-check",{session:this.session});
       this.guard(epoch);
       if(r.type!=="preview-live"||r.body.session!==this.session||
          !Number.isInteger(r.body.remaining_ms)||r.body.remaining_ms<=0)throw Error("PREVIEW_REVOKED");
@@ -148,14 +174,24 @@ class LocalPreview{
     }catch{this.stop();}finally{this.checking=false;}
   }
   stop(){
-    if(this.closed)return;
+    if(this.closed)return this.cleanup;
     this.closed=true;++this.epoch;this.pause();clearTimeout(this.timer);clearInterval(this.liveTimer);
     for(const element of [this.audio,this.video]){element.removeAttribute("src");element.load();}
     for(const url of this.urls.values())URL.revokeObjectURL(url);
     this.urls.clear();
     const session=this.session;this.session=null;
-    this.signal("preview-state",{frame:0,state:"stopped"});
-    // Nonmutating cleanup only; server expiry also drops bytes if ACK is lost.
-    if(session&&!this.checking)this.rpc("preview-close",{session}).catch(()=>{});
+    try{this.signal("preview-state",{frame:0,state:"stopped"});}catch{}
+    // No export after an uncertain close. Wait for in-flight read/check;
+    // a lost OPEN ACK leaves no local session ID and must fail closed.
+    const pending=this.inFlight;
+    this.cleanup=(async()=>{
+      try{
+        if(pending)await pending;
+        if(!session)return false;
+        const r=await this.call("preview-close",{session});
+        return r.type==="preview-closed";
+      }catch{return false;}
+    })();
+    return this.cleanup;
   }
 }

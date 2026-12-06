@@ -17,7 +17,7 @@ CORRELATION={"scope","recipe_revision_id","snapshot_sha256"}
 MAX_SOURCE=8*1024**2
 MAX_TOTAL=16*1024**2
 CHUNK=32*1024
-TTL=30
+TTL=90
 CHECK_INTERVAL=5
 
 class PreviewSession:
@@ -32,6 +32,7 @@ class PreviewSession:
         self.state,self.peer,self.consented=state,peer,tuple(dict(x) for x in consented)
         self.clock=clock
         self._active=None
+        self._last_closed=None
     @property
     def closed(self):
         if self._active is not None and self.clock()>=self._active["deadline"]:
@@ -124,6 +125,8 @@ class PreviewSession:
         return {"session":a["id"],"remaining_ms":max(0,int((a["deadline"]-self.clock())*1000))}
     def close(self):
         # Drop all local-only copies. No durable media or remote mutation.
+        if self._active is not None:
+            self._last_closed=self._active["id"]
         self._active=None
     def dispatch(self,kind,body):
         # Called ONLY by the existing authenticated loopback Rpc; owner page
@@ -137,9 +140,13 @@ class PreviewSession:
             if kind=="preview-check":
                 return "preview-live",self.check_live(body)
             if kind=="preview-close":
-                check(type(body) is dict and set(body)=={"session"} and not self.closed and
-                      body["session"]==self._active["id"],"preview close identity")
-                self.close();return "preview-closed",{}
+                check(type(body) is dict and set(body)=={"session"},"preview close fields")
+                if self.closed:
+                    check(body["session"]==self._last_closed and self._last_closed is not None,"preview close identity")
+                else:
+                    check(body["session"]==self._active["id"],"preview close identity")
+                    self.close()
+                return "preview-closed",{}
             raise ValueError("preview operation unavailable")
         except Exception:
             self.close()

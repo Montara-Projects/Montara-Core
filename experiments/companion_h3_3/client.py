@@ -448,7 +448,7 @@ class LifecycleClient(ChannelClient):
         if capabilities is None:
             capabilities=allowed
         check(protocol_min==protocol_max==1 and LIFECYCLE in capabilities and
-              (FRAME_CAPABILITY in capabilities)==self.frame_enabled and set(capabilities)<=set(allowed),
+              (FRAME_CAPABILITY in capabilities)==self.frame_enabled,
               "explicit frame negotiation required")
         result=self._exchange("hello",{"protocol_min":1,"protocol_max":1,
             "capabilities":list(capabilities),"issued_at":int(time.time())})

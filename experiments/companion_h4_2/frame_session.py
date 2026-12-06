@@ -51,11 +51,12 @@ class FrameSession:
         with installation_lock(self.state.install):
             check(not list(self.state.attempts.path.iterdir()),"new attempt context required")
             check(self.admit_adapter()==FRAME_CAPABILITY,"frame adapter unavailable")
+            started=self.clock()
             response=self.client.hello()
             check(response["scope"]==self.state.scope and FRAME_CAPABILITY in self.client.negotiated,
                   "frame capability unavailable")
         self.ready=choice
-        self.ready_until=self.clock()+120
+        self.ready_until=started+120
         self.phase="ready"
         return dict(choice)
     def validate_assignment(self,body,row):
