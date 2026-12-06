@@ -30,7 +30,8 @@ async function settled(h){
 }
 function fixture(opts={}){
     const elems=new Map(), listeners={}, sent=[], calls=[];
-    let contextValue=CTX, auth=true;
+    let contextValue=CTX, auth=true, clock=0, timerId=0;
+    const timers=new Map();let meCalls=0;
     const peer={closed:false,postMessage(data,target){sent.push({data:clone(data),target});}};
     const window={opener:peer,addEventListener(type,fn){listeners[type]=fn;}};
     const getEl=id=>{
@@ -49,7 +50,11 @@ function fixture(opts={}){
         calls.push({path,body:b});
         if(b!==undefined){assert.equal(options.method,"POST");assert.equal(b.session_context,contextValue);
             assert.equal(options.headers["Content-Type"],"application/json");}
-        if(path==="/api/me")return auth?response({account_id:U(1),session_context:contextValue}):response({},401);
+        if(path==="/api/me"){
+            meCalls++;
+            if(opts.delayMe===meCalls)clock+=10001;
+            return auth?response({account_id:U(1),session_context:contextValue}):response({},401);
+        }
         if(path==="/api/projects"){assert.equal(b,undefined);return response(opts.projects??[P]);}
         assert.equal(b.consent,true);
         const op=path.replace("/api/companion/","");
@@ -57,7 +62,10 @@ function fixture(opts={}){
         const p={...b};delete p.session_context;
         if(op==="invite"){
             assert.deepEqual(p,{project_id:P.id,rotate_device_id:null,consent:true});
-            return response({invitation:PACKET.invitation,expires_at:Math.floor(Date.now()/1000)+300,scope:S});
+            const result=response({invitation:PACKET.invitation,expires_at:Math.floor(Date.now()/1000)+300,scope:S},200,opts.badInviteHeader?"x".repeat(43):contextValue);
+            if(opts.delayInvite)clock+=10001;
+            if(opts.changeAfterInvite)contextValue="z".repeat(43);
+            return result;
         }
         if(op==="invite-approve"){
             assert.deepEqual(p,{...PACKET,consent:true});
@@ -97,17 +105,24 @@ function fixture(opts={}){
     // Timers are controlled explicitly in this dry gate. No production timer or real socket.
     const ctx=vm.createContext({document:{getElementById:getEl},window,
         location:{protocol:"https:",origin:ORIGIN},crypto:webcrypto,TextEncoder,AbortSignal,
-        fetch,setTimeout:()=>1,clearTimeout(){},setInterval:fn=>{listeners.tick=fn;}});
+        fetch,performance:{now:()=>clock},setTimeout:fn=>{timers.set(++timerId,fn);return timerId;},
+        clearTimeout:id=>timers.delete(id),setInterval:fn=>{listeners.tick=fn;}});
     vm.runInContext(code,ctx);
     return {get:name=>vm.runInContext(name,ctx),sent,calls,peer,window,elems,getEl,
         mutations:()=>calls.filter(x=>x.body!==undefined).map(x=>x.path.split("/").at(-1)),
         changeSession:()=>{contextValue="z".repeat(43);},auth:v=>{auth=v;},
-        tick:()=>listeners.tick(),
+        tick:()=>listeners.tick(),advance:ms=>{clock+=ms;},expire:()=>{for(const fn of [...timers.values()])fn();},
         async message(type,body,{source=peer,origin=LOOP,channel=CH}={}){
             listeners.message({source,origin,data:{v:1,channel,type,body}});
             await settled(this);
         },
-        async click(id){const el=getEl(id);assert.equal(el.disabled,false,"disabled "+id);await el.click();await settled(this);}
+        async click(id,autoProbe=true){
+            const el=getEl(id);assert.equal(el.disabled,false,"disabled "+id);await el.click();await settled(this);
+            if(id==="link"&&autoProbe&&this.get("phase")==="probing")await this.ack();
+        },
+        async ack(overrides={}){const p=sent.findLast(x=>x.data.type==="probe");assert.ok(p);
+            await this.message("probe-ok",p.data.body,overrides);
+        }
     };
 }
 async function ready(h){
@@ -191,4 +206,75 @@ test("revocation no work after bridge loss; lost revoke ACK never replays",async
     assert.equal(h.get("phase"),"stop");assert.equal(h.getEl("revoke").disabled,false);
     await h.click("revoke");assert.equal(h.get("phase"),"stop");assert.equal(h.getEl("revoke").disabled,true);
     assert.deepEqual(h.mutations(),["invite","invite-approve","revoke"]);
+});
+
+/* #81: only these differential cases execute in the focal CI. Existing tests
+   above are adapted to the new mandatory handshake for future regression use,
+   but the already accredited #78 gate is not repeated in this work. */
+test("H312 delta: human wait no mutation, fresh authenticated challenge yields one invite",async()=>{
+    const h=fixture();await ready(h);h.advance(181000);
+    await h.click("link",false);
+    assert.equal(h.get("phase"),"probing");
+    assert.deepEqual(h.mutations(),[]);
+    const probe=h.sent.findLast(x=>x.data.type==="probe");
+    assert.match(probe.data.body.challenge,/^[0-9a-f]{64}$/);
+    assert.equal(probe.target,LOOP);
+    await h.ack({source:{}});await h.ack({origin:"http://127.0.0.1:49154"});await h.ack({channel:"0".repeat(64)});
+    assert.deepEqual(h.mutations(),[]);
+    h.advance(1000);await h.ack();
+    assert.equal(h.get("phase"),"csr");
+    assert.deepEqual(h.mutations(),["invite"]);
+    assert.equal(h.sent.filter(x=>x.data.type==="invite").length,1);
+    await h.ack();
+    assert.deepEqual(h.mutations(),["invite"]);
+    assert.equal(h.sent.filter(x=>x.data.type==="invite").length,1);
+});
+test("H312 delta: dead bridge despite live WindowProxy, timeout and late ACK",async()=>{
+    const h=fixture();await ready(h);await h.click("link",false);
+    assert.equal(h.peer.closed,false);
+    h.advance(10000);h.expire();
+    assert.equal(h.get("phase"),"stop");
+    assert.match(h.getEl("status").textContent,/PROBE_TIMEOUT/);
+    await h.ack();
+    assert.deepEqual(h.mutations(),[]);assert.ok(h.getEl("link").disabled);
+});
+test("H312 delta: wrong challenge and stale ACK with throttled timer cannot mutate",async()=>{
+    const wrong=fixture();await ready(wrong);await wrong.click("link",false);
+    await wrong.message("probe-ok",{challenge:"0".repeat(64)});
+    assert.equal(wrong.get("phase"),"stop");assert.deepEqual(wrong.mutations(),[]);
+    const stale=fixture();await ready(stale);await stale.click("link",false);
+    stale.advance(10000);await stale.ack();
+    assert.equal(stale.get("phase"),"stop");
+    assert.match(stale.getEl("status").textContent,/PROBE_EXPIRED/);
+    assert.deepEqual(stale.mutations(),[]);
+});
+test("H312 delta: changed N1 or slow N1 recheck after probe never POSTs invite",async()=>{
+    const h=fixture();await ready(h);await h.click("link",false);h.changeSession();await h.ack();
+    assert.equal(h.get("phase"),"stop");assert.match(h.getEl("status").textContent,/SESSION_PRE_INVITE/);
+    assert.deepEqual(h.mutations(),[]);
+    // preflight me calls 1-3; click=4; ACK recheck=5
+    const slow=fixture({delayMe:5});await ready(slow);await slow.click("link",false);await slow.ack();
+    assert.equal(slow.get("phase"),"stop");assert.match(slow.getEl("status").textContent,/PROBE_EXPIRED/);
+    assert.deepEqual(slow.mutations(),[]);
+});
+test("H312 delta: committed or uncertain invite cannot be delivered on stale session/response",async()=>{
+    for(const opts of [{delayInvite:true},{changeAfterInvite:true},{badInviteHeader:true},{drop:"invite"},{delayMe:6}]){
+        const h=fixture(opts);await ready(h);await h.click("link",false);await h.ack();
+        assert.equal(h.get("phase"),"stop",JSON.stringify(opts));
+        assert.deepEqual(h.mutations(),["invite"]);
+        assert.equal(h.sent.filter(x=>x.data.type==="invite").length,0);
+        await h.ack();assert.deepEqual(h.mutations(),["invite"]);
+    }
+});
+test("H312 delta: sanitized local STOP while awaiting probe, unknown fields never printed",async()=>{
+    for(const [body,expected] of [
+        [{reason:"STOP",phase:"armed",code:"PROBE_EXPIRED"},"LOCAL_ARMED_PROBE_EXPIRED"],
+        [{reason:"STOP",phase:"secret-raw-value",code:"secret-raw-value"},"LOCAL_STOP_UNKNOWN"],
+        [{reason:"STOP"},"LOCAL_STOP"]]){
+        const h=fixture();await ready(h);await h.click("link",false);
+        await h.message("stop",body);assert.equal(h.get("phase"),"stop");
+        assert.ok(h.getEl("status").textContent.includes(expected));
+        assert.ok(!h.getEl("status").textContent.includes("secret-raw-value"));
+        await h.ack();assert.deepEqual(h.mutations(),[]);
+    }
 });

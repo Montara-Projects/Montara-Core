@@ -15,6 +15,22 @@ let session=null, project=null, invitation=null, scope=null, ref=null, requestId
 let phase="waiting", busy=false, fault=false, workAuthorized=false, approved=false;
 let terminalReported=false, revokeAttempted=false, revoking=false;
 let deadlineTimer=null;
+// One user click, one challenge, one bounded invite attempt. No polling.
+const PROBE_BUDGET_MS=10000;
+let probeChallenge=null, probeUntil=0, inviteStep=null;
+const LOCAL_PHASES=new Set("idle info ready armed preparing csr confirming active registering media running result delivered stop opening handshake probing consent".split(" "));
+const LOCAL_CODES=new Set("HANDOFF_TIMEOUT WINDOW_CLOSED PROBE_WINDOW PROBE_EXPIRED PROBE_STATE PROBE_LOCK PROFILE_EXISTS INVITE_WINDOW INVITE_INVALID SCOPE_MISMATCH BEGIN_LOCK PROFILE_CREATE PROFILE_PREPARE RPC_PROTOCOL RPC_NETWORK RPC_HTTP RPC_MAC RPC_RESPONSE LOCAL_STATE OWNER_STOP POPUP_UNAVAILABLE UNEXPECTED".split(" "));
+const OWNER_CODES=new Set("SESSION_PRE_PROBE PROBE_SEND PROBE_TIMEOUT PROBE_INVALID PROBE_EXPIRED SESSION_PRE_INVITE INVITE_HTTP_CONTEXT SESSION_POST_INVITE INVITE_RESPONSE INVITE_SEND CSR_TIMEOUT PEER_CLOSED LOCAL_STOP LOCAL_STOP_UNKNOWN UNEXPECTED".split(" "));
+function probeFresh(){return probeChallenge!==null&&performance.now()<probeUntil;}
+function requireFresh(){if(!probeFresh()){inviteStep="PROBE_EXPIRED";need(false);}}
+function localStop(b){
+    if(same(b,{reason:"STOP"},["reason"]))return "LOCAL_STOP";
+    if(fields(b,["reason","phase","code"])&&b.reason==="STOP"){
+        if(LOCAL_PHASES.has(b.phase)&&LOCAL_CODES.has(b.code))return "LOCAL_"+b.phase.toUpperCase()+"_"+b.code;
+        return "LOCAL_STOP_UNKNOWN";
+    }
+    return null;
+}
 function need(ok){if(!ok)throw new Error("H312_STOP");}
 function fields(o,keys){return !!o&&typeof o==="object"&&!Array.isArray(o)&&
     Object.keys(o).sort().join(",")===keys.slice().sort().join(",");}
@@ -44,17 +60,19 @@ function send(type,body){
     peer.postMessage({v:1,channel,type,body},peerOrigin);
 }
 function clearTimer(){if(deadlineTimer!==null){clearTimeout(deadlineTimer);deadlineTimer=null;}}
-function waitFor(next,ms){
-    clearTimer();phase=next;deadlineTimer=setTimeout(()=>halt(),ms);
+function waitFor(next,ms,code=null){
+    clearTimer();phase=next;deadlineTimer=setTimeout(()=>halt(true,code==="PROBE_TIMEOUT"&&phase!=="probing"?(inviteStep||"PROBE_EXPIRED"):code),ms);
 }
-function halt(notify=true){
+function halt(notify=true,code=null){
     if(fault)return;
-    fault=true;clearTimer();phase="stop";
+    const diagnostic=code||inviteStep||"UNEXPECTED";
+    const safe=OWNER_CODES.has(diagnostic)||[...LOCAL_PHASES].some(p=>[...LOCAL_CODES].some(c=>diagnostic==="LOCAL_"+p.toUpperCase()+"_"+c));
+    fault=true;clearTimer();phase="stop";probeChallenge=null;probeUntil=0;inviteStep=null;
     // A STOP message is a request to stop, NOT proof that the engine drained.
     if(notify&&live())try{peer.postMessage({v:1,channel,type:"stop",body:{reason:"STOP"}},peerOrigin);}catch{}
     // No raw exceptions, certificates, invitation, CSR, session_context or tokens in UI.
     invitation=null;
-    text("status","STOP. Conserva el estado. No repitas la vinculación ni el montaje.");
+    text("status","STOP "+(safe?diagnostic:"UNEXPECTED")+". Conserva el estado. No repitas la vinculación ni el montaje.");
     if(workAuthorized&&!terminalReported){
         $("recovery").hidden=false;
         text("recovery",ref?"Solicita al operador de Core cancelar y conciliar este intento exacto. Trabajo "+ref.job_id+
@@ -121,20 +139,49 @@ async function preflight(){
 }
 $("session").addEventListener("click",()=>operation(preflight));
 $("link").addEventListener("click",()=>operation(async()=>{
-    need(phase==="ready"&&session&&project);phase="inviting";render();
-    // The user's explicit authorization covers the automated CSR exchange
-    // ONLY with this exact live Companion/channel, project and scope.
-    const iv=await api("/api/companion/invite",{project_id:project.id,rotate_device_id:null,consent:true});
+    need(phase==="ready"&&session&&project);
+    inviteStep="SESSION_PRE_PROBE";
+    await checkSession();
+    guard();
+    probeChallenge=Array.from(crypto.getRandomValues(new Uint8Array(32)),x=>x.toString(16).padStart(2,"0")).join("");
+    probeUntil=performance.now()+PROBE_BUDGET_MS;
+    inviteStep="PROBE_SEND";
+    waitFor("probing",PROBE_BUDGET_MS,"PROBE_TIMEOUT");
+    send("probe",{challenge:probeChallenge});
+    text("status","Comprobando que Companion está disponible. Todavía no se ha creado una invitación.");
+}));
+async function inviteAfterProbe(body){
+    inviteStep="PROBE_INVALID";
+    need(phase==="probing"&&fields(body,["challenge"])&&hex(body.challenge)&&body.challenge===probeChallenge);
+    requireFresh();
+    // The local service has armed the exact ceremony for 20s. Keep our
+    // entire handoff inside 10s measured FROM sending the challenge.
+    // The timer is advisory; the monotonic fence also covers throttled tabs.
+    phase="inviting";render();
+    inviteStep="SESSION_PRE_INVITE";
+    await checkSession();
+    guard();requireFresh();
+    inviteStep="INVITE_HTTP_CONTEXT";
+    // No extra await between the fence and starting this one mutation.
+    const iv=await raw("/api/companion/invite",{project_id:project.id,rotate_device_id:null,consent:true});
+    guard();requireFresh();
+    inviteStep="SESSION_POST_INVITE";
+    await checkSession();
+    guard();requireFresh();
+    inviteStep="INVITE_RESPONSE";
     need(fields(iv,["invitation","expires_at","scope"])&&typeof iv.invitation==="string"&&CODE.test(iv.invitation)&&
         Number.isSafeInteger(iv.expires_at)&&iv.expires_at>unix()&&iv.expires_at<=unix()+305&&validScope(iv.scope));
     invitation=iv;scope=iv.scope;
-    waitFor("csr",Math.max(1,(iv.expires_at-unix())*1000));
+    inviteStep="INVITE_SEND";requireFresh();
     send("invite",iv);
+    probeChallenge=null;probeUntil=0;
+    inviteStep="CSR_TIMEOUT";
+    waitFor("csr",Math.max(1,(iv.expires_at-unix())*1000),"CSR_TIMEOUT");
     text("status","Generando y aprobando automáticamente la clave de este Companion.");
-}));
+}
 async function approve(p){
     need(phase==="csr"&&invitation&&invitation.expires_at>unix());
-    clearTimer();phase="approving";render();
+    inviteStep=null;clearTimer();phase="approving";render();
     need(fields(p,["invitation","csr","csr_sha256","confirmation_sha256"])&&p.invitation===invitation.invitation&&
         typeof p.csr==="string"&&p.csr.length<=8192&&/^[\x00-\x7f]+$/.test(p.csr)&&
         p.csr.startsWith("-----BEGIN CERTIFICATE REQUEST-----\n")&&hex(p.csr_sha256)&&hex(p.confirmation_sha256));
@@ -245,13 +292,13 @@ window.addEventListener("message",event=>{
             ["linked","ready"].includes(phase))try{send("ready",{});}catch{halt(false);}
         return;
     }
-    if(m.type==="stop"&&same(m.body,{reason:"STOP"},["reason"])){if(!revoking&&phase!=="revoked")halt(false);return;}
+    if(m.type==="stop"){const code=localStop(m.body);if(!revoking&&phase!=="revoked")halt(false,code||"LOCAL_STOP_UNKNOWN");return;}
     if(busy){halt();return;}
-    const handlers={csr:approve,active:activated,media:assign,result:finished};
+    const handlers={"probe-ok":inviteAfterProbe,csr:approve,active:activated,media:assign,result:finished};
     if(!Object.prototype.hasOwnProperty.call(handlers,m.type)){halt();return;}
     void operation(()=>handlers[m.type](m.body));
 });
 setInterval(()=>{
-    if(peer&&!fault&&!revoking&&!["complete","revoked"].includes(phase)&&!live())halt(false);
+    if(peer&&!fault&&!revoking&&!["complete","revoked"].includes(phase)&&!live())halt(false,"PEER_CLOSED");
 },1000);
 render();
