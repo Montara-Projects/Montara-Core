@@ -1,0 +1,41 @@
+name: H4.3a protected MIX database focal
+on:
+  push:
+    branches: ['archi-003/h43-protected-mix']
+    paths: ['.github/workflows/h43-protected-mix.yml']
+permissions:
+  contents: read
+jobs:
+  protected-mix:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12.12'
+      - name: Exact candidate, non-root and CI-only child
+        run: |
+          set -eu
+          test "$(id -u)" -ne 0
+          test "$(git rev-parse HEAD^)" = "dd340ebb8c966ce8c13e998288b2e430b7903c37"
+          test "$(git rev-parse HEAD^1^{tree})" = "aff13f833cc990bf9feaf053c6fe0f2ca9095e4a"
+          test "$(git diff --name-only HEAD^ HEAD)" = ".github/workflows/h43-protected-mix.yml"
+      - name: Install exact Core and accredited issuer dependencies
+        run: |
+          set -eu
+          python -m venv "$RUNNER_TEMP/h43-venv"
+          p="$RUNNER_TEMP/h43-venv/bin/python"
+          "$p" -m pip install setuptools==75.8.2 wheel==0.45.1
+          "$p" -m pip install cryptography==50.0.2 cffi==2.1.1 pycparser==3.12
+          "$p" -m pip install --no-build-isolation --no-deps .
+          "$p" -m pip check
+      - name: Protected schema12 reopen only (AV=0)
+        run: |
+          set -eu
+          source="$GITHUB_WORKSPACE"
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/h43-venv/bin/python" -I -B -m unittest discover -s "$source/tests" -p test_h43_protected_mix.py -v
