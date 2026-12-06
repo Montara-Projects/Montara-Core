@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 from unittest.mock import patch
 from playwright.sync_api import sync_playwright
 import client as c
@@ -27,6 +28,14 @@ class MediaLab(Lab):
             f"color={color}:s=64x64:r=30:d=3","-c:v","libx264","-pix_fmt","yuv420p",
             "-movflags","+faststart",str(path)],check=True,timeout=20)
         return self.register_path(n,kind,path)
+
+def wait(page,expression,timeout=20000):
+    # Test-only CDP polling; strict CSP remains unchanged.
+    deadline=time.monotonic()+timeout/1000
+    while time.monotonic()<deadline:
+        if page.evaluate(expression):return
+        time.sleep(.05)
+    raise AssertionError("browser condition not reached: "+expression)
 
 def main():
     with tempfile.TemporaryDirectory() as td:
@@ -75,10 +84,10 @@ def main():
                     requests=[]
                     page.on("request",lambda req:requests.append(req.url))
                     page.goto(base+"/#"+key.hex()+"-"+channel)
-                    page.wait_for_function("window.qa && window.qa.local")
+                    wait(page,"window.qa && window.qa.local")
                     assert page.evaluate("location.hash")=="" 
                     page.locator("#approve").click()
-                    page.wait_for_function("window.qa.failed || window.qa.reports.some(r=>r.kind==='preview-ready')",timeout=20000)
+                    wait(page,"window.qa.failed || window.qa.reports.some(r=>r.kind==='preview-ready')",timeout=20000)
                     assert not page.evaluate("Boolean(window.qa.failed)")
                     ready=page.evaluate("window.qa.reports.find(r=>r.kind==='preview-ready').body")
                     assert ready==lab.choice
@@ -90,12 +99,12 @@ def main():
                     assert abs(times[0]-61/30)<.005 and abs(times[1]-9/30)<.005,times
                     page.evaluate("window.qa.local.seekFrame(0)")
                     page.locator("#play").click()
-                    page.wait_for_function("window.qa.failed || document.querySelector('audio').currentTime>.15",timeout=6000)
+                    wait(page,"window.qa.failed || document.querySelector('audio').currentTime>.15",timeout=6000)
                     assert not page.evaluate("Boolean(window.qa.failed)")
                     page.locator("#pause").click()
                     assert page.evaluate("document.querySelector('audio').paused")
                     page.locator("#stop").click()
-                    page.wait_for_function("window.qa.close===true")
+                    wait(page,"window.qa.close===true")
                     assert preview.closed
                     assert page.evaluate("window.qa.local.urls.size===0 && !document.querySelector('audio').getAttribute('src') && !document.querySelector('video').getAttribute('src')")
                     reports=page.evaluate("window.qa.reports")
