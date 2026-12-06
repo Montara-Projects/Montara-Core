@@ -315,7 +315,7 @@ class SQLiteDatabase:
         self._reopen_identity = reopen_identity
         if reopen_identity is not None and (not enable_invitations or not isinstance(reopen_identity, tuple)
                 or len(reopen_identity) != 2 or any(type(n) is not int or n < 0 for n in reopen_identity)):
-            raise StorageError("explicit schema10 database identity required")
+            raise StorageError("explicit protected database identity required")
         self._initialize()
 
     def _open_connection(self) -> sqlite3.Connection:
@@ -368,6 +368,12 @@ class SQLiteDatabase:
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             version = connection.execute("PRAGMA user_version").fetchone()[0]
+            # A pinned database is never a request to initialize or migrate.
+            # This guard MUST precede all schema branches, including MIX v0.
+            if self._reopen_identity is not None:
+                expected = 12 if getattr(self,"_mix_enabled",False) else 10
+                if version != expected:
+                    raise StorageError(f"pilot reopening requires existing schema{expected}")
             if getattr(self,"_mix_enabled",False):
                 expected = 12 if self._invitations_enabled else 11
                 ddl = _mix_schema(self._invitations_enabled)
@@ -385,9 +391,12 @@ class SQLiteDatabase:
                 if (connection.execute("PRAGMA foreign_key_check").fetchone() or
                     connection.execute("SELECT origin,environment FROM pairing_scope WHERE singleton=1").fetchone()!=self._pairing_scope):
                     raise StorageError("incompatible MIX laboratory scope")
+                # On protected reopen, check stored pages and indices too.
+                # No repair, migration or automatic recovery of authority.
+                if self._reopen_identity is not None and connection.execute(
+                        "PRAGMA integrity_check").fetchall() != [("ok",)]:
+                    raise StorageError("invalid protected MIX database integrity")
                 return
-            if self._reopen_identity is not None and version != 10:
-                raise StorageError("pilot reopening requires existing schema10")
             if version == 0:
                 if connection.execute(
                     "SELECT 1 FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' LIMIT 1"
