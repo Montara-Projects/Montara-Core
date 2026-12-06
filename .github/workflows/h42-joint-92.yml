@@ -1,0 +1,161 @@
+name: H4.2 #92 single integrated real journey
+on:
+  push:
+    branches: ['quasimodo-003/h42-joint-92-r2']
+    paths: ['.github/workflows/h42-joint-92.yml','qa/h42-joint-92/gate.py']
+permissions:
+  contents: read
+jobs:
+  joint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: Montara-Projects/Montara
+          ref: 1fb15f87eb8df9e1ac08123fb7a8e79ffad1c24d
+          path: upstream-renderer
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: amehcgracia-byte/zucker_videos
+          ref: 9af275b18535005e36bd289a68ceb4a1d2f6c506
+          path: upstream-engine
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: Montara-Projects/Montara
+          ref: 7113fd2801558cc31bf9b2c1bfab360c7faa40ca
+          path: upstream-v1
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: amehcgracia-byte/ZuckerMixer
+          ref: f15ff91c1b80fc5f157099dcd9451d958d553ae6
+          path: upstream-mixer
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: Montara-Projects/MONTARA-BRAIN
+          ref: 359613d0f9888753be09bf9e00c58800999e2bba
+          path: brain-lock
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12.10'
+      - name: Exact candidate, combined private dependency closure and tools
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(id -u)" != 0
+          pin=ecdf11b32dca566f0402a66f889e4d6b3b39f33b
+          test "$(git rev-parse "$pin^{tree}")" = b744daae85185bd32b2501c68d5d62473344f412
+          test "$(git diff --name-only "$pin" HEAD | sort)" = "$(printf '%s\n' .github/workflows/h42-joint-92.yml qa/h42-joint-92/gate.py | sort)"
+          test "$(git hash-object brain-lock/agents/efrain/H42-MIX-WHEEL-CLOSURE.json)" = 71c16d11f209dae49c7bf36a18bf5b5ce5dbce81
+          echo H42_EXACT_COMBINED_TREE_PLUS_TWO_QA_FILES=PASS
+          umask 077
+          d=$(mktemp -d "$RUNNER_TEMP/h42joint.XXXXXXXX")
+          echo "LAB42=$d" >> "$GITHUB_ENV"
+          mkdir "$d/wheels" "$d/home" "$d/tmp"
+          python -I -c 'import json,sys; from pathlib import Path; a=json.loads(Path(sys.argv[1]).read_text())["combined_linux"]; assert len(a["requirements"])==27; Path(sys.argv[2]).write_text("\n".join(a["requirements"]+a["build_requirements"])+"\n")' brain-lock/agents/efrain/H42-MIX-WHEEL-CLOSURE.json "$d/requirements.txt"
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ffmpeg libnss3-tools
+          python -m pip --isolated download --only-binary=:all: --no-deps --require-hashes -r "$d/requirements.txt" -d "$d/wheels"
+          python -m venv "$d/venv"
+          "$d/venv/bin/python" -m pip --isolated install --no-index --no-deps --require-hashes --find-links "$d/wheels" -r "$d/requirements.txt"
+          "$d/venv/bin/python" -m pip --isolated wheel --no-build-isolation --no-deps --no-index . -w "$d/wheels"
+          "$d/venv/bin/python" -m pip --isolated install --no-index --no-deps "$d"/wheels/montara_core-*.whl
+          "$d/venv/bin/python" -m pip check
+          "$d/venv/bin/python" -I -B -c 'import numpy,scipy,flask,soundfile,pyloudnorm,cv2,jwt,cryptography,playwright,montara_core; print("H42_UNION_IMPORTS=PASS")'
+          "$d/venv/bin/python" -I -B -c 'import ast,pathlib; [ast.parse(p.read_bytes(),filename=p.name) for p in pathlib.Path("experiments/companion_h4_2").glob("*.py")]; ast.parse(pathlib.Path("qa/h42-joint-92/gate.py").read_bytes()); print("H42_NEW_PYTHON_SYNTAX=PASS")'
+          python -I -c 'import hashlib,json,shutil,sys; from pathlib import Path; names={"ffmpeg":"ffmpeg","ffprobe":"ffprobe","git":"git","chrome":"google-chrome"}; out={}; exec("for k,n in names.items():\n p=Path(shutil.which(n)).resolve(strict=True)\n with p.open(\"rb\") as f: out[k]=dict(path=str(p),sha256=hashlib.file_digest(f,\"sha256\").hexdigest(),bytes=p.stat().st_size)"); Path(sys.argv[1]).write_text(json.dumps(out)); print("H42_TOOL_PROFILE="+json.dumps(out,sort_keys=True))' "$d/tools.json"
+          ffmpeg -version | head -n 1
+          google-chrome --version
+      - name: Single loopback-only browser, mTLS, MIX and exact frame export
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          ns="h42joint-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          sudo -n ip netns add "$ns"
+          # Always attest cleanup, including an early STOP; preserve the
+          # original gate exit status. Forced drain is not a clean teardown.
+          cleanup(){
+            local pids p listed name attempt forced=0
+            if ! pids=$(sudo -n ip netns pids "$ns" 2>/dev/null); then
+              echo H42_NAMESPACE_TEARDOWN=FAIL reason=pids_unavailable
+              return 1
+            fi
+            if [ -n "$pids" ]; then
+              forced=1
+              echo H42_NAMESPACE_HAS_PROCESSES=FAIL
+              for p in $pids; do sudo -n kill -TERM "$p" 2>/dev/null || true; done
+              sleep 1
+              if ! pids=$(sudo -n ip netns pids "$ns" 2>/dev/null); then
+                echo H42_NAMESPACE_TEARDOWN=FAIL reason=pids_unavailable_after_term
+                return 1
+              fi
+              for p in $pids; do sudo -n kill -KILL "$p" 2>/dev/null || true; done
+              for attempt in 1 2 3 4 5; do
+                if ! pids=$(sudo -n ip netns pids "$ns" 2>/dev/null); then
+                  echo H42_NAMESPACE_TEARDOWN=FAIL reason=pids_unavailable_after_kill
+                  return 1
+                fi
+                [ -n "$pids" ] || break
+                sleep .2
+              done
+            fi
+            if ! pids=$(sudo -n ip netns pids "$ns" 2>/dev/null) || [ -n "$pids" ]; then
+              echo H42_NAMESPACE_TEARDOWN=FAIL reason=not_drained
+              return 1
+            fi
+            if ! sudo -n ip netns del "$ns" 2>/dev/null; then
+              echo H42_NAMESPACE_TEARDOWN=FAIL reason=delete_failed
+              return 1
+            fi
+            if ! listed=$(sudo -n ip netns list 2>/dev/null); then
+              echo H42_NAMESPACE_TEARDOWN=FAIL reason=absence_unverified
+              return 1
+            fi
+            while read -r name _; do
+              if [ "$name" = "$ns" ]; then
+                echo H42_NAMESPACE_TEARDOWN=FAIL reason=namespace_still_present
+                return 1
+              fi
+            done <<< "$listed"
+            echo H42_NAMESPACE_REMOVED=PASS
+            if [ "$forced" = 1 ]; then
+              echo H42_NAMESPACE_TEARDOWN=FAIL reason=forced_drain
+              return 1
+            fi
+            echo H42_NAMESPACE_TEARDOWN=PASS mode=clean
+          }
+          on_exit(){
+            local gate_rc=$? cleanup_rc=0
+            trap - EXIT
+            cleanup || cleanup_rc=$?
+            echo "H42_GATE_EXIT=$gate_rc H42_CLEANUP_EXIT=$cleanup_rc"
+            if [ "$gate_rc" -ne 0 ]; then exit "$gate_rc"; fi
+            exit "$cleanup_rc"
+          }
+          trap on_exit EXIT
+          sudo -n ip -n "$ns" link set lo up
+          test "$(sudo -n ip -n "$ns" -o link show | wc -l)" = 1
+          test -z "$(sudo -n ip -n "$ns" route show default)"
+          test -z "$(sudo -n ip -n "$ns" -6 route show default)"
+          sudo -n ip netns exec "$ns" runuser -u "$(id -un)" -- env -i HOME="$LAB42/home" TMPDIR="$LAB42/tmp" PATH="$LAB42/venv/bin:$PATH" LANG=C.UTF-8 LC_ALL=C.UTF-8 PYTHONDONTWRITEBYTECODE=1 RUNNER_TEMP="$RUNNER_TEMP" "$LAB42/venv/bin/python" -I -B "$PWD/qa/h42-joint-92/gate.py" "$PWD" "$LAB42" "$PWD/upstream-renderer" "$PWD/upstream-engine" "$PWD/upstream-v1" "$PWD/upstream-mixer"
+          # EXIT trap verifies teardown on both success and failure.
+      - name: Retire private synthetic scratch, no credential or media upload
+        if: always()
+        shell: bash
+        run: |
+          set -eu
+          if [ -n "${LAB42:-}" ]; then
+            case "$LAB42" in "$RUNNER_TEMP"/h42joint.*) rm -rf -- "$LAB42";; *) exit 1;; esac
+          fi
+          echo H42_SYNTHETIC_SCRATCH_RETIRED=PASS
