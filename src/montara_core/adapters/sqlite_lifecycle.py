@@ -1,6 +1,7 @@
 """H3.6 extension of the existing Core authority, metadata only."""
 from dataclasses import asdict
 import time
+import json
 from uuid import uuid4
 
 from montara_core.adapters.sqlite_db import SQLiteDatabase
@@ -9,7 +10,9 @@ from montara_core.domain.jobs import AttemptRef, TransitionError, JobState
 from montara_core.adapters.sqlite_jobs import SQLiteJobStore
 from montara_core.domain.projects import InvalidValue, validate_id
 from montara_core.domain.pilot import MAX_FILE_BYTES, MAX_INPUT_BYTES, validate_pilot_recipe
-from montara_core.domain.execution import Shot
+from montara_core.domain.execution import Shot, FrameShot
+from montara_core.domain.mix import MIX_CAPABILITY, is_mix
+from montara_core.domain.companion import FRAME_CAPABILITY
 from montara_core.application.media import MediaService
 from montara_core.application.companion import CompanionService
 
@@ -71,7 +74,7 @@ class SQLiteLifecycleStore(SQLiteDatabase):
             else:
                 count,total=db.execute("SELECT count(*),coalesce(sum(r.size_bytes),0) FROM lifecycle_originals l "
                     "JOIN representations r ON r.id=l.representation_id WHERE l.device_id=?",(peer.device_id,)).fetchone()
-                if count>=MAX_ORIGINALS or total+size>MAX_INPUT_BYTES:
+                if count>=(4 if getattr(self,"_mix_enabled",False) and MIX_CAPABILITY in peer.capabilities else MAX_ORIGINALS) or total+size>MAX_INPUT_BYTES:
                     raise TransitionError("original declaration capacity")
                 asset,rep,loc=(str(uuid4()) for _ in range(3))
                 db.execute("INSERT INTO assets VALUES (?,?,?)",(asset,peer.project,kind))
@@ -96,6 +99,13 @@ class SQLiteLifecycleStore(SQLiteDatabase):
         if not row:
             raise ChannelDenied("assignment denied")
         request,state,generation,job_state=row
+        if getattr(self,"_mix_enabled",False):
+            kind=db.execute("SELECT kind FROM tasks WHERE id=?",(ref.task_id,)).fetchone()
+            snap=db.execute("SELECT document FROM export_snapshots WHERE task_id=?",(ref.task_id,)).fetchone()
+            if (kind==("mix",) or (snap and json.loads(snap[0]).get("schema")==2)) and MIX_CAPABILITY not in peer.capabilities:
+                raise ChannelDenied("MIX capability required")
+            if snap and json.loads(snap[0]).get("schema")==2 and FRAME_CAPABILITY not in peer.capabilities:
+                raise ChannelDenied("frame capability required")
         if generation!=ref.generation:
             state="superseded"
         elif state=="running" and job_state!="running":
@@ -104,7 +114,7 @@ class SQLiteLifecycleStore(SQLiteDatabase):
         if state=="running":
             job,document=self._local_authority(db,peer.actor,ref,peer,(peer.device_id,peer.origin,peer.environment))
             self._validate_local_sources(db,ref,peer.device_id)
-            scope=self._scope(peer.actor,ref,peer.device_id,peer.origin,peer.environment,peer.project)
+            scope=self._scope(peer.actor,ref,peer.device_id,peer.origin,peer.environment,peer.project,operation='mix' if is_mix(document) else 'export')
             envelope=self._seal_delivery(db,job,document,ref,scope,request,self._delivery(db,ref))
         return {"ref":asdict(ref),"request_id":request,"state":state,"envelope":envelope}
 
@@ -129,14 +139,24 @@ class SQLiteLifecycleStore(SQLiteDatabase):
 
     def lifecycle_owner_request(self,actor,operation,body):
         fields={"save-recipe":{"project_id","expected_revision","master","shots","consent"},
+                "save-frame-recipe":{"project_id","expected_revision","master","shots","consent"},
                 "create-job":{"project_id","key","recipe_id","consent"},
                 "claim":{"job_id","consent"}}
         if set(body)!=fields[operation] or body["consent"] is not True:
             raise InvalidValue("explicit owner action required")
-        if operation=="save-recipe":
+        if operation in ("save-recipe","save-frame-recipe"):
             if not isinstance(body["shots"],list) or not 1<=len(body["shots"])<=30:
                 raise InvalidValue("invalid shots")
-            shots=tuple(Shot(**s) for s in body["shots"])
+            frame = operation == "save-frame-recipe"
+            if frame and not getattr(self, "_frame_enabled", False):
+                raise InvalidValue("frame recipes disabled")
+            shot_cls = FrameShot if frame else Shot
+            shots=tuple(shot_cls(**s) for s in body["shots"])
+            if frame:
+                # Validate types/continuity before pilot arithmetic.
+                from montara_core.domain.media import validate_frame_recipe
+                from montara_core.domain.execution import OutputProfile
+                validate_frame_recipe(body["master"], shots, OutputProfile())
             validate_pilot_recipe(shots)
             return asdict(MediaService(self).save_recipe(actor,body["project_id"],body["expected_revision"],body["master"],shots))
         if operation=="create-job":

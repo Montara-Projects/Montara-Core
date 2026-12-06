@@ -10,6 +10,7 @@ import secrets
 import stat
 import sys
 import errno
+from uuid import UUID
 
 if os.name == "nt":
     import native_fs
@@ -180,10 +181,108 @@ class Binding:
     size_bytes: int
 
 
+FRAME_CAPABILITY = "export.stage-frame-v1"
+FRAME_PROFILE = "stage-frame-v1"
+
+def _uuid4(value):
+    try:
+        return type(value) is str and str(UUID(value))==value and UUID(value).version==4
+    except (ValueError,TypeError,AttributeError):
+        return False
+
+def frame_snapshot(snapshot):
+    """Experimental local admission; no conversion from schema 1 and no float time.
+
+    Domain/adapter own the canonical contract. This additionally fences the
+    small local pilot before allocating any workspace or reading bytes.
+    """
+    require(type(snapshot) is dict and set(snapshot)=={
+        "schema","recipe_revision_id","master_representation_id","shots",
+        "profile","inputs","stage_semantics"} and
+        type(snapshot["schema"]) is int and snapshot["schema"]==2,
+        "frame snapshot schema")
+    require(snapshot["stage_semantics"]==stage_semantics(schema=2) and
+            snapshot["profile"]=={"width":1920,"height":1080,"fps":30,
+               "video_codec":"h264","audio_codec":"aac","container":"mp4"},
+            "frame profile incompatible")
+    require(_uuid4(snapshot["recipe_revision_id"]) and _uuid4(snapshot["master_representation_id"]),
+            "frame revision or master")
+    shots=snapshot["shots"]
+    require(type(shots) is list and 0<len(shots)<=30,"frame shot count")
+    cursor=0
+    used={snapshot["master_representation_id"]}
+    for shot in shots:
+        require(type(shot) is dict and set(shot)=={
+            "representation_id","song_start_frame","source_start_frame","frame_count"} and
+            _uuid4(shot["representation_id"]) and shot["representation_id"]!=snapshot["master_representation_id"] and
+            all(type(shot[k]) is int for k in ("song_start_frame","source_start_frame","frame_count")),
+            "frame shot identity")
+        require(shot["song_start_frame"]==cursor and shot["source_start_frame"]>=0 and
+                0<shot["frame_count"] and shot["source_start_frame"]+shot["frame_count"]<=1800,
+                "frame interval or continuity")
+        cursor+=shot["frame_count"]
+        require(cursor<=1800,"frame pilot duration")
+        used.add(shot["representation_id"])
+    inputs=snapshot["inputs"]
+    require(type(inputs) is list and 2<=len(inputs)<=3,"frame input count")
+    for item in inputs:
+        require(type(item) is dict and set(item)=={"representation_id","sha256","size_bytes"} and
+                _uuid4(item["representation_id"]) and type(item["sha256"]) is str and
+                re.fullmatch("[0-9a-f]{64}",item["sha256"]) is not None and
+                type(item["size_bytes"]) is int and 0<item["size_bytes"]<=32*1024**2,
+                "frame input identity")
+    require([i["representation_id"] for i in inputs]==sorted(used) and
+            sum(i["size_bytes"] for i in inputs)<=96*1024**2,"frame input set")
+    return cursor
+
+def derived_binding(source):
+    """Only frame master; never accepted by register-original."""
+    b=source.get("mix_binding")
+    require(source.get("role")=="derived-master" and source.get("kind")=="audio" and
+            type(b) is dict and set(b)=={"representation_id","mix_revision_id","mix_plan_sha256","sha256","size_bytes"} and
+            _uuid4(b["representation_id"]) and _uuid4(b["mix_revision_id"]) and
+            type(b["mix_plan_sha256"]) is str and re.fullmatch("[0-9a-f]{64}",b["mix_plan_sha256"]) is not None and
+            all(b[k]==source[k] for k in ("representation_id","sha256","size_bytes")),
+            "invalid derived master binding")
+    return b
+
+
+def frame_sources(snapshot,sources):
+    frame_snapshot(snapshot)
+    expected={i["representation_id"]:i for i in snapshot["inputs"]}
+    require(type(sources) is list and len(sources)==len(expected),"frame source set")
+    seen=set()
+    for source in sources:
+        rep=source["representation_id"]
+        if source["role"]=="derived-master":
+            require(rep==snapshot["master_representation_id"],"derived source must be master")
+            derived_binding(source)
+        else:
+            require(source["role"]=="original" and "mix_binding" not in source,"invalid original role")
+        require(rep in expected and rep not in seen and
+                type(source["revision"]) is int and source["revision"]>0 and
+                source["kind"]==("audio" if rep==snapshot["master_representation_id"] else "video") and
+                {k:source[k] for k in ("representation_id","sha256","size_bytes")}==expected[rep],
+                "frame source identity")
+        seen.add(rep)
+    require(seen==set(expected),"frame source set")
+
+def frame_mode(snapshot,allowed):
+    require(type(snapshot.get("schema")) is int,"snapshot schema")
+    if snapshot["schema"]==1:
+        return False
+    require(allowed is True and snapshot["schema"]==2,"frame capability not enabled")
+    frame_snapshot(snapshot)
+    return True
+
+
 class Registry:
     """Trusted local selection, scoped to environment/owner/project/rep/revision."""
-    def __init__(self, *, max_file=32 * 1024 * 1024, max_total=96 * 1024 * 1024):
+    def __init__(self, *, max_file=32 * 1024 * 1024, max_total=96 * 1024 * 1024, frame_enabled=False):
+        require(type(frame_enabled) is bool,"explicit frame mode")
+        self.frame_enabled=frame_enabled
         self.bindings = {}
+        self.derived = {}
         self.max_file = max_file
         self.max_total = max_total
 
@@ -195,6 +294,17 @@ class Registry:
         require(len(context) == 4 and all(isinstance(x, str) and x for x in context),
                 "invalid local scope")
         require(source["role"] == "original", "HQ requires original")
+        self._register(context,source,root,filename)
+
+    def register_derived(self,context,source,root,filename):
+        # Trusted State resolver only, after independently authorized receipt.
+        require(self.frame_enabled,"derived master capability disabled")
+        b=derived_binding(source)
+        self._register(context,source,root,filename)
+        self.derived[self.key(context,source)]=dict(b)
+
+    def _register(self,context,source,root,filename):
+        require(len(context)==4 and all(isinstance(x,str) and x for x in context),"invalid local scope")
         root = Root(root)
         with root.open() as fd, regular(fd, filename) as stream:
             actual = hash_stream(stream, limit=self.max_file)
@@ -208,14 +318,19 @@ class Registry:
 
     def stage(self, context, sources, snapshot, snapshot_sha256, scope, workspace_root, *, on_created=None):
         """Snapshot is Core supplied; no path is accepted from it."""
+        is_frame=frame_mode(snapshot,self.frame_enabled)
+        if is_frame:
+            frame_sources(snapshot,sources)
         require(snapshot_digest(snapshot) == snapshot_sha256
-                and snapshot["stage_semantics"] == stage_semantics(), "snapshot or pin mismatch")
+                and snapshot["stage_semantics"] == (stage_semantics(schema=2) if is_frame else stage_semantics()),
+                "snapshot or pin mismatch")
         expected = {x["representation_id"]: x for x in snapshot["inputs"]}
         require(len(expected) == len(snapshot["inputs"]) == len(sources)
                 and {x["representation_id"] for x in sources} == set(expected),
                 "source set mismatch")
         require(sum(x["size_bytes"] for x in sources) <= self.max_total, "total byte limit")
-        require(all(x["role"] == "original" and 0 < x["size_bytes"] <= self.max_file
+        require(all((x["role"] == "original" or (is_frame and x["role"]=="derived-master" and
+                     self.derived.get(self.key(context,x))==derived_binding(x))) and 0 < x["size_bytes"] <= self.max_file
                     and expected[x["representation_id"]] == {
                         k: x[k] for k in ("representation_id", "sha256", "size_bytes")}
                     for x in sources), "source role or identity mismatch")
@@ -256,29 +371,36 @@ class Registry:
                     require(actual == (source["sha256"], source["size_bytes"]), "staged bytes changed")
                 inputs.append(InputFile(rep, workspace / filename, *actual))
             sync_dir(dst)
+        shot_type=Shot
+        if is_frame:
+            from montara_core.domain.execution import FrameShot
+            shot_type=FrameShot
         spec = ExecutionSpec(scope["job"], scope["task"], attempt, scope["generation"],
                              snapshot["recipe_revision_id"], tuple(inputs),
                              snapshot["master_representation_id"],
-                             tuple(Shot(**s) for s in snapshot["shots"]),
+                             tuple(shot_type(**s) for s in snapshot["shots"]),
                              OutputProfile(**snapshot["profile"]), workspace, snapshot_sha256)
         require(spec_document(spec) == snapshot, "portable spec mismatch")
         return spec, {"stage_sec": time.monotonic() - start,
                       "staged_bytes": sum(x.size_bytes for x in inputs)}
 
 
-def validate_envelope(envelope, expected_digest, expected_scope, request_id):
+def validate_envelope(envelope, expected_digest, expected_scope, request_id, *, frame_enabled=False):
     """Trusted in-process adapter: verify complete envelope before file I/O."""
     digest = hashlib.sha256(canonical_json(envelope).encode("utf-8")).hexdigest()
     require(digest == expected_digest, "envelope digest mismatch")
-    require(envelope.get("schema") == 1 and type(envelope.get("protocol")) is int
+    is_frame=frame_mode(envelope["snapshot"],frame_enabled)
+    require(type(envelope.get("schema")) is int and envelope["schema"] == 1 and type(envelope.get("protocol")) is int
             and envelope["protocol"] == 1
-            and envelope.get("capability") == "export.stage-engineering-v0"
-            and envelope.get("profile") == "stage-engineering-v0",
+            and envelope.get("capability") == (FRAME_CAPABILITY if is_frame else "export.stage-engineering-v0")
+            and envelope.get("profile") == (FRAME_PROFILE if is_frame else "stage-engineering-v0"),
             "operation capability or profile incompatible")
+    if is_frame:
+        frame_sources(envelope["snapshot"],envelope["sources"])
     require(envelope["scope"] == expected_scope and envelope["request_id"] == request_id
             and expected_scope["operation"] == "export", "execution scope mismatch")
     require(snapshot_digest(envelope["snapshot"]) == envelope["snapshot_sha256"]
-            and envelope["snapshot"]["stage_semantics"] == stage_semantics(),
+            and envelope["snapshot"]["stage_semantics"] == (stage_semantics(schema=2) if is_frame else stage_semantics()),
             "snapshot or pin mismatch")
     require(envelope["snapshot"]["profile"] == {
         "width": 1920, "height": 1080, "fps": 30, "video_codec": "h264",

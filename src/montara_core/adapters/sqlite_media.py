@@ -9,11 +9,11 @@ from montara_core.adapters.sqlite_db import SQLiteDatabase
 from montara_core.adapters.local_media import LocalMedia
 from montara_core.application.ports import StorageError
 from montara_core.domain.execution import (
-    ExecutionSpec, InputFile, OutputProfile, Shot, canonical_json, snapshot_document, snapshot_digest,
+    ExecutionSpec, InputFile, OutputProfile, Shot, FrameShot, shot_schema, canonical_json, snapshot_document, snapshot_digest,
 )
 from montara_core.domain.jobs import AttemptRef, TransitionError
 from montara_core.domain.media import (
-    Asset, MediaLocation, MediaNotFound, RecipeRevision, Representation,
+    Asset, MediaLocation, MediaNotFound, RecipeRevision, FrameRecipeRevision, Representation,
     supports_export_location, validate_recipe,
 )
 from montara_core.domain.projects import InvalidValue, ProjectNotFound
@@ -160,11 +160,24 @@ class SQLiteMediaStore(SQLiteDatabase):
 
     @staticmethod
     def _recipe(row):
-        return RecipeRevision(row[0], row[1], row[2], row[3], row[4],
-                              tuple(Shot(**shot) for shot in json.loads(row[5])),
-                              OutputProfile(**json.loads(row[6])))
+        payload = json.loads(row[5])
+        if isinstance(payload, list):
+            cls, shot_cls, shots = RecipeRevision, Shot, payload
+        elif (type(payload) is dict and set(payload) == {"schema", "shots"}
+                and type(payload["schema"]) is int and payload["schema"] == 2
+                and type(payload["shots"]) is list):
+            cls, shot_cls, shots = FrameRecipeRevision, FrameShot, payload["shots"]
+        else:
+            raise StorageError("unsupported stored recipe version")
+        recipe = cls(row[0], row[1], row[2], row[3], row[4],
+                     tuple(shot_cls(**shot) for shot in shots), OutputProfile(**json.loads(row[6])))
+        if cls is FrameRecipeRevision:
+            validate_recipe(recipe.master_representation_id, recipe.shots, recipe.profile)
+        return recipe
 
     def _require_nominal_location(self,db, representation, kind):
+        if getattr(self,"_mix_enabled",False) and kind=="audio" and self._derived_record(db,representation=representation) is not None:
+            return
         if self._lifecycle_enabled and db.execute("SELECT 1 FROM lifecycle_originals WHERE representation_id=?",(representation,)).fetchone():
             return
         locations = db.execute(
@@ -174,7 +187,7 @@ class SQLiteMediaStore(SQLiteDatabase):
             raise InvalidValue("H2 requires MP4/MOV camera and WAV master locations")
 
     @staticmethod
-    def _validated_recipe_locations(db, recipe, *, companion=False, lifecycle=False):
+    def _validated_recipe_locations(db, recipe, *, companion=False, lifecycle=False, mix=False):
         """Validate stored snapshot without changing it or selecting newer revisions."""
         validate_recipe(recipe.master_representation_id, recipe.shots, recipe.profile)
         expected = {s.representation_id: "video" for s in recipe.shots}
@@ -197,6 +210,12 @@ class SQLiteMediaStore(SQLiteDatabase):
                 if not companion or expected.get(rep)!=kind:
                     raise InvalidValue("device original requires companion execution")
                 declared.add(rep)
+        if mix:
+            derived=db.execute("SELECT 1 FROM mix_tasks WHERE representation_id=?",(recipe.master_representation_id,)).fetchone()
+            if derived:
+                if not companion or shot_schema(recipe.shots)!=2:
+                    raise InvalidValue("derived master requires frame companion")
+                declared.add(recipe.master_representation_id)
         if ({row[0] for row in rows}|declared != set(expected)
                 or any(expected.get(row[0]) != row[4] for row in rows)):
             raise StorageError("missing authorized recipe inputs")
@@ -206,19 +225,29 @@ class SQLiteMediaStore(SQLiteDatabase):
         return compatible
 
     def save_recipe(self, actor, project, expected, master, shots, profile):
-        if self._pilot is not None:
+        schema = shot_schema(shots)
+        if schema == 2 and not getattr(self, "_frame_enabled", False):
+            raise InvalidValue("frame recipes disabled")
+        if self._pilot is not None or schema == 2:
             validate_pilot_recipe(shots)
         with self._connection() as db:
             db.execute("BEGIN IMMEDIATE")
             self._owner(db, actor, project)
             latest = db.execute(
-                "SELECT id,revision FROM recipe_revisions WHERE project_id=? ORDER BY revision DESC LIMIT 1",
+                "SELECT id,revision,shots_json FROM recipe_revisions WHERE project_id=? ORDER BY revision DESC LIMIT 1",
                 (project,),
             ).fetchone()
             if expected != (latest[0] if latest else None):
                 raise TransitionError("obsolete recipe revision")
+            if latest and isinstance(json.loads(latest[2]), dict) and schema != 2:
+                raise TransitionError("explicit frame revision cannot be downgraded")
             if self._pilot is not None and latest and latest[1] >= MAX_RECIPES:
                 raise TransitionError("pilot recipe revision limit reached")
+            if getattr(self,"_mix_enabled",False):
+                if schema==2:
+                    self._validate_mix_master(db,actor,project,master,shots,current=True)
+                elif self._derived_record(db,representation=master) is not None:
+                    raise InvalidValue("derived master requires frame recipe")
             inputs = {master: "audio"}
             for shot in shots:
                 if shot.representation_id == master:
@@ -234,11 +263,15 @@ class SQLiteMediaStore(SQLiteDatabase):
                 ).fetchone():
                     raise TransitionError("obsolete original revision")
                 self._require_nominal_location(db, identity, kind)
-            recipe = RecipeRevision(str(uuid4()), project, latest[1] + 1 if latest else 1,
-                                    expected, master, shots, profile)
+            cls = FrameRecipeRevision if schema == 2 else RecipeRevision
+            recipe = cls(str(uuid4()), project, latest[1] + 1 if latest else 1,
+                         expected, master, shots, profile)
+            payload = [asdict(s) for s in shots]
+            if schema == 2:
+                payload = {"schema": 2, "shots": payload}
             db.execute("INSERT INTO recipe_revisions VALUES (?,?,?,?,?,?,?)",
                        (recipe.id, project, recipe.revision, expected, master,
-                        json.dumps([asdict(s) for s in shots]), json.dumps(asdict(profile))))
+                        json.dumps(payload), json.dumps(asdict(profile))))
             db.executemany("INSERT INTO recipe_inputs VALUES (?,?)",
                            [(recipe.id, identity) for identity in inputs])
             return recipe

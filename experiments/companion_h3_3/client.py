@@ -19,6 +19,7 @@ from uuid import UUID, uuid4
 
 from montara_core.domain.execution import canonical_json, stage_semantics
 
+FRAME_CAPABILITY = "export.stage-frame-v1"
 EXPORT_CAPS = ("export.stage-engineering-v0", "relink.sha256.v1")
 READ_CAPS = ("receipt.v1",)
 ALL_CAPS = EXPORT_CAPS + READ_CAPS
@@ -105,14 +106,14 @@ def validated_ref(ref):
     return value
 
 
-def validated_manifest(value, ref):
+def validated_manifest(value, ref, *, expected_semantics=None):
     keys = {"schema", "job_id", "task_id", "attempt_id", "generation", "recipe_revision_id",
             "snapshot_sha256", "stage_semantics", "candidate"}
     check(exact_dict(value, keys) and value["schema"] == 2
           and (value["job_id"], value["task_id"], value["attempt_id"], value["generation"]) ==
           (ref["job_id"], ref["task_id"], ref["id"], ref["generation"])
           and uuid4_value(value["recipe_revision_id"]) and sha_value(value["snapshot_sha256"])
-          and value["stage_semantics"] == stage_semantics())
+          and value["stage_semantics"] == (stage_semantics() if expected_semantics is None else expected_semantics))
     c = value["candidate"]
     check(exact_dict(c, {"sha256", "size_bytes", "engine_version", "engine_revision"})
           and sha_value(c["sha256"]) and type(c["size_bytes"]) is int
@@ -393,9 +394,12 @@ class ChannelClient(TLSMetadataTransport):
             check(sha_value(fields["envelope_sha256"]))
         if operation == "commit":
             check(uuid4_value(fields["location_id"]))
-            validated_manifest(fields["candidate_manifest"], ref)
+            self._validate_commit_manifest(fields["candidate_manifest"], ref)
         return self._exchange(operation, {"protocol": 1, "capabilities": list(required),
                               "ref": ref, **fields}, discard_response=discard_response)
+
+    def _validate_commit_manifest(self,manifest,ref):
+        validated_manifest(manifest,ref)
 
     def issue_execution(self, ref, request_id):
         result = self._operate("issue-execution", ref, request_id=request_id)
@@ -431,16 +435,29 @@ class LifecycleClient(ChannelClient):
     """Opt-in extension; legacy ChannelClient keeps its exact wire format."""
     operations=ChannelClient.operations | {"discover","status","register-original"}
 
-    def hello(self,capabilities=ALL_CAPS+(LIFECYCLE,),*,protocol_min=1,protocol_max=1):
+    def __init__(self,*args,frame_enabled=False,**kwargs):
+        check(type(frame_enabled) is bool,"explicit frame mode")
+        self.frame_enabled=frame_enabled
+        self._running_manifest=None
+        super().__init__(*args,**kwargs)
+
+    def hello(self,capabilities=None,*,protocol_min=1,protocol_max=1):
         self.negotiated=frozenset()
-        check(protocol_min==protocol_max==1 and LIFECYCLE in capabilities)
+        self._running_manifest=None
+        allowed=ALL_CAPS+(LIFECYCLE,)+((FRAME_CAPABILITY,) if self.frame_enabled else ())
+        if capabilities is None:
+            capabilities=allowed
+        check(protocol_min==protocol_max==1 and LIFECYCLE in capabilities and
+              (FRAME_CAPABILITY in capabilities)==self.frame_enabled,
+              "explicit frame negotiation required")
         result=self._exchange("hello",{"protocol_min":1,"protocol_max":1,
             "capabilities":list(capabilities),"issued_at":int(time.time())})
         check(exact_dict(result,{"protocol","capabilities","scope"}) and type(result["protocol"]) is int
               and result["protocol"]==1 and result["scope"]==self.expected_scope)
         got=result["capabilities"]
         check(isinstance(got,list) and all(isinstance(v,str) for v in got)
-              and LIFECYCLE in got and set(got)<=set(capabilities)&set(ALL_CAPS+(LIFECYCLE,)),
+              and LIFECYCLE in got and set(got)<=set(capabilities)&set(allowed)
+              and (not self.frame_enabled or FRAME_CAPABILITY in got),
               "lifecycle capability unavailable")
         self.negotiated=frozenset(got)
         return result
@@ -451,6 +468,9 @@ class LifecycleClient(ChannelClient):
             caps=list(payload.get("capabilities",[]))
             if operation in {"discover","status","register-original"}:
                 caps=list(EXPORT_CAPS if operation!="register-original" else ("relink.sha256.v1",))
+            if self.frame_enabled and operation!="register-original":
+                # Explicit opt-in; legacy operations retain their original wire.
+                caps.append(FRAME_CAPABILITY)
             check(set(caps).issubset(self.negotiated),"operation capability not negotiated")
             if LIFECYCLE not in caps:
                 caps.append(LIFECYCLE)
@@ -469,10 +489,30 @@ class LifecycleClient(ChannelClient):
                    "attempt":ref["id"],"generation":ref["generation"],"operation":"export"}
             envelope=value["envelope"]
             check(isinstance(envelope,dict))
-            validate_envelope(envelope,envelope_digest(envelope),scope,value["request_id"])
+            validate_envelope(envelope,envelope_digest(envelope),scope,value["request_id"],
+                              frame_enabled=self.frame_enabled and FRAME_CAPABILITY in self.negotiated)
+            if self.frame_enabled:
+                snap=envelope["snapshot"]
+                correlation=(ref,snap["recipe_revision_id"],envelope["snapshot_sha256"],snap["stage_semantics"])
+                check(self._running_manifest is None or self._running_manifest==correlation,
+                      "running assignment changed")
+                self._running_manifest=correlation
         else:
             check(value["envelope"] is None)
+            if self._running_manifest is not None and self._running_manifest[0]==ref:
+                self._running_manifest=None
         return value
+
+    def _validate_commit_manifest(self,manifest,ref):
+        if not self.frame_enabled:
+            return super()._validate_commit_manifest(manifest,ref)
+        check(FRAME_CAPABILITY in self.negotiated and self._running_manifest is not None,
+              "frame commit without negotiated running assignment")
+        actual,revision,digest,semantics=self._running_manifest
+        check(actual==ref,"frame commit reference changed")
+        validated_manifest(manifest,ref,expected_semantics=semantics)
+        check((manifest["recipe_revision_id"],manifest["snapshot_sha256"])==(revision,digest),
+              "frame manifest revision changed")
 
     def discover(self):
         value=self._exchange("discover",{})

@@ -265,6 +265,34 @@ _INVITATION_DDL = (
 )
 _SCHEMA_10 = _SCHEMA_9 + _INVITATION_DDL
 
+# H4.2 isolated MIX experiment. Fresh DB only; never rebuild live tasks,
+# invalidate existing foreign keys or weaken the sealed H3 schema10 guard.
+_MIX_DDL = (
+    """CREATE TABLE mix_revisions (
+        id TEXT PRIMARY KEY NOT NULL,
+        project_id TEXT NOT NULL REFERENCES projects(id),
+        revision INTEGER NOT NULL CHECK(revision > 0),
+        parent_id TEXT REFERENCES mix_revisions(id),
+        device_id TEXT NOT NULL REFERENCES channel_devices(id),
+        plan TEXT NOT NULL,
+        plan_sha256 TEXT NOT NULL CHECK(length(plan_sha256)=64),
+        UNIQUE(project_id,revision)
+    )""",
+    """CREATE TABLE mix_tasks (
+        task_id TEXT PRIMARY KEY NOT NULL REFERENCES tasks(id),
+        mix_revision_id TEXT NOT NULL UNIQUE REFERENCES mix_revisions(id),
+        representation_id TEXT UNIQUE REFERENCES representations(id),
+        manifest_json TEXT,
+        CHECK((representation_id IS NULL) = (manifest_json IS NULL))
+    )""",
+)
+
+def _mix_schema(invitations):
+    base = _SCHEMA_10 if invitations else _SCHEMA_9
+    return tuple(s.replace("kind IN ('synthetic', 'export')","kind IN ('synthetic', 'export', 'mix')")
+                   .replace("kind = 'synthetic' AND recipe_id IS NULL","kind IN ('synthetic', 'mix') AND recipe_id IS NULL")
+                 if s.startswith("CREATE TABLE tasks (") else s for s in base) + _MIX_DDL
+
 
 class SQLiteDatabase:
     def __init__(self, path: Path, *, enable_companion=False, enable_channel=False, pairing_scope=None, enable_lifecycle=False, enable_invitations=False, reopen_identity=None) -> None:
@@ -340,6 +368,24 @@ class SQLiteDatabase:
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             version = connection.execute("PRAGMA user_version").fetchone()[0]
+            if getattr(self,"_mix_enabled",False):
+                expected = 12 if self._invitations_enabled else 11
+                ddl = _mix_schema(self._invitations_enabled)
+                if version == 0:
+                    if connection.execute("SELECT 1 FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' LIMIT 1").fetchone():
+                        raise StorageError("MIX needs empty laboratory database")
+                    for statement in ddl:
+                        connection.execute(statement)
+                    connection.execute("INSERT INTO pairing_scope VALUES (1,?,?)",self._pairing_scope)
+                    connection.execute("INSERT INTO lifecycle_clock VALUES (1,0)")
+                    connection.execute("PRAGMA user_version = "+str(expected))
+                elif version != expected:
+                    raise StorageError("MIX requires fresh or same-profile laboratory database")
+                self._validate_schema(connection,ddl)
+                if (connection.execute("PRAGMA foreign_key_check").fetchone() or
+                    connection.execute("SELECT origin,environment FROM pairing_scope WHERE singleton=1").fetchone()!=self._pairing_scope):
+                    raise StorageError("incompatible MIX laboratory scope")
+                return
             if self._reopen_identity is not None and version != 10:
                 raise StorageError("pilot reopening requires existing schema10")
             if version == 0:

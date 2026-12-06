@@ -5,7 +5,7 @@ from uuid import uuid4
 from montara_core.adapters.sqlite_db import SQLiteDatabase
 from montara_core.adapters.sqlite_media import SQLiteMediaStore
 from montara_core.application.ports import StorageError
-from montara_core.domain.execution import canonical_json
+from montara_core.domain.execution import canonical_json, shot_schema
 from montara_core.domain.jobs import AttemptRef, ExportClaim, Job, JobNotFound, JobState, Task, TransitionError
 from montara_core.domain.projects import ProjectNotFound
 from montara_core.domain.pilot import MAX_JOBS, validate_pilot_snapshot
@@ -72,7 +72,8 @@ class SQLiteJobStore(SQLiteDatabase):
                 "WHERE j.project_id = ? AND j.request_key = ?", (project, key)
             ).fetchone()
             if existing:
-                if existing[1] != recipe_id:
+                if existing[1] != recipe_id or connection.execute(
+                    "SELECT 1 FROM tasks WHERE job_id=? AND kind='mix'",(existing[0],)).fetchone():
                     raise TransitionError("request key conflict")
                 job = self._read(connection, existing[0], actor)
                 if self._companion_enabled and bool(connection.execute(
@@ -105,7 +106,12 @@ class SQLiteJobStore(SQLiteDatabase):
                 ).fetchone():
                     raise TransitionError("recipe references obsolete original")
                 recipe = SQLiteMediaStore._recipe(latest)
-                SQLiteMediaStore._validated_recipe_locations(connection, recipe, companion=companion,lifecycle=self._lifecycle_enabled)
+                if shot_schema(recipe.shots) == 2 and not (companion and getattr(self, "_frame_enabled", False)):
+                    raise TransitionError("frame execution requires opted-in companion")
+                mix=getattr(self,"_mix_enabled",False)
+                if mix and shot_schema(recipe.shots)==2:
+                    self._validate_mix_master(connection,actor,project,recipe.master_representation_id,recipe.shots,current=True)
+                SQLiteMediaStore._validated_recipe_locations(connection, recipe, companion=companion,lifecycle=self._lifecycle_enabled,mix=mix)
                 snapshot = SQLiteMediaStore._snapshot_document(connection, recipe)
                 if self._pilot is not None or companion:
                     validate_pilot_snapshot(snapshot)
@@ -253,6 +259,8 @@ class SQLiteJobStore(SQLiteDatabase):
             connection.execute("BEGIN IMMEDIATE")
             job = self._read(connection, attempt.job_id, actor)
             state = self._exact_attempt(connection, job, attempt)
+            if connection.execute("SELECT 1 FROM tasks WHERE id=? AND kind='mix'",(job.task_id,)).fetchone():
+                raise TransitionError("MIX retry requires reconciled new revision")
             if state not in ("failed", "interrupted"):
                 raise TransitionError("attempt not retryable")
             if job.state == JobState.QUEUED:

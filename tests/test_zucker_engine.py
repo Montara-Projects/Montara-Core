@@ -1,7 +1,9 @@
 """Contract mapping tests independent of Engine dependency installation."""
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace as NS
 import unittest
+from montara_core.domain.execution import Shot
 from montara_core.adapters.zucker_engine import _plan, _verify_staged_input, _verify_manifest, EngineExecutionError
 import tempfile
 import hashlib
@@ -14,9 +16,9 @@ def spec():
               inputs=(NS(representation_id="a"), NS(representation_id="b"),
                       NS(representation_id="master")),
               master_representation_id="master",
-              shots=(NS(representation_id="a",start_ms=0,end_ms=2000),
-                     NS(representation_id="b",start_ms=2000,end_ms=4000),
-                     NS(representation_id="a",start_ms=4000,end_ms=6000)))
+              shots=(Shot("a",0,2000),
+                     Shot("b",2000,4000),
+                     Shot("a",4000,6000)))
 
 
 class EngineMappingTests(unittest.TestCase):
@@ -32,15 +34,15 @@ class EngineMappingTests(unittest.TestCase):
         for change in ("profile","source","time"):
             s=spec()
             if change=="profile": s.profile.width=640
-            if change=="source": s.shots[0].representation_id="other"
-            if change=="time": s.shots[0].end_ms=2001
+            if change=="source": s.shots=(replace(s.shots[0], representation_id="other"), *s.shots[1:])
+            if change=="time": s.shots=(replace(s.shots[0], end_ms=2001), *s.shots[1:])
             with self.subTest(change=change), self.assertRaises(EngineExecutionError):
                 _plan(s)
 
     def test_capacity_bounds(self):
-        for shots in [(NS(representation_id="a",start_ms=0,end_ms=21600100),),
-                      tuple(NS(representation_id="a",start_ms=0,end_ms=100) for _ in range(1001)),
-                      (NS(representation_id="a",start_ms=86400000,end_ms=86400100),)]:
+        for shots in [(Shot("a",0,21600100),),
+                      tuple(Shot("a",0,100) for _ in range(1001)),
+                      (Shot("a",86400000,86400100),)]:
             s=spec(); s.shots=shots
             with self.assertRaises(EngineExecutionError): _plan(s)
 

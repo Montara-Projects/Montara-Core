@@ -1,10 +1,11 @@
 """H3.3 channel identity and negotiation; no cryptographic primitives invented."""
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import re
 from montara_core.domain.projects import InvalidValue, validate_id
 from montara_core.domain.jobs import validate_key
-from montara_core.domain.companion import CAPABILITY, PROTOCOL
+from montara_core.domain.companion import CAPABILITY, PROTOCOL, FRAME_CAPABILITY
 from urllib.parse import urlsplit
+from montara_core.domain.mix import MIX_CAPABILITY
 
 CAPABILITIES = frozenset((CAPABILITY, "relink.sha256.v1", "receipt.v1"))
 LIFECYCLE = "lifecycle.v1"
@@ -30,6 +31,9 @@ class Peer:
     project: str
     origin: str
     environment: str
+    # Negotiated by the trusted transport adapter for this request, not
+    # identity. Equality continues to compare the persistent peer binding.
+    capabilities: frozenset[str] = field(default_factory=frozenset, compare=False)
 
     def scope(self):
         return {"owner":self.actor,"device":self.device_id,"project":self.project,
@@ -63,10 +67,15 @@ def validate_origin_environment(origin, environment):
         raise InvalidValue("invalid origin") from None
 
 
-def negotiate(low, high, offered, *, lifecycle=False):
+def negotiate(low, high, offered, *, lifecycle=False, frame_recipes=False, mix_enabled=False):
     if (type(low) is not int or type(high) is not int or not 1<=low<=PROTOCOL<=high<=65535
         or not isinstance(offered,list) or len(offered)>32
         or any(not isinstance(v,str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,80}",v) for v in offered)
         or len(set(offered))!=len(offered)):
         raise InvalidValue("invalid negotiation")
-    return sorted((CAPABILITIES | ({LIFECYCLE} if lifecycle else set())).intersection(offered))
+    supported = CAPABILITIES | ({LIFECYCLE} if lifecycle else set())
+    if lifecycle and frame_recipes and (CAPABILITIES | {LIFECYCLE}).issubset(offered):
+        supported |= {FRAME_CAPABILITY}
+    if lifecycle and mix_enabled and (CAPABILITIES | {LIFECYCLE}).issubset(offered):
+        supported |= {MIX_CAPABILITY}
+    return sorted(supported.intersection(offered))

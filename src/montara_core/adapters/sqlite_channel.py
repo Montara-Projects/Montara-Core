@@ -5,6 +5,8 @@ from montara_core.adapters.sqlite_jobs import SQLiteJobStore
 from montara_core.adapters.sqlite_publication import SQLitePublicationStore
 from montara_core.domain.channel import Peer, ChannelDenied, ChannelReplay, MAX_NONCES
 from montara_core.domain.jobs import JobState, TransitionError
+from montara_core.domain.companion import FRAME_CAPABILITY
+from montara_core.domain.mix import MIX_CAPABILITY, is_mix
 
 
 class SQLiteChannelStore(SQLiteDatabase):
@@ -78,16 +80,69 @@ class SQLiteChannelStore(SQLiteDatabase):
             self._retire(db,device_id)
             db.execute("UPDATE channel_devices SET revoked=1 WHERE id=?",(device_id,))
 
+    def note_frame_hello(self, peer):
+        """Volatile, certificate-bound evidence of a recent authenticated offer.
+        Not a grant, lease or capability persisted across restart/rotation.
+        """
+        if not getattr(self, "_frame_enabled", False):
+            return
+        with self._connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if self._peer(db, peer.fingerprint) != peer:
+                raise ChannelDenied("peer denied")
+            with self._frame_ready_lock:
+                now = time.monotonic()
+                ready=[(self._frame_ready,FRAME_CAPABILITY)]
+                if getattr(self,"_mix_enabled",False):
+                    ready.append((self._mix_ready,MIX_CAPABILITY))
+                for cache,capability in ready:
+                    for cert,until in list(cache.items()):
+                        if until<=now:
+                            del cache[cert]
+                    cache.pop(peer.fingerprint,None)
+                    if capability in peer.capabilities:
+                        if len(cache)>=MAX_NONCES:
+                            raise ChannelDenied("capability readiness capacity")
+                        cache[peer.fingerprint]=now+120
+
+    def _require_frame_ready(self, db, device_id):
+        if not getattr(self, "_frame_enabled", False):
+            raise ChannelDenied("frame capability disabled")
+        row = db.execute("SELECT fingerprint FROM channel_credentials WHERE device_id=? "
+                         "AND revoked=0 AND expires>?", (device_id, int(time.time()))).fetchone()
+        with self._frame_ready_lock:
+            if row is None or self._frame_ready.get(row[0], 0) <= time.monotonic():
+                raise ChannelDenied("fresh frame capability required")
+
+    def _require_mix_ready(self,db,device_id):
+        self._mix_gate()
+        row=db.execute("SELECT fingerprint FROM channel_credentials WHERE device_id=? AND revoked=0 AND expires>?",
+                       (device_id,int(time.time()))).fetchone()
+        with self._frame_ready_lock:
+            if row is None or self._mix_ready.get(row[0],0)<=time.monotonic():
+                raise ChannelDenied("fresh MIX capability required")
+
     def assign_channel(self, actor, ref, device_id, request_id):
         with self._connection() as db:
             db.execute("BEGIN IMMEDIATE")
             project=self._device(db,actor,device_id)
-            job,_=SQLitePublicationStore._export_authority(db,actor,ref)
+            job,document=self._task_authority(db,actor,ref) if getattr(self,'_mix_enabled',False) else SQLitePublicationStore._export_authority(db,actor,ref)
             if job.project_id!=project or job.state!=JobState.RUNNING or not db.execute(
                     "SELECT 1 FROM companion_tasks WHERE task_id=?",(ref.task_id,)).fetchone():
                 raise ChannelDenied("assignment denied")
             if self._lifecycle_enabled:
                 self._validate_local_sources(db,ref,device_id)
+            if is_mix(document):
+                self._require_mix_ready(db,device_id)
+                row=db.execute("SELECT device_id FROM mix_revisions WHERE id=?",(document["mix_revision_id"],)).fetchone()
+                if row!=(device_id,) or db.execute("SELECT request_key FROM jobs WHERE id=?",(job.id,)).fetchone()!=(request_id,):
+                    raise ChannelDenied("MIX assignment device/request denied")
+            elif document.get("schema") == 2:
+                self._require_frame_ready(db, device_id)
+                if getattr(self,"_mix_enabled",False):
+                    self._require_mix_ready(db,device_id)
+                    # Verify every consented source including the derived binding before assignment.
+                    self._sources(db,job,document,device_id)
             existing=db.execute("SELECT device_id,request_id FROM channel_assignments WHERE attempt_id=?",(ref.id,)).fetchone()
             if existing==(device_id,request_id):
                 return
