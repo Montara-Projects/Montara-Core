@@ -230,6 +230,7 @@ class BrowserDiagnostics:
 
 def wait(page,expression,timeout=20000,*,expected_url=None):
     until=time.monotonic()+timeout/1000
+    state="boot"
     # Guard lexical globals during initial script loading. Never retry a
     # Playwright transport/evaluation error or reissue a click/RPC.
     predicate='() => { if(typeof phase==="undefined"||typeof busy==="undefined")return "boot"; if(phase==="stop")return "stop"; return ('+expression+')?"ready":"wait"; }'
