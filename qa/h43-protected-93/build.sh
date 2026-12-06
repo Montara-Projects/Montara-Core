@@ -11,8 +11,9 @@ export SOURCE_DATE_EPOCH=$(git -C "$src" show -s --format=%ct "$pin")
 export PYTHONHASHSEED=0 TZ=UTC
 echo SOURCE_DATE_EPOCH="$SOURCE_DATE_EPOCH"
 recipe="$src/release/wan-h4.3/core-package"
-bash -n "$recipe/prepare.sh" "$recipe/install.sh"
-bash "$recipe/prepare.sh" "$src" "$pin" "$tree" "$py" "$root/bundle"
+bash -n "$recipe/prepare.sh"
+bash -n "$recipe/install.sh"
+bash "$recipe/prepare.sh" "$src" "$pin" "$tree" "$py" "$root/wheels" "$root/bundle"
 sha=$(sha256sum "$root/bundle/manifest.json" | cut -d' ' -f1)
 bash "$recipe/install.sh" "$root/bundle" "$sha" "$pin" "$tree" "$py" "$root/slot"
 "$root/slot/venv/bin/python" -I -B - "$root" <<'PY'
