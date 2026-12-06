@@ -15,6 +15,7 @@ from uuid import uuid4
 from montara_core.adapters.local_publication import LocalPublication, read_manifest, verify_file, open_regular, stamp, file_stamp
 from montara_core.adapters.sqlite_db import SQLiteDatabase
 from montara_core.adapters.sqlite_jobs import SQLiteJobStore
+from montara_core.adapters.sqlite_media import SQLiteMediaStore
 from montara_core.application.ports import StorageError
 from montara_core.domain.execution import EngineCandidate, canonical_json, snapshot_digest
 from montara_core.domain.jobs import AttemptRef, JobState, TransitionError
@@ -50,6 +51,14 @@ class SQLitePublicationStore(SQLiteDatabase):
         document = json.loads(row[1])
         if document["recipe_revision_id"] != row[0]:
             raise StorageError("snapshot identity mismatch")
+        # For new version, reject even a stored schema/recipe mismatch before
+        # an assignment or receipt is issued. Do not select latest revision.
+        saved = db.execute("SELECT * FROM recipe_revisions WHERE id=?", (row[0],)).fetchone()
+        payload = json.loads(saved[5])
+        if isinstance(payload, dict) or document.get("schema") == 2:
+            recipe = SQLiteMediaStore._recipe(saved)
+            if canonical_json(SQLiteMediaStore._snapshot_document(db, recipe)) != row[1]:
+                raise TransitionError("frame snapshot changed")
         return job, document
 
     def _authority(self, db, actor, attempt):

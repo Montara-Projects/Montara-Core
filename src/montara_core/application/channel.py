@@ -1,8 +1,9 @@
 """Trusted operator and authenticated device protocol. No HTTP actor/clock claims."""
 import time
+from dataclasses import replace
 from montara_core.domain.channel import (CAPABILITIES, ChannelDenied, MAX_CREDENTIAL_SECONDS,
     fingerprint, validate_binding, negotiate, LIFECYCLE)
-from montara_core.domain.companion import CAPABILITY, PROTOCOL
+from montara_core.domain.companion import CAPABILITY, PROTOCOL, FRAME_CAPABILITY
 from montara_core.domain.jobs import AttemptRef, validate_key
 from montara_core.domain.projects import validate_id, InvalidValue
 
@@ -17,10 +18,11 @@ FIELDS = {
 
 
 class ChannelService:
-    def __init__(self,store,*,pairing=None,lifecycle=False):
+    def __init__(self,store,*,pairing=None,lifecycle=False,frame_recipes=False):
         self._store=store
         self._pairing=pairing
         self._lifecycle=lifecycle
+        self._frame_recipes=frame_recipes is True
 
     @property
     def lifecycle_enabled(self):
@@ -74,16 +76,21 @@ class ChannelService:
         if set(body)!=fields|{"nonce"}|({"issued_at"} if timed else set()):
             raise InvalidValue("invalid request schema")
         if operation=="hello":
-            caps=negotiate(body["protocol_min"],body["protocol_max"],body["capabilities"],lifecycle=self._lifecycle)
+            caps=negotiate(body["protocol_min"],body["protocol_max"],body["capabilities"],lifecycle=self._lifecycle,frame_recipes=self._frame_recipes)
         else:
-            caps=negotiate(body["protocol"],body["protocol"],body["capabilities"],lifecycle=self._lifecycle)
+            caps=negotiate(body["protocol"],body["protocol"],body["capabilities"],lifecycle=self._lifecycle,frame_recipes=self._frame_recipes)
+        if FRAME_CAPABILITY in caps and not timed:
+            raise ChannelDenied("frame capability requires timed lifecycle request")
         if (timed and LIFECYCLE not in caps) or (operation in extensions and (not timed or LIFECYCLE not in caps)):
             raise ChannelDenied("lifecycle capability required")
         validate_id(body["nonce"])
         cert=fingerprint(certificate_sha256)
         peer=(self._store.consume_lifecycle_nonce(cert,body["nonce"],body["issued_at"]) if timed
               else self._store.consume_channel_nonce(cert,body["nonce"]))
+        peer = replace(peer, capabilities=frozenset(caps))
         if operation=="hello":
+            if self._frame_recipes:
+                self._store.note_frame_hello(peer)
             return {"protocol":PROTOCOL,"capabilities":caps,"scope":peer.scope()}
         if operation in extensions:
             if operation=="register-original":

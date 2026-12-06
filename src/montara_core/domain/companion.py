@@ -9,6 +9,8 @@ from montara_core.domain.jobs import AttemptRef, validate_key
 PROTOCOL = 1
 CAPABILITY = "export.stage-engineering-v0"
 PROFILE = "stage-engineering-v0"
+FRAME_CAPABILITY = "export.stage-frame-v1"
+FRAME_PROFILE = "stage-frame-v1"
 MAX_TTL = 300
 MAX_CANDIDATE_BYTES = 256 * 1024 * 1024
 
