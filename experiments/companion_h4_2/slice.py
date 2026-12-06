@@ -8,9 +8,12 @@ from client import check
 from frame_session import correlate
 
 class FrameSlice:
-    def __init__(self,channel,frame,preview,*,export_consent):
+    def __init__(self,channel,frame,preview,*,export_consent,mix=None,mix_consent=None):
         check(frame.state is preview.state and callable(export_consent),"frame slice scope")
         self.channel,self.frame,self.preview,self.export_consent=channel,frame,preview,export_consent
+        self.mix,self.mix_consent=mix,mix_consent
+        if mix is not None:
+            check(mix.state is frame.state and callable(mix_consent),"MIX composition")
         self.phase="media"
     def dispatch(self,packet):
         try:
@@ -20,6 +23,15 @@ class FrameSlice:
             kind,body=packet["type"],packet["body"]
             if kind in {"preview-open","preview-read","preview-check","preview-close"} and self.phase=="media":
                 response,out=self.preview.dispatch(kind,body)
+            elif kind=="prepare-mix" and self.phase=="media" and self.mix is not None:
+                check(self.preview.closed,"preview close not confirmed")
+                out=self.mix.prepare(body,consent=self.mix_consent())
+                self.phase="mix-ready";response="mix-ready"
+            elif kind=="mix-assignment" and self.phase=="mix-ready" and self.mix is not None:
+                self.phase="running"
+                out=self.mix.assign(body)
+                self.preview.last_authorized=None
+                self.phase="media";response="mix-result"
             elif kind=="prepare-export" and self.phase=="media":
                 check(self.preview.closed,"preview close not confirmed")
                 correlate(body,self.frame.state.scope)

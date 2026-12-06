@@ -33,13 +33,15 @@ class FrameSession:
     No replay after lost ACK. A STOP never becomes a second job.
     """
     def __init__(self,state,client,consented,*,admit_adapter,execute,preview_closed,
-                 clock=time.monotonic):
+                 clock=time.monotonic,preview_authority=None):
         check(state.frame_enabled is True and client.frame_enabled is True and
               state.scope==client.expected_scope,"frame client/state not enabled")
         check(callable(admit_adapter) and callable(execute) and callable(preview_closed),"trusted adapter required")
         self.state,self.client,self.consented=state,client,tuple(dict(x) for x in consented)
         self.admit_adapter,self.execute,self.preview_closed=admit_adapter,execute,preview_closed
         self.clock=clock
+        self.preview_authority=preview_authority
+        self.authorized=None
         self.phase="idle"
         self.ready=None
     def prepare(self,body,*,consent):
@@ -55,6 +57,11 @@ class FrameSession:
             response=self.client.hello()
             check(response["scope"]==self.state.scope and FRAME_CAPABILITY in self.client.negotiated,
                   "frame capability unavailable")
+            if getattr(self.client,"mix_enabled",False):
+                self.authorized=self.client.read_preview(choice["recipe_revision_id"],choice["snapshot_sha256"])
+                check(callable(self.preview_authority) and self.preview_authority()==self.authorized,
+                      "export must match the closed authorized preview")
+                self.state.registry(self.authorized["sources"])
         self.ready=choice
         self.ready_until=started+120
         self.phase="ready"
@@ -79,7 +86,13 @@ class FrameSession:
         frame_sources(snap,env["sources"])
         metadata={m["representation_id"]:m for m in self.consented}
         check(len(metadata)==len(self.consented),"duplicate consented source")
+        if self.authorized is not None:
+            check((snap,env["sources"])==(self.authorized["snapshot"],self.authorized["sources"]),
+                  "export differs from closed Core preview")
         for source in env["sources"]:
+            if source["role"]=="derived-master":
+                check(self.authorized is not None,"derived master not authorized")
+                continue
             rep=source["representation_id"]
             check(rep in metadata and all(source[k]==metadata[rep][k] for k in
                 ("representation_id","revision","sha256","size_bytes","kind")),"unconsented frame source")

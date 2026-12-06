@@ -31,6 +31,8 @@ class PreviewSession:
               "preview peer must not announce export frame")
         self.state,self.peer,self.consented=state,peer,tuple(dict(x) for x in consented)
         self.clock=clock
+        self.integrated=getattr(peer,"mix_enabled",False) is True
+        self.last_authorized=None
         self._active=None
         self._last_closed=None
     @property
@@ -42,6 +44,12 @@ class PreviewSession:
         response=self.peer.hello()
         check(response["scope"]==self.state.scope and FRAME_CAPABILITY not in self.peer.negotiated,
               "preview scope no longer active")
+    def authority(self,request):
+        out=self.peer.read_preview(request["recipe_revision_id"],request["snapshot_sha256"])
+        check(out["snapshot"]==request["snapshot"] and out["scope"]==self.state.scope,
+              "preview not the saved Core revision")
+        return out
+
     def open(self,request,*,consent):
         check(consent is True and self.closed,"explicit local preview consent required")
         check(type(request) is dict and set(request)==CORRELATION|{"snapshot"} and
@@ -52,20 +60,27 @@ class PreviewSession:
               (request["recipe_revision_id"],request["snapshot_sha256"]),"preview snapshot changed")
         choices={m["representation_id"]:m for m in self.consented}
         check(len(choices)==len(self.consented),"duplicate consented media")
-        sources=[]
-        for item in snap["inputs"]:
-            rep=item["representation_id"]
-            check(rep in choices,"preview source not consented")
-            source={**choices[rep],"role":"original"}
-            sources.append(source)
-        frame_sources(snap,sources)
-        check(all(s["size_bytes"]<=MAX_SOURCE for s in sources) and
-              sum(s["size_bytes"] for s in sources)<=MAX_TOTAL,"preview bounded fixture limit")
         context=tuple(self.state.scope[k] for k in ("environment","owner","project","device"))
         with installation_lock(self.state.install):
-            # Verify active credential before any media read. Same local registry,
-            # same binding and immutable SHA as export, no path from the browser.
             self._hello()
+            authority=None
+            if self.integrated:
+                authority=self.authority(request)
+                sources=authority["sources"]
+                for source in sources:
+                    if source["role"]=="original":
+                        rep=source["representation_id"]
+                        check(rep in choices and all(source[k]==choices[rep][k] for k in
+                              ("representation_id","revision","sha256","size_bytes","kind")),"preview original not consented")
+            else:
+                sources=[]
+                for item in snap["inputs"]:
+                    rep=item["representation_id"]
+                    check(rep in choices,"preview source not consented")
+                    sources.append({**choices[rep],"role":"original"})
+            frame_sources(snap,sources)
+            check(all(s["size_bytes"]<=MAX_SOURCE for s in sources) and
+                  sum(s["size_bytes"] for s in sources)<=MAX_TOTAL,"preview bounded fixture limit")
             registry=self.state.registry(sources)
             blobs={};meta=[]
             for source in sources:
@@ -76,13 +91,23 @@ class PreviewSession:
                           (source["sha256"],source["size_bytes"]),"preview source changed")
                 raw=out.getvalue();rep=source["representation_id"]
                 if source["kind"]=="audio":
-                    with wave.open(io.BytesIO(raw),"rb") as wav:
-                        rate=wav.getframerate()
-                        required=(frames*rate+29)//30
-                        check(rate>0 and wav.getnchannels() in (1,2) and
-                              wav.getcomptype()=="NONE" and wav.getnframes()>=required and
-                              len(wav.readframes(required))==required*wav.getnchannels()*wav.getsampwidth(),
-                              "preview master coverage")
+                    if source["role"]=="derived-master":
+                        # Preserve native PCM24 or FLOAT bytes. Registry already
+                        # verified the authorized manifest; no conversion for preview.
+                        import soundfile as sf
+                        with sf.SoundFile(io.BytesIO(raw)) as wav:
+                            required=frames*1600
+                            check(wav.format in ("WAV","WAVEX") and wav.subtype in ("PCM_24","FLOAT") and
+                                  wav.samplerate==48000 and wav.channels==2 and wav.frames>=required,
+                                  "derived preview PCM coverage")
+                    else:
+                        with wave.open(io.BytesIO(raw),"rb") as wav:
+                            rate=wav.getframerate()
+                            required=(frames*rate+29)//30
+                            check(rate>0 and wav.getnchannels() in (1,2) and
+                                  wav.getcomptype()=="NONE" and wav.getnframes()>=required and
+                                  len(wav.readframes(required))==required*wav.getnchannels()*wav.getsampwidth(),
+                                  "preview master coverage")
                     mime="audio/wav"
                 else:
                     # Browser must separately prove actual decode readiness and
@@ -91,17 +116,23 @@ class PreviewSession:
                     mime="video/mp4" if binding.filename.lower().endswith(".mp4") else "video/quicktime"
                 blobs[rep]=raw
                 meta.append({**{k:source[k] for k in ("representation_id","sha256","size_bytes","kind")},"mime":mime})
-            self._hello() # no stale scope after reading
+            if self.integrated:
+                check(self.authority(request)==authority,"preview authority changed")
+            else:self._hello()
         now=self.clock()
         self._active={"id":secrets.token_hex(32),"deadline":now+TTL,"checked":now,
-                      "blobs":blobs,"offsets":{rep:0 for rep in blobs}}
+                      "blobs":blobs,"offsets":{rep:0 for rep in blobs},
+                      "authority":authority,"request":request}
+        self.last_authorized=None
         return {"session":self._active["id"],"remaining_ms":TTL*1000,"sources":meta,"frames":frames}
     def _current(self,body,*,check_peer=False):
         check(not self.closed and body["session"]==self._active["id"],"preview session expired")
         a=self._active
         try:
             if check_peer or self.clock()-a["checked"]>=CHECK_INTERVAL:
-                self._hello()
+                if self.integrated:
+                    check(self.authority(a["request"])==a["authority"],"preview authority revoked or changed")
+                else:self._hello()
                 a["checked"]=self.clock()
             check(self.clock()<a["deadline"],"preview deadline")
         except Exception:
@@ -145,6 +176,12 @@ class PreviewSession:
                     check(body["session"]==self._last_closed and self._last_closed is not None,"preview close identity")
                 else:
                     check(body["session"]==self._active["id"],"preview close identity")
+                    a=self._active
+                    # A fully transferred exact authorized view can correlate
+                    # the subsequent export. No claim of browser HQ accuracy.
+                    if self.integrated and all(a["offsets"][k]==len(v) for k,v in a["blobs"].items()):
+                        check(self.authority(a["request"])==a["authority"],"preview close authority")
+                        self.last_authorized=a["authority"]
                     self.close()
                 return "preview-closed",{}
             raise ValueError("preview operation unavailable")
