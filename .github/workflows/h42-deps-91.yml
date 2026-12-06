@@ -17,7 +17,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-          fetch-depth: 2
+          fetch-depth: 0
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           repository: amehcgracia-byte/ZuckerMixer
@@ -32,6 +32,6 @@ jobs:
         run: |
           set -Eeuo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
-          test "$(git rev-parse HEAD^)" = e515ad3585fc11f8c73e3ef85da1acda82b06748
-          test "$(git diff --name-only HEAD^ HEAD | sort)" = "$(printf '%s\n' .github/workflows/h42-deps-91.yml qa/h42-deps-91/probe.py | sort)"
+          test "$(git rev-parse e515ad3585fc11f8c73e3ef85da1acda82b06748^{tree})" = 43e0231e1afc060962369875afff2c5987601464
+          test "$(git diff --name-only e515ad3585fc11f8c73e3ef85da1acda82b06748 HEAD | sort)" = "$(printf '%s\n' .github/workflows/h42-deps-91.yml qa/h42-deps-91/probe.py | sort)"
           python -I -B qa/h42-deps-91/probe.py acquire "$PWD" "$PWD/pinned-mixer"

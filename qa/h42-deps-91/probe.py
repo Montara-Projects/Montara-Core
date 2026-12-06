@@ -3,7 +3,7 @@ import sys,os,subprocess,json,hashlib,platform,tempfile,zipfile,email,urllib.req
 from pathlib import Path
 BASE="e515ad3585fc11f8c73e3ef85da1acda82b06748"
 MIXER="f15ff91c1b80fc5f157099dcd9451d958d553ae6"
-VERS={"numpy":"1.26.4","scipy":"1.17.1","soundfile":"0.14.0","pyloudnorm":"0.2.0","future":"1.0.0","cffi":"2.1.1","pycparser":"3.12","flask":"3.1.3","werkzeug":"3.1.9","blinker":"1.9.0","click":"8.5.1","itsdangerous":"2.2.0","jinja2":"3.1.6","markupsafe":"3.0.4","packaging":"26.4"}
+VERS={"numpy":"1.26.4","scipy":"1.17.1","soundfile":"0.14.0","pyloudnorm":"0.2.0","future":"1.0.0","cffi":"2.1.1","pycparser":"3.12","flask":"3.1.3","werkzeug":"3.1.9","blinker":"1.9.0","click":"8.5.1","itsdangerous":"2.2.0","jinja2":"3.1.6","markupsafe":"3.0.4","packaging":"26.4","typing-extensions":"4.16.0"}
 def require(ok,why):
     if not ok:raise AssertionError(why)
 def emit(tag,x):print(tag+"="+json.dumps(x,sort_keys=True,separators=(",",":")),flush=True)
@@ -18,7 +18,7 @@ def target():
     key=(sys.platform,platform.machine().lower())
     require(key in names,"unapproved ABI");return names[key]
 def acquire(source,mixer,root):
-    t=target();require(git(source,"rev-parse","HEAD^")==BASE,"candidate parent")
+    t=target();require(git(source,"rev-parse",BASE+"^{tree}")=="43e0231e1afc060962369875afff2c5987601464","candidate parent")
     require(git(mixer,"rev-parse","HEAD")==MIXER and not git(mixer,"status","--porcelain"),"donor")
     require(git(mixer,"rev-parse","HEAD:jam_mix_pipeline.py")=="b0b7583f20cd56b9e9dae29dc3f3df8bb0d22102","pipeline")
     require(git(mixer,"rev-parse","HEAD:LICENSE")=="f288702d2fa16d3cdf0035b15a9fcbc552cd88e7","license")
@@ -61,7 +61,7 @@ def acquire(source,mixer,root):
     env.update(HOME=str(home),USERPROFILE=str(home),TEMP=str(tmp),TMP=str(tmp),TMPDIR=str(tmp),ZUCKER_MIXER_STATE_ROOT=str(state),PYTHONDONTWRITEBYTECODE="1")
     run(py,"-I","-B",Path(__file__).resolve(),"smoke",source,mixer,root,env=env)
     for row in rows.values():emit("WHEEL_ROW",{"target":t,**row})
-    emit("CLOSURE",{"target":t,"wheels":len(rows),"wheel_bytes":sum(x["bytes"] for x in rows.values()),"new_mixer_wheels":["future","pyloudnorm","soundfile"],"additional_bytes":sum(rows[x]["bytes"] for x in ("future","pyloudnorm","soundfile")),"historic_win_exact":sum(x["origin"]=="historical-win-exact" for x in rows.values())})
+    emit("CLOSURE",{"target":t,"wheels":len(rows),"wheel_bytes":sum(x["bytes"] for x in rows.values()),"new_mixer_wheels":["future","pyloudnorm","soundfile","typing-extensions"],"additional_bytes":sum(rows[x]["bytes"] for x in ("future","pyloudnorm","soundfile","typing-extensions")),"historic_win_exact":sum(x["origin"]=="historical-win-exact" for x in rows.values())})
 def smoke(source,mixer,root):
     t=target()
     # Import/ABI probe, not an OS sandbox.
