@@ -1,0 +1,31 @@
+name: H4.3 Compi native preparation delta
+on:
+  push:
+    branches: [compi-004/h43-native-preparation]
+permissions:
+  contents: read
+jobs:
+  native-guards:
+    runs-on: windows-2022
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          clean: true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12.10"
+      - name: Native private selection and new boundary only
+        shell: pwsh
+        run: |
+          git config core.autocrlf false
+          git reset --hard HEAD
+          python -m pip install 'pywin32==311'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:PYTHONPATH="$pwd\src;$pwd\experiments\companion_h3_2;$pwd\experiments\companion_h3_3;$pwd\experiments\companion_h4_2;$pwd\experiments\av_h4_2;$pwd\release\companion-h4.3"
+          python -B -c "import ast,pathlib; paths=[*pathlib.Path('release/companion-h4.3').glob('*.py'),pathlib.Path('experiments/companion_h4_2/composition.py'),pathlib.Path('experiments/companion_h4_2/mix_session.py')]; [ast.parse(p.read_bytes(),filename=p.name) for p in paths]; print('H43_SYNTAX=PASS')"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B release/companion-h4.3/test_native_delta.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node --check "$env:RUNNER_TEMP\h43-local-delta.js"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

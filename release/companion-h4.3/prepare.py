@@ -86,6 +86,8 @@ def identity(root,revision,tree):
     native.verify_private(root/"state");native.verify_private(root/"state/companion.lock")
     need((root/"state/companion.lock").stat().st_size==1,"historic lock")
     runtime=pkg.target();tools=pkg.tools()
+    for path in (RECIPE,RECIPE.parent,root/"wheels",root/"build-tools"):
+        native.verify_private(path)
     return old,native,selector,pkg,git,runtime,tools
 
 def durable(path,data,native):
@@ -157,10 +159,18 @@ def build(a,ctx,plan,found,update):
         bp=buildenv/"Scripts/python.exe"
         run(pkg,[bp,"-I","-B","-m","pip","--isolated","install","--no-index","--no-deps","--no-compile","--no-cache-dir",*build_tools],scratch)
         wheel_dir=scratch/"wheel";native.make_private(wheel_dir)
-        os.environ["SOURCE_DATE_EPOCH"]=run(pkg,[git,"-C",RECIPE,"show","-s","--format=%ct",CORE],scratch)
-        run(pkg,[bp,"-I","-B","-m","pip","--isolated","wheel","--no-index","--no-build-isolation","--no-deps",
-                 "--no-cache-dir","--wheel-dir",wheel_dir,src],scratch)
-        cw=list(wheel_dir.glob("*.whl"));need(len(cw)==1,"one Core wheel");cw=cw[0];space()
+        pinned=update/"core-wheel/montara_core-0.1.0-py3-none-any.whl"
+        if pinned.exists():
+            native.verify_private(pinned)
+            need(pinned.stat().st_size==129924 and sha(pinned)=="371ffdbc2a86046ecdddb15c26df937e1fef8eafe779ca276381069aeb6c026b",
+                 "Efrain universal wheel pin")
+            cw=pinned
+        else:
+            os.environ["SOURCE_DATE_EPOCH"]=run(pkg,[git,"-C",RECIPE,"show","-s","--format=%ct",CORE],scratch)
+            run(pkg,[bp,"-I","-B","-m","pip","--isolated","wheel","--no-index","--no-build-isolation","--no-deps",
+                     "--no-cache-dir","--wheel-dir",wheel_dir,src],scratch)
+            cw=list(wheel_dir.glob("*.whl"));need(len(cw)==1,"one Core wheel");cw=cw[0]
+        space()
         expected={f.relative_to(src/"src").as_posix():sha(f) for f in (src/"src/montara_core").rglob("*") if f.is_file()}
         with zipfile.ZipFile(cw) as z:
             names=[n for n in z.namelist() if n.startswith("montara_core/") and not n.endswith("/")]
@@ -203,15 +213,42 @@ def build(a,ctx,plan,found,update):
              "activation":"NOT_AUTHORIZED"}),native)
         print("H43_CANDIDATE_PREPARED=PASS; AV=0; ACTIVATION=NO; MANIFEST="+digest+"; SEAL="+seal,flush=True)
 
+def verify_candidate(a,ctx,update):
+    old,native,selector,pkg,git,runtime,tools=ctx
+    need(a.manifest_sha256 is not None and a.seal_sha256 is not None,"exact candidate and seal required")
+    need(pkg.HEX.fullmatch(a.manifest_sha256) and pkg.HEX.fullmatch(a.seal_sha256),"candidate digests")
+    record=update/"candidate-h43.json";native.verify_private(record)
+    row=read(record)
+    need(row=={"format":5,"manifest_sha256":a.manifest_sha256,"seal_sha256":a.seal_sha256,
+               "recipe_commit":a.recipe_commit,"recipe_tree":a.recipe_tree,"scope":"private-synthetic-windows",
+               "activation":"NOT_AUTHORIZED"},"candidate record")
+    slot=a.root/"slots"/a.manifest_sha256
+    native.verify_private(slot)
+    manifest=slot/"manifest.json";seal=slot/"installed.json"
+    native.verify_private(manifest);native.verify_private(seal)
+    s=read(seal);m=read(manifest)
+    need(sha(manifest)==a.manifest_sha256 and sha(seal)==a.seal_sha256 and
+         s["format"]==5 and s["manifest_sha256"]==a.manifest_sha256 and
+         m["recipe_commit"]==a.recipe_commit and m["recipe_tree"]==a.recipe_tree and
+         s["files"]==pkg.inventory(slot,native),"candidate verification")
+    for rel,source in payload_paths().items():
+        need(m["files"][rel]=={"bytes":source.stat().st_size,"sha256":sha(source)} and
+             s["files"][rel]==m["files"][rel],"installed source identity")
+    need(m["runtime"]==runtime and m["tools"]==tools,"shared profile drift")
+    print("H43_CANDIDATE_VERIFY=PASS; AV=0; ACTIVATION=NO",flush=True)
+
 def main():
     p=argparse.ArgumentParser(allow_abbrev=False)
     p.add_argument("--root",type=Path,required=True)
     p.add_argument("--recipe-commit",required=True);p.add_argument("--recipe-tree",required=True)
-    p.add_argument("--mode",choices=("plan","build"),default="plan")
+    p.add_argument("--mode",choices=("plan","build","verify"),default="plan")
     p.add_argument("--approval");p.add_argument("--closure",type=Path);p.add_argument("--closure-sha256")
+    p.add_argument("--manifest-sha256");p.add_argument("--seal-sha256")
     a=p.parse_args()
     ctx=identity(a.root,a.recipe_commit,a.recipe_tree)
     plan=read(HERE/"wheel-plan.json");update=RECIPE.parent
+    if a.mode=="verify":
+        verify_candidate(a,ctx,update);return
     need(len(plan["historical"])==22 and len(plan["additional"])==4 and plan["core_commit"]==CORE,"wheel plan")
     found,missing=wheels(a.root,update,plan,require_extra=a.mode=="build")
     old,native,selector,pkg,git,runtime,tools=ctx
