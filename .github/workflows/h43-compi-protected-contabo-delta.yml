@@ -20,6 +20,8 @@ jobs:
         run: |
           git config core.autocrlf false
           git reset --hard HEAD
+          python -m pip install 'pywin32==311'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $env:PYTHONPATH="$pwd\src;$pwd\experiments\companion_h3_2;$pwd\experiments\companion_h3_3;$pwd\experiments\companion_h4_2;$pwd\experiments\av_h4_2;$pwd\release\companion-h4.3"
           python -B -c "import ast,pathlib; [ast.parse(p.read_bytes(),filename=p.name) for p in pathlib.Path('release/companion-h4.3').glob('*.py')]; print('H43_DELTA_SYNTAX=PASS')"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
