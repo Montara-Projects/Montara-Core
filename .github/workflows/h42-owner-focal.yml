@@ -1,0 +1,43 @@
+name: H4.2 G14 owner focal
+on:
+  push:
+    branches: ['archi-003/h42-frame-owner']
+    paths: ['.github/workflows/h42-owner-focal.yml']
+permissions:
+  contents: read
+jobs:
+  owner:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12.12'
+      - name: Exact combined donor and CI-only child
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD^)" = "39ff4e404ff147322538fba5e75944fb46deccbe"
+          test "$(git rev-parse HEAD^1^{tree})" = "89a6dac246a6ece42e9a04d8cc9f87609303925f"
+          test "$(git diff --name-only HEAD^ HEAD)" = ".github/workflows/h42-owner-focal.yml"
+      - name: Install exact Core
+        run: |
+          set -eu
+          python -m venv "$RUNNER_TEMP/h42-venv"
+          p="$RUNNER_TEMP/h42-venv/bin/python"
+          "$p" -m pip install setuptools==75.8.2 wheel==0.45.1
+          "$p" -m pip install --no-build-isolation --no-deps .
+          "$p" -m pip check
+      - name: G14 frame owner delta only (no AV)
+        run: |
+          set -eu
+          export H42_PYTHON="$RUNNER_TEMP/h42-venv/bin/python"
+          source="$GITHUB_WORKSPACE/experiments/owner_h4_2"
+          cd "$RUNNER_TEMP"
+          node --version
+          node --check "$source/frame-editor.js"
+          node --check "$source/owner.js"
+          node --test "$source/test_owner.mjs"
