@@ -1,0 +1,55 @@
+name: H4.2 focal real Mixer PCM and frame oracle
+on:
+  push:
+    branches: [eugenia-002/h42-pcm-frame]
+    paths:
+      - 'experiments/av_h4_2/**'
+      - '.github/workflows/h42-av-focal.yml'
+permissions:
+  contents: read
+jobs:
+  focal:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Montara-Projects/Montara
+          ref: 7113fd2801558cc31bf9b2c1bfab360c7faa40ca
+          path: pinned-v1
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: amehcgracia-byte/ZuckerMixer
+          ref: f15ff91c1b80fc5f157099dcd9451d958d553ae6
+          path: pinned-mixer
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: amehcgracia-byte/zucker_videos
+          ref: 9af275b18535005e36bd289a68ceb4a1d2f6c506
+          path: pinned-engine
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12.10'
+      - name: Install narrow lab dependencies from V1 pins
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          python -m pip install numpy==1.26.4 scipy==1.17.1 soundfile==0.14.0 pyloudnorm==0.2.0 cffi==2.1.1 pycparser==3.12 Flask==3.1.3 Werkzeug==3.1.9 blinker==1.9.0 click==8.5.0 itsdangerous==2.2.0 Jinja2==3.1.6 MarkupSafe==3.0.4 future==1.0.0
+          python -m pip install --no-deps .
+          python -m pip check
+          python -m pip freeze
+          python -c 'import soundfile as sf,numpy,scipy,platform; print("ABI",platform.python_version(),platform.machine(),sf.__libsndfile_version__,numpy.__version__,scipy.__version__)'
+          ffmpeg -version | head -n 1
+      - name: Run only new MIX and frame evidence
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B experiments/av_h4_2/gate.py "$GITHUB_WORKSPACE/pinned-v1" "$GITHUB_WORKSPACE/pinned-mixer" "$GITHUB_WORKSPACE/pinned-engine"
