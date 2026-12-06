@@ -6,6 +6,7 @@ import json
 import math
 import os
 from pathlib import Path
+from typing import Any
 import shutil
 import subprocess
 import sys
@@ -142,7 +143,7 @@ def frame_gate(root, engine, ffmpeg):
     source = git(engine,"cat-file","blob",EXPORT_BLOB)
     node = next(n for n in ast.parse(source).body
                 if isinstance(n,ast.FunctionDef) and n.name=="_segment_video_command_base")
-    namespace={"Path":Path}
+    namespace={"Path":Path,"Any":Any}
     exec(compile(ast.Module(body=[node],type_ignores=[]),"pinned_export_command","exec"),namespace)
     make_command=namespace[node.name]
     # #417's color-marker principle extended to unique per-frame values.
@@ -188,9 +189,11 @@ def main():
     ffmpeg,ffprobe=(Path(shutil.which(x)).resolve(strict=True) for x in ("ffmpeg","ffprobe"))
     with tempfile.TemporaryDirectory(prefix="h42-",dir=os.environ["RUNNER_TEMP"]) as td:
         root=Path(td).resolve()
-        mix_gate(root,v1,mixer,ffmpeg,ffprobe)
+        if "--frame-only" not in sys.argv[4:]:
+            mix_gate(root,v1,mixer,ffmpeg,ffprobe)
         frame_gate(root,engine,ffmpeg)
-    print("H42_AV_FOCAL=PASS; H3_RENDER_REPEATS=0; PHYSICAL_INSTALLS=0",flush=True)
+    print("H42_FRAME_FOCAL=PASS; MIX_REPEATED=NO; H3_RENDER_REPEATS=0" if "--frame-only" in sys.argv[4:]
+          else "H42_AV_FOCAL=PASS; H3_RENDER_REPEATS=0; PHYSICAL_INSTALLS=0",flush=True)
 
 
 if __name__=="__main__":
