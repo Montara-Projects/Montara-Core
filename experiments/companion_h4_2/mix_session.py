@@ -1,7 +1,7 @@
 """MIX execution under existing lease, installation lock and global reservation.
 One real isolated donor worker per exact authorized attempt. Never re-run after
 uncertain ACK; verified candidates can reconcile the same Core receipt.
-Laboratory Linux only until native profile and worker custody are accredited.
+Linux lab default; native execution requires an explicit physical profile.
 """
 import hashlib
 import os
@@ -82,15 +82,23 @@ class MixFailedDrained(RuntimeError):
 
 class MixWorker:
     """Trusted configuration only; no browser path, command or environment."""
-    def __init__(self,*,worker,v1,mixer,ffmpeg,ffprobe,git,worker_sha256,tool_sha256,timeout=180):
-        check(sys.platform=="linux" and type(timeout) is int and 0<timeout<=180,"MIX lab runtime only")
+    def __init__(self,*,worker,v1,mixer,ffmpeg,ffprobe,git,worker_sha256,tool_sha256,timeout=180,native_platform=None):
+        check((sys.platform=="linux" and native_platform is None or
+               native_platform==sys.platform and sys.platform in ("win32","darwin")) and
+              type(timeout) is int and 0<timeout<=180,"explicit MIX runtime profile")
+        self.native_platform=native_platform
         self.worker,self.v1,self.mixer,self.ffmpeg,self.ffprobe,self.git=map(Path,(worker,v1,mixer,ffmpeg,ffprobe,git))
         check(set(tool_sha256)=={"ffmpeg","ffprobe","git"},"exact MIX tool profile")
         self.tool_sha256=dict(tool_sha256)
         self.worker_sha256=worker_sha256;self.timeout=timeout
     def admit(self):
+        from montara_core.adapters.native_engine_process import plain_path
+        from montara_core.adapters.zucker_engine import check_windows_path_budget
         for p in (self.worker,self.v1,self.mixer,self.ffmpeg,self.ffprobe,self.git):
             check(p.is_absolute() and p.resolve(strict=True)==p,"noncanonical MIX tool or donor")
+            if self.native_platform is not None:
+                check(plain_path(p),"native MIX path")
+                check_windows_path_budget(p)
         import mix_pcm
         check(Path(mix_pcm.__file__).resolve()==self.worker and sha_value(self.worker_sha256) and
               hashlib.sha256(self.worker.read_bytes()).hexdigest()==self.worker_sha256,"MIX worker pin")
@@ -110,6 +118,10 @@ class MixWorker:
         write(root,"worker-config.json",config)
         child_env=native_env(home.path,temp.path)
         child_env["PATH"]=os.pathsep.join(dict.fromkeys(str(p.parent) for p in (self.ffmpeg,self.ffprobe,self.git)))
+        if self.native_platform is not None:
+            child_env.update(GIT_CONFIG_NOSYSTEM="1",GIT_CONFIG_GLOBAL=os.devnull,GIT_OPTIONAL_LOCKS="0",
+                             GIT_CONFIG_COUNT="1",GIT_CONFIG_KEY_0="core.autocrlf",GIT_CONFIG_VALUE_0="false",
+                             GIT_TERMINAL_PROMPT="0")
         for p in (self.ffmpeg,self.ffprobe,self.git):
             check(Path(shutil.which(p.name,path=child_env["PATH"]) or "").resolve()==p,"MIX private tool resolution")
         with root.open() as fd,exclusive(fd,"worker.log") as log:
