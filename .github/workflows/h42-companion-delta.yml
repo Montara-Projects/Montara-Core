@@ -1,0 +1,36 @@
+name: H4.2 Companion frame and preview delta
+on:
+  push:
+    branches: [compi-003/h42-client]
+permissions:
+  contents: read
+jobs:
+  focal:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 26c04cfdd3e98c02557f252f0763444942042df1
+          path: contract
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: f1e5f6d78293ac46046a1fcb331dca1f8ca6fbef
+          path: avdonor
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12.10'
+      - run: |
+          test "$(git -C contract rev-parse HEAD)" = 26c04cfdd3e98c02557f252f0763444942042df1
+          test "$(git -C avdonor rev-parse HEAD)" = f1e5f6d78293ac46046a1fcb331dca1f8ca6fbef
+          export PYTHONPATH="$PWD/contract/src:$PWD/avdonor/experiments/av_h4_2:$PWD/experiments/companion_h3_2:$PWD/experiments/companion_h3_3:$PWD/experiments/companion_h4_2"
+          cd experiments/companion_h4_2
+          python -B test_local_delta.py
+          node --check preview-player.js
+          node --check owner-bridge.js
+          node test_owner_bridge.mjs
