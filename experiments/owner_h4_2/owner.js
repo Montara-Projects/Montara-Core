@@ -8,7 +8,7 @@ const CODE=/^[A-Za-z0-9_-]{43}$/;
 // Synthetic lab scope ONLY. Do not copy production WAN pins into this entry.
 const ENV="h42-lab";
 const PROJECT="H4.2 Stage laboratorio";
-const LABEL="Companion Windows";
+const LABEL="Companion laboratorio Linux";
 const SCOPE=["owner","project","device","origin","environment"];
 const REF=["job_id","id","generation","task_id"];
 let peer=null, peerOrigin=null, channel=null;

@@ -16,9 +16,9 @@ import time
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from client import check,LifecycleClient,FRAME_CAPABILITY
+from client import check,LifecycleClient,FRAME_CAPABILITY,RemoteService,uuid4_value
 from lifecycle import installation_lock,private,SHORT_LAYOUT
-from local import regular,hash_stream
+from local import regular,hash_stream,mkdir_at,sync_dir
 from integrated_client import IntegratedClient,MIX_CAP
 from integrated_state import IntegratedState
 from mix_session import MixSession,MixWorker
@@ -31,6 +31,8 @@ H41_BLOBS={"bridge.py":"816959e669cbc3eebf8649575d16999117e73334",
            "local.html":"d0ca264a99e65cfa8a4fa7c656bc21d78757c34b"}
 
 def git_blob(data):return hashlib.sha1(b"blob "+str(len(data)).encode()+b"\0"+data).hexdigest()
+def file_sha(path):
+    with Path(path).open("rb") as stream:return hashlib.file_digest(stream,"sha256").hexdigest()
 def pinned_bytes(path,blob):
     raw=Path(path).read_bytes()
     check(git_blob(raw)==blob,"donor blob changed")
@@ -61,6 +63,7 @@ def local_assets(h41_folder,local_folder,origin):
     base=exact_replace(base,'need(url.protocol==="https:"&&url.origin===origin&&!url.port);',
       'need(url.protocol==="https:"&&url.origin===origin&&origin==='+json.dumps(origin)+');')
     base=exact_replace(base,'window.open(origin+"/pairing-auto","_blank")','window.open(origin+"/h42/","_blank")')
+    base=base.replace("Companion Windows","Companion laboratorio Linux")
     base=exact_replace(base,'  if(m.type==="stop"){stop(new LocalStop("OWNER_STOP",phase),false);return;}',
       '''  if(phase==="media"&&integrated){
     if(await integrated.handle(event))return;
@@ -119,11 +122,13 @@ class FrameAdapter:
     """Admission is exact imported module bytes, pinned donors and tools,
     not a stub callback or merely the presence of the schema2 model.
     """
-    def __init__(self,renderer,engine,ffmpeg,ffprobe,*,module_blobs):
+    def __init__(self,renderer,engine,ffmpeg,ffprobe,*,module_blobs,tool_sha256):
         from montara_core.adapters import zucker_engine,frame_export,pcm_wav
         self.modules={"zucker_engine":zucker_engine,"frame_export":frame_export,"pcm_wav":pcm_wav}
         check(set(module_blobs)==set(self.modules),"exact frame-adapter-v1 profile required")
         self.blobs=dict(module_blobs)
+        check(set(tool_sha256)=={"ffmpeg","ffprobe"},"exact media tool profile")
+        self.tool_sha256=dict(tool_sha256)
         self.renderer,self.engine,self.ffmpeg,self.ffprobe=map(Path,(renderer,engine,ffmpeg,ffprobe))
         self.adapter=zucker_engine.ZuckerEngineAdapter(self.renderer,self.engine,enable_frame_recipes=True)
     def admit(self):
@@ -133,12 +138,68 @@ class FrameAdapter:
         for key,module in self.modules.items():pinned_bytes(Path(module.__file__).resolve(),self.blobs[key])
         _checked_checkout(self.renderer,RENDERER_REVISION);_checked_checkout(self.engine,ENGINE_REVISION)
         for name,path in (("ffmpeg",self.ffmpeg),("ffprobe",self.ffprobe)):
-            check(path.is_absolute() and path.resolve(strict=True)==path and Path(shutil.which(name) or "").resolve()==path,
+            check(path.is_absolute() and path.resolve(strict=True)==path and Path(shutil.which(name) or "").resolve()==path and
+                  file_sha(path)==self.tool_sha256[name],
                   "frame tool resolution changed")
         return FRAME_CAPABILITY
     def execute(self,spec,*,stop_requested):
         check(self.admit()==FRAME_CAPABILITY and not stop_requested(),"frame admission/authority")
         return self.adapter.execute(spec,stop_requested=stop_requested)
+
+class LabPhysical:
+    """Synthetic fixture adapter for the accepted Ceremony and real credentials.
+    No real physical profile, CA, server or WAN values accepted. The owner
+    must authenticate normally to Core, then explicitly invite this scope.
+    """
+    def __init__(self,accepted,*,root,origin,approved_owner,trust,service,port,close_at,lab_only=False):
+        parsed=urlsplit(origin)
+        check(lab_only is True and sys.platform=="linux" and uuid4_value(approved_owner) and
+              parsed.scheme=="https" and parsed.hostname in ("localhost","127.0.0.1") and
+              origin=="https://"+parsed.netloc and not parsed.path and not parsed.query and not parsed.fragment and
+              type(service) is RemoteService and service.pilot_endpoint is None and
+              type(port) is int and 0<port<=65535 and type(close_at) is int and
+              time.time()+360<close_at<=time.time()+3600,"explicit private synthetic lab profile")
+        self.accepted,self.origin,self.owner=accepted,origin,approved_owner
+        self.root=private(root);self.trust=Path(trust)
+        self.service,self.host,self.port,self.close_at=service,"127.0.0.1",port,close_at
+        self.state=self._new("state").path
+        self.export=self._new("export").path
+        self.folder=self.root.path/"credential"
+        self.scope=None;self.choice=None;self.invite=None
+        # The stable lock is part of the existing lifecycle; no profile yet.
+        with installation_lock(private(self.state)):pass
+    def _new(self,name):
+        with self.root.open() as fd:mkdir_at(fd,name);sync_dir(fd)
+        return private(self.root.path/name)
+    def probe(self,body):
+        check(body["owner"]==self.owner and uuid4_value(body["project"]) and
+              self.close_at-time.time()>360,"lab owner/project/window")
+        with installation_lock(private(self.state)):
+            check(not self.folder.exists() and not any(self.export.iterdir()),"lab context already used")
+        self.choice=dict(body)
+    def begin(self,invite):
+        import credentials
+        scope=credentials.checked_invitation(invite,int(time.time()))
+        check(self.choice and scope["owner"]==self.owner and scope["project"]==self.choice["project"] and
+              scope["origin"]==self.origin and scope["environment"]=="h42-lab" and
+              time.time()+330<self.close_at and invite["expires_at"]<self.close_at-30,
+              "lab invitation scope")
+        with installation_lock(private(self.state)):
+            folder=self._new("credential")
+            self.profile=credentials.CredentialProfile(folder.path,self.state,self.trust/"server-ca.pem",
+                          self.trust/"client-ca.pem",self.service)
+            packet=self.profile.prepare(invite)
+        self.scope,self.invite=scope,invite
+        return packet
+    def activate(self,bundle):
+        import credentials
+        with installation_lock(private(self.state)):
+            self.accepted.complete(self.profile,self.invite,bundle,self.host,self.port,True,self.profile.now(),credentials)
+            _,scope=self.profile.selected()
+            check(scope==self.scope,"activated lab scope")
+        self.invite=None
+        return scope
+
 
 class IntegratedCeremony:
     """Reuse the accepted early Ceremony; intercept ONLY after active link.

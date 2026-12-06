@@ -82,9 +82,11 @@ class MixFailedDrained(RuntimeError):
 
 class MixWorker:
     """Trusted configuration only; no browser path, command or environment."""
-    def __init__(self,*,worker,v1,mixer,ffmpeg,ffprobe,git,worker_sha256,timeout=180):
+    def __init__(self,*,worker,v1,mixer,ffmpeg,ffprobe,git,worker_sha256,tool_sha256,timeout=180):
         check(sys.platform=="linux" and type(timeout) is int and 0<timeout<=180,"MIX lab runtime only")
         self.worker,self.v1,self.mixer,self.ffmpeg,self.ffprobe,self.git=map(Path,(worker,v1,mixer,ffmpeg,ffprobe,git))
+        check(set(tool_sha256)=={"ffmpeg","ffprobe","git"},"exact MIX tool profile")
+        self.tool_sha256=dict(tool_sha256)
         self.worker_sha256=worker_sha256;self.timeout=timeout
     def admit(self):
         for p in (self.worker,self.v1,self.mixer,self.ffmpeg,self.ffprobe,self.git):
@@ -92,8 +94,9 @@ class MixWorker:
         import mix_pcm
         check(Path(mix_pcm.__file__).resolve()==self.worker and sha_value(self.worker_sha256) and
               hashlib.sha256(self.worker.read_bytes()).hexdigest()==self.worker_sha256,"MIX worker pin")
-        for p in (self.ffmpeg,self.ffprobe,self.git):
-            check(p.is_file() and os.access(p,os.X_OK),"MIX tool unavailable")
+        for name,p in (("ffmpeg",self.ffmpeg),("ffprobe",self.ffprobe),("git",self.git)):
+            with p.open("rb") as stream:actual=hashlib.file_digest(stream,"sha256").hexdigest()
+            check(p.is_file() and os.access(p,os.X_OK) and actual==self.tool_sha256[name],"MIX tool unavailable or changed")
         check(Path(shutil.which("git") or "").resolve()==self.git,"git resolution differs")
         verify_checkout(self.v1,WRAPPER_PIN);verify_checkout(self.mixer,MIXER_PIN)
         return MIX_CAP
