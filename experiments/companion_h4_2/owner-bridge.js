@@ -3,8 +3,8 @@
 // before the old ceremony's media-phase switch; no second listener/handshake.
 // No local RPC media operation is callable directly by the owner window.
 class FrameOwnerBridge{
-  constructor({origin,popup,channel,scope,rpc,send,player,askPreview,onStop,askMix=null,askExport=null}){
-    Object.assign(this,{origin,popup,channel,scope,rpc,send,player,askPreview,onStop,askMix,askExport});
+  constructor({origin,popup,channel,scope,rpc,send,player,askPreview,onStop,askMix=null,askExport=null,cancelMixConsent=null}){
+    Object.assign(this,{origin,popup,channel,scope,rpc,send,player,askPreview,onStop,askMix,askExport,cancelMixConsent});
     this.phase="media";this.serial=0;this.choice=null;
   }
   fields(o,keys){return o&&typeof o==="object"&&!Array.isArray(o)&&Object.keys(o).sort().join(",")===keys.slice().sort().join(",");}
@@ -14,10 +14,14 @@ class FrameOwnerBridge{
     /^[0-9a-f]{64}$/.test(b.snapshot_sha256);}
   same(b){return this.choice&&this.correlation(b)&&b.recipe_revision_id===this.choice.recipe_revision_id&&
     b.snapshot_sha256===this.choice.snapshot_sha256;}
-  async stop(){
+  async stop(reason=null){
     if(this.phase==="stop")return;
     this.phase="stop";++this.serial;
-    await this.player.stop();this.onStop();
+    if(this.cancelMixConsent)this.cancelMixConsent();
+    await this.player.stop();
+    // Only local, bounded diagnostic. The wire STOP contract is unchanged.
+    this.onStop(["MIX_REQUEST","MIX_CONSENT","MIX_PREPARE_RPC","MIX_READY",
+      "MIX_ASSIGNMENT","MIX_ASSIGN_RPC","MIX_RESULT"].includes(reason)?reason:null);
   }
   async handle(event){
     const m=event.data;
@@ -52,7 +56,9 @@ class FrameOwnerBridge{
            !/^[0-9a-f]{64}$/.test(b.mix_plan_sha256)||typeof b.mix_revision_id!=="string")throw Error("MIX_REQUEST");
         this.mixChoice=b;this.phase="mix-preparing";
         if(typeof this.askMix!=="function"||await this.askMix(b)!==true||this.phase!=="mix-preparing")throw Error("MIX_CONSENT");
-        const r=await this.rpc("prepare-mix",{...b,local_consent:true});
+        let r;
+        try{r=await this.rpc("prepare-mix",{...b,local_consent:true});}
+        catch{throw Error("MIX_PREPARE_RPC");}
         if(this.phase!=="mix-preparing")return true;
         if(r.type!=="mix-ready"||!this.fields(r.body,["scope","mix_revision_id","mix_plan_sha256"])||
           !this.equalScope(r.body.scope)||r.body.mix_revision_id!==b.mix_revision_id||
@@ -63,7 +69,9 @@ class FrameOwnerBridge{
         if(!this.fields(b,["scope","mix_revision_id","mix_plan_sha256","ref","request_id"])||
           !this.equalScope(b.scope)||b.mix_revision_id!==this.mixChoice.mix_revision_id||
           b.mix_plan_sha256!==this.mixChoice.mix_plan_sha256)throw Error("MIX_ASSIGNMENT");
-        this.phase="mix-running";const r=await this.rpc("mix-assignment",b);
+        this.phase="mix-running";let r;
+        try{r=await this.rpc("mix-assignment",b);}
+        catch{throw Error("MIX_ASSIGN_RPC");}
         if(this.phase!=="mix-running")return true;
         if(r.type!=="mix-result"||!this.fields(r.body,["scope","ref","status","receipt_sha256","binding"])||
            !this.equalScope(r.body.scope)||r.body.status!=="succeeded"||
@@ -96,6 +104,38 @@ class FrameOwnerBridge{
         this.phase="result";this.send("result",r.body);return true;
       }
       throw Error("FRAME_PHASE");
-    }catch{await this.stop();return true;}
+    }catch(error){await this.stop(error?.message);return true;}
   }
+}
+
+/* Native attended MIX consent. One exact pending choice, no browser modal,
+   no owner approval path and no work or RPC inside this component. */
+class LocalMixConsent {
+  constructor({panel,summary,approve,deny,alive,clock=()=>performance.now(),budget=30000}){
+    Object.assign(this,{panel,summary,approve,deny,alive,clock,budget});
+    this.pending=null;
+    this.approve.addEventListener("click",event=>this.decide(event,true));
+    this.deny.addEventListener("click",event=>this.decide(event,false));
+    this.hide();
+  }
+  hide(){this.panel.hidden=true;this.approve.disabled=true;this.deny.disabled=true;this.summary.textContent="";}
+  ask(choice){
+    if(this.pending||!this.alive())return Promise.resolve(false);
+    this.summary.textContent="Revision "+choice.mix_revision_id.slice(0,8)+" / plan "+choice.mix_plan_sha256.slice(0,12)+
+      ". Autoriza solo esta revision y los originales ya consentidos. No se subiran archivos.";
+    this.panel.hidden=false;this.approve.disabled=false;this.deny.disabled=false;
+    const until=this.clock()+this.budget;
+    return new Promise(resolve=>{
+      this.pending={resolve,until,timer:setTimeout(()=>this.finish(false),this.budget)};
+    });
+  }
+  decide(event,approved){
+    if(!this.pending||!event.isTrusted||document.visibilityState!=="visible"||!document.hasFocus())return;
+    this.finish(approved===true&&this.alive()&&this.clock()<this.pending.until);
+  }
+  finish(approved){
+    const p=this.pending;if(!p)return;
+    this.pending=null;clearTimeout(p.timer);this.hide();p.resolve(approved===true);
+  }
+  cancel(){this.finish(false);}
 }
