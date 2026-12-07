@@ -1,9 +1,13 @@
 """Local custody of Core-authorized immutable derived masters.
 Never register a mix as an original. Both preview and export use registry().
 """
-from client import check,uuid4_value,sha_value
+import os
+from client import check,uuid4_value,sha_value,validated_ref
 from local import Registry,derived_binding,regular,hash_stream
-from lifecycle import State,private,read,write,child
+from lifecycle import (State,private,read,write,child,SHORT_LAYOUT,short_workspace_record,
+                       resolve_short_workspace,admit_short_workspace)
+from montara_core.domain.companion import envelope_digest
+from integrated_client import validate_mix_envelope
 from mix_pcm import verify_bound_master,verify_master
 from integrated_client import binding,LIMIT
 
@@ -30,8 +34,39 @@ class IntegratedState(State):
     def mix_root(self,attempt):
         check(uuid4_value(attempt),"MIX attempt identity")
         return private(self.mixes.path/attempt)
+    def mix_record(self,root):
+        record=read(root,"attempt.json")
+        ref=validated_ref(record["ref"]);env=record["envelope"]
+        scope={**self.scope,"job":ref["job_id"],"task":ref["task_id"],"attempt":ref["id"],
+               "generation":ref["generation"],"operation":"mix"}
+        check(root.path==self.mixes.path/ref["id"] and set(record)=={"ref","request_id","envelope","envelope_sha256"}
+              and record["envelope_sha256"]==envelope_digest(env),"MIX journal identity")
+        validate_mix_envelope(env,scope,record["request_id"])
+        return record
+    def mix_workspace(self,root):
+        """Read only the journal-selected layout; never guess from directory existence."""
+        record=self.mix_record(root)
+        intent=root.path/"layout.json";stored=root.path/"workspace.json"
+        if not os.path.lexists(intent):
+            check(not os.path.lexists(stored),"MIX layout intent absent")
+            # Historical legacy MIX placed everything under the logical journal.
+            # The exact started/verified worker identity is checked by consumers.
+            return root
+        check(read(root,"layout.json")=={"layout":SHORT_LAYOUT},"MIX layout intent changed")
+        row=read(root,"workspace.json")
+        return private(resolve_short_workspace(self,record,row))
+    def create_mix_workspace(self,root,parent,record):
+        """Reserve and journal first, exclusive mkdir, identity before any bytes."""
+        from local import mkdir_at,sync_dir
+        write(root,"layout.json",{"layout":SHORT_LAYOUT})
+        with parent.open() as fd:
+            mkdir_at(fd,record["ref"]["id"]);sync_dir(fd)
+        scratch=private(parent.path/record["ref"]["id"])
+        check(scratch.identity[0]==parent.identity[0],"MIX workspace volume")
+        write(root,"workspace.json",short_workspace_record(record,scratch.identity))
+        return self.mix_workspace(root)
     def _verify_master(self,root,record,manifest):
-        worker=private(root.path/"worker")
+        worker=private(self.mix_workspace(root).path/"worker")
         check(list(worker.identity)==record["worker_identity"],"MIX worker root changed")
         with worker.open() as fd,regular(fd,"master.wav") as inp:
             check(hash_stream(inp,limit=LIMIT)==

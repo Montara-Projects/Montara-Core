@@ -194,6 +194,39 @@ def layout_parent(state,layout,*,create=False):
     return parent
 
 
+def short_workspace_record(record,identity):
+    """Same portable identity binding for every short workspace operation."""
+    return {"layout":SHORT_LAYOUT,"identity":list(identity),"ref":record["ref"],
+            "scope":record["envelope"]["scope"],"request_id":record["request_id"],
+            "envelope_sha256":record["envelope_sha256"]}
+
+
+def resolve_short_workspace(state,record,row,*,allow_cleaned=False):
+    require(isinstance(row,dict) and isinstance(row.get("identity"),list)
+            and len(row["identity"])==2 and all(type(x) is int for x in row["identity"])
+            and row["identity"][0]==state.install.identity[0]
+            and row==short_workspace_record(record,row["identity"]),"workspace journal mismatch")
+    require(read(state.install,LAYOUT_FENCE)=={"layout":SHORT_LAYOUT},"layout fence missing")
+    path=layout_parent(state,SHORT_LAYOUT).path/record["ref"]["id"]
+    try:
+        root=private(path)
+    except FileNotFoundError:
+        require(allow_cleaned,"attempt workspace missing")
+        return path
+    require(list(root.identity)==row["identity"],"attempt workspace changed")
+    return root.path
+
+
+def admit_short_workspace(state,record):
+    """Under the installation lock, no aliases or reuse across operations."""
+    ref=record["ref"]["id"]
+    require(state.workspace_layout==SHORT_LAYOUT and uuid4_value(ref),"short workspace required")
+    write(state.install,LAYOUT_FENCE,{"layout":SHORT_LAYOUT})
+    parent=layout_parent(state,SHORT_LAYOUT,create=True)
+    require(not os.path.lexists(parent.path/ref),"attempt workspace already exists")
+    return parent
+
+
 def staged_record(state,ref):
     """The journal, not directory discovery, is the sole layout authority."""
     record=exact_record(state,ref)
@@ -210,10 +243,7 @@ def staged_record(state,ref):
         layout=LEGACY_LAYOUT
     else:
         layout=SHORT_LAYOUT
-        require(phase=={"attempt":ref,"layout":SHORT_LAYOUT} and row=={
-            "layout":SHORT_LAYOUT,"identity":row["identity"],"ref":record["ref"],
-            "scope":record["envelope"]["scope"],"request_id":record["request_id"],
-            "envelope_sha256":record["envelope_sha256"]},"workspace journal mismatch")
+        require(phase=={"attempt":ref,"layout":SHORT_LAYOUT} and row==short_workspace_record(record,row["identity"]),"workspace journal mismatch")
         require(read(state.install,LAYOUT_FENCE)=={"layout":SHORT_LAYOUT},"layout fence missing")
     return row,layout_parent(state,layout)
 
@@ -254,13 +284,7 @@ def preflight_workspace(state,record,registry,publication,location_id):
             auxiliary(publication.root.path/filename)
         for binding in registry.bindings.values():
             auxiliary(binding.root.path/binding.filename)
-    if layout==SHORT_LAYOUT:
-        # Fence is durable before first short allocation. A managed older slot
-        # must refuse this state; old binaries invoked directly cannot know it.
-        write(state.install,LAYOUT_FENCE,{"layout":SHORT_LAYOUT})
-    parent=layout_parent(state,layout,create=True)
-    if layout==SHORT_LAYOUT:
-        require(not os.path.lexists(workspace),"attempt workspace already exists")
+    parent=admit_short_workspace(state,record) if layout==SHORT_LAYOUT else layout_parent(state,layout,create=True)
     return parent,workspace
 
 
@@ -719,8 +743,7 @@ def execute_new(client,state,record,execute):
                         "unexpected staged workspace")
                 row={"identity":list(created_root.identity)}
                 if state.workspace_layout==SHORT_LAYOUT:
-                    row.update(layout=SHORT_LAYOUT,ref=record["ref"],scope=env["scope"],
-                               request_id=record["request_id"],envelope_sha256=record["envelope_sha256"])
+                    row=short_workspace_record(record,created_root.identity)
                 write(state.attempts,ref+".staged",row)
             spec,_=registry.stage(context,env["sources"],env["snapshot"],env["snapshot_sha256"],
                                   env["scope"],parent.path,on_created=created)

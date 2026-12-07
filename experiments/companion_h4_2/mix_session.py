@@ -16,7 +16,7 @@ from client import check,uuid4_value,sha_value,validated_ref
 from integrated_client import MIX_CAP,LIMIT,validate_mix_envelope,binding
 from local import regular,exclusive,hash_stream,mkdir_at,sync_dir
 from lifecycle import (private,read,write,installation_lock,reserve,release,Lease,Watch,
-                       same_running,FREE_FLOOR)
+                       same_running,FREE_FLOOR,admit_short_workspace,SHORT_LAYOUT)
 from mix_pcm import verify_master,verify_bound_master,verify_checkout,MIXER_PIN,WRAPPER_PIN
 from montara_core.domain.companion import envelope_digest
 from montara_core.domain.execution import canonical_json
@@ -58,24 +58,81 @@ def private_child(root,label):
         mkdir_at(fd,label);sync_dir(fd)
     return private(root.path/label)
 
-def resource_guard(root,budget):
+# Exact bounded profile inventory (Eugenia #90 7480451215).
+# This is a conservative admission policy, not a universal OS path limit.
+# All paths include their actual directory and temporary-file suffixes.
+_MIX_PROJECT="worker/ZuckerMixer/tracks-"+ "a"*20
+_MIX_STATE=_MIX_PROJECT+"/.zuckermixer"
+_MIX_PATHS=(
+    _MIX_PROJECT+"/.migrating-"+"a"*32,
+    _MIX_PROJECT+"/project.json",_MIX_PROJECT+"/renders",
+    _MIX_STATE+"/.song_analysis_1_"+"a"*64+".npz.tmp.npz",
+    _MIX_STATE+"/cache/stem-envelopes/"+"a"*64+".npy",
+    _MIX_STATE+"/whisper_second_pass_candidate.json.tmp",
+    _MIX_STATE+"/cache/.jam_detection_envelopes_"+"a"*16+".npz.tmp.npz",
+    "worker/mix/cache/stem-envelopes/"+"a"*64+".npy",
+    "worker/state/audio_cache/"+"a"*24+"/.track-0.wav.tmp",
+    "worker/state/runtime/default","worker/state/job_status","worker/state/render_diagnostics",
+    "worker/state/.jam_detection_envelopes_"+"a"*16+".npz.tmp.npz",
+    "worker/donor/mixer_adapter/single_song.py","worker/donor/mixer_adapter/extract.py",
+    "worker/donor/track_types.py","worker/tracks/track-0.wav","worker/tracks/track-1.wav",
+    "worker/master.wav","worker/master-manifest.json","worker/delivery.mp3",
+    "worker/mix/pcm-artifacts/song_01_premaster.wav","worker/mix/pcm-artifacts/song_01_master.wav",
+    "tmp/jam_song_01_"+"a"*16+"/song_01_premaster.wav",
+    "tmp/zucker_safe_master_"+"a"*16+".wav","tmp/tmp"+"a"*16+".npy",
+    "tmp/ZuckerMixerPreviewCache/"+"a"*20,"tmp/ZuckerMixerCutAudioCache/"+"a"*64,
+    "home/Local","home/Roaming","home/.config","home/.cache",
+    "worker-config.json","worker.log","state-"+"a"*32+".partial",
+    "inputs/00000000-0000-4000-8000-000000000000.wav",
+)
+_JOURNAL_PATHS=("attempt.json","layout.json","workspace.json","started.json","stopped.json",
+                "verified.json","receipt.json","state-"+"a"*32+".partial")
+
+
+def check_mix_paths(workspace,journal,*,guard=None):
+    """The same PR45 UTF-16 budget covers both logical and processing roots."""
+    from montara_core.adapters.zucker_engine import check_windows_path_budget
+    guard=check_windows_path_budget if guard is None else guard
+    # The pinned project_storage.project_directory has special branches for
+    # ancestors raw/zzsesions. Deny those before any donor code can escape.
+    check(not any(p.casefold() in {"raw","zzsesions"} for p in workspace.parts),
+          "MIX source project path escapes workspace")
+    for root,rows in ((workspace,_MIX_PATHS),(journal,_JOURNAL_PATHS)):
+        guard(root)
+        for relative in rows:guard(root/relative)
+
+
+def check_mix_admission_paths(install,scope_root,attempt):
+    from montara_core.adapters.zucker_engine import check_windows_path_budget
+    check_mix_paths(install/"w"/attempt,scope_root/"mix-attempts"/attempt)
+    for folder in (scope_root/"reservations",scope_root/"derived-masters",scope_root/"attempts"):
+        for filename in (attempt+".released",attempt+".json","state-"+"a"*32+".partial"):
+            check_windows_path_budget(folder/filename)
+    check_windows_path_budget(install/("state-"+"a"*32+".partial"))
+
+
+def resource_guard(root,budget,workspace=None):
     try:
+        from montara_core.adapters.zucker_engine import check_windows_path_budget
         if shutil.disk_usage(root.path).free<FREE_FLOOR:return False
-        with root.open():pass
+        roots=(root,) if workspace is None or workspace.path==root.path else (root,workspace)
         total=0;entries=0
-        for parent,dirs,files in os.walk(root.path,followlinks=False):
-            for name in dirs+files:
-                try:info=(Path(parent)/name).lstat()
-                except FileNotFoundError:continue # worker's atomic temporary rename
-                entries+=1
-                if entries>8192 or stat.S_ISLNK(info.st_mode) or getattr(info,"st_file_attributes",0)&0x400:return False
-                if stat.S_ISREG(info.st_mode):total+=info.st_size
-                elif not stat.S_ISDIR(info.st_mode):return False
-                if total>budget-FREE_FLOOR:return False
+        for tree in roots:
+            with tree.open():pass
+            check(tree.identity[0]==root.identity[0],"MIX resource volume")
+            for parent,dirs,files in os.walk(tree.path,followlinks=False):
+                for name in dirs+files:
+                    path=Path(parent)/name
+                    check_windows_path_budget(path)
+                    try:info=path.lstat()
+                    except FileNotFoundError:continue # worker's atomic temporary rename
+                    entries+=1
+                    if entries>8192 or stat.S_ISLNK(info.st_mode) or getattr(info,"st_file_attributes",0)&0x400:return False
+                    if stat.S_ISREG(info.st_mode):total+=info.st_size
+                    elif not stat.S_ISDIR(info.st_mode):return False
+                    if total>budget-FREE_FLOOR:return False
         return True
     except FileNotFoundError:
-        # A concurrent worker rename may transiently remove an entry; do not
-        # infer authority from an incomplete scan.
         return False
 
 class MixFailedDrained(RuntimeError):
@@ -117,6 +174,8 @@ class MixWorker:
     def execute(self,root,worker,paths,record,*,stop_requested):
         check(self.admit()==MIX_CAP and not stop_requested(),"MIX admission or authority")
         env=record["envelope"]
+        # Recheck the effective processing paths just before native launch.
+        check_mix_paths(root.path,root.path)
         home=private_child(root,"home");temp=private_child(root,"tmp")
         config={"plan":env["snapshot"],"plan_sha256":env["snapshot_sha256"],
                 "sources":{k:str(v) for k,v in paths.items()},"root":str(worker.path),
@@ -199,20 +258,29 @@ class MixSession:
             # Reserve once before any DSP or private copy. Same global folder
             # blocks simultaneous export and previous uncertain MIX.
             check(not os.path.lexists(self.state.mixes.path/ref["id"]),"MIX attempt already recorded")
+            # Full profile guard before lease, reservation, journal or copy.
+            check(self.state.workspace_layout==SHORT_LAYOUT,"MIX short layout required")
+            check_mix_admission_paths(self.state.install.path,self.state.root.path,ref["id"])
+            parent=admit_short_workspace(self.state,rec)
             lease=Lease(self.client,rec);check(lease.refresh(),"MIX execution unauthorized")
             budget=sum(s["size_bytes"] for s in env["sources"])+1024**3+FREE_FLOOR
             reserve(self.state,rec,budget)
             root=private_child(self.state.mixes,ref["id"])
             write(root,"attempt.json",rec)
-            worker=private_child(root,"worker")
+            scratch=self.state.create_mix_workspace(root,parent,rec)
+            worker=private_child(scratch,"worker")
             location=str(uuid4())
+            def resources():
+                resolved=self.state.mix_workspace(root)
+                return resolved.identity==scratch.identity and resource_guard(root,budget,resolved)
             try:
-                with Watch(lease,check_resources=lambda:resource_guard(root,budget)) as watch:
-                    paths=self._stage(root,rec,watch)
-                    check(not watch.should_stop() and resource_guard(root,budget),"MIX resources or authority")
+                with Watch(lease,check_resources=resources) as watch:
+                    paths=self._stage(scratch,rec,watch)
+                    check(not watch.should_stop() and resources(),"MIX resources or authority")
+                    check_mix_paths(scratch.path,root.path)
                     write(root,"started.json",{"ref":ref,"location_id":location,"worker_identity":list(worker.identity)})
-                    manifest=self.worker.execute(root,worker,paths,rec,stop_requested=lambda:watch.should_stop() or self.cutoff())
-                    check(resource_guard(root,budget),"MIX workspace exceeded bounds")
+                    manifest=self.worker.execute(scratch,worker,paths,rec,stop_requested=lambda:watch.should_stop() or self.cutoff())
+                    check(resources(),"MIX workspace exceeded bounds")
                     write(root,"verified.json",{"manifest":manifest,"location_id":location,"worker_identity":list(worker.identity)})
             except (NativeStopped,NativeTimeoutDrained,MixFailedDrained):
                 write(root,"stopped.json",{"reason":"supervisor-drained"})
@@ -247,7 +315,8 @@ class MixSession:
         """Explicit same-attempt recovery, no execution under any circumstance."""
         check(consent is True and self.preview_closed() is True,"MIX recovery consent")
         with installation_lock(self.state.install):
-            root=self.state.mix_root(attempt);rec=read(root,"attempt.json")
+            root=self.state.mix_root(attempt);rec=self.state.mix_record(root)
+            self.state.mix_workspace(root)
             check(rec==record_for(self.state,{"ref":rec["ref"],"request_id":rec["request_id"],
                  "envelope":rec["envelope"],"state":"running"}) and rec["ref"]["id"]==attempt,"MIX journal changed")
             self.client.hello()

@@ -19,7 +19,7 @@ from lifecycle import private,installation_lock
 from local import regular,hash_stream,mkdir_at,sync_dir,locator
 from composition import (accepted_bridge,FrameAdapter,IntegratedCeremony,
                          loopback_server,file_sha,git_blob)
-from mix_session import MixWorker
+from mix_session import MixWorker,check_mix_admission_paths
 from montara_core.adapters.native_engine_process import plain_path
 from montara_core.adapters.zucker_engine import check_windows_path_budget,check_workspace_path_budget
 
@@ -158,12 +158,9 @@ class NativePhysical:
         self.fresh()
         window_anchors(self.trust,config["anchors"],self.close_at)
         check_workspace_path_budget(self.state/"w"/"00000000-0000-4000-8000-000000000000")
-        # Concrete known MIX descendants; do not assume LongPathsEnabled.
-        worker=self.state/("0"*64)/"mix-attempts"/"00000000-0000-4000-8000-000000000000"/"worker"
-        for relative in ("mix/pcm-artifacts/song_01_master.wav","master-manifest.json",
-                         "donor/mixer_adapter/single_song.py","tracks/track-0.wav",
-                         "state","home/Local"):
-            check_windows_path_budget(worker/relative)
+        # Same complete MIX admission policy used before assignment.
+        check_mix_admission_paths(self.state,self.state/("0"*64),
+                                  "00000000-0000-4000-8000-000000000000")
     def fresh(self):
         check(not os.path.lexists(self.folder) and not os.path.lexists(self.export),"previous attempt preserved")
     def probe(self,body):
