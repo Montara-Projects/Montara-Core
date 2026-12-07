@@ -4,6 +4,7 @@ import importlib.util
 import os
 from pathlib import Path, PureWindowsPath
 import sys
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -198,8 +199,10 @@ class Test(unittest.TestCase):
         # Actual pinned storage helper and real JobObject; no import of Mixer DSP.
         root,scratch=self.create();worker=mkdir(scratch.path/"worker")
         tracks=mkdir(worker/"tracks");home=mkdir(scratch.path/"home");tmp=mkdir(scratch.path/"tmp")
-        donor=REPO/"qa-donor/project_storage.py"
-        raw=donor.read_bytes()
+        # Windows checkout may apply CRLF conversion. Read the actual blob
+        # and execute those exact bytes from a private test-only file.
+        raw=subprocess.check_output(["git","-C",str(REPO/"qa-donor"),"cat-file","blob",MIXER_PIN+":project_storage.py"])
+        donor=scratch.path/"project_storage.py";donor.write_bytes(raw);own(donor)
         self.assertEqual(hashlib.sha1(b"blob "+str(len(raw)).encode()+b"\0"+raw).hexdigest(),
                          "97022b537b4e72087e0ad84109dfa2258b8b1fb3")
         # Actual mkdir/rename from the donor, plus exact longest known NPZ name.
