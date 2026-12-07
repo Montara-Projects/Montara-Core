@@ -57,7 +57,11 @@ class NativeDelta(unittest.TestCase):
         with self.assertRaises(ChannelError):checked_sources(bad)
         print("H43_NATIVE_SELECTION=PASS; PROFILE_DENIALS=PASS")
     def test_local_asset_and_frame_admission_wiring(self):
-        assets,hash_value=local_assets(H41,H42,self.config["origin"],native_platform="win32",
+        from local_page import build_local_bundle
+        folder=self.root/"built-page";native_fs.make_private(folder)
+        (folder/"local-bundle.js").write_bytes(build_local_bundle(H42))
+        (folder/"local-page.html").write_bytes((H42/"local-page.html").read_bytes())
+        assets,hash_value=local_assets(H41,folder,self.config["origin"],native_platform="win32",
                                        source_labels=tuple(Path(r["path"]).name for r in self.rows))
         html=assets["/"][0]
         self.assertIn(b"Companion Windows",html);self.assertIn(b"<li>0.mp4</li>",html)

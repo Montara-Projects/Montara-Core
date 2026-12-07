@@ -99,7 +99,12 @@ class Test(unittest.TestCase):
         self.tmp=tempfile.TemporaryDirectory(prefix="w9-",dir=os.environ.get("RUNNER_TEMP"))
         self.addCleanup(self.tmp.cleanup)
         self.root=mkdir(Path(self.tmp.name).resolve()/"p")
-        self.install=mkdir(self.root/"s")
+        if os.name=="nt":
+            units=len(str(self.root).encode("utf-16-le"))//2
+            self.assertLess(units,46,"runner root must allow exact 47-unit state fixture")
+            self.install=mkdir(self.root/("s"*(46-units)))
+            self.assertEqual(len(str(self.install).encode("utf-16-le"))//2,47)
+        else:self.install=mkdir(self.root/"s")
         self.scope={"owner":uid(),"project":uid(),"device":uid(),"origin":"https://montara.test","environment":"h43-physical"}
         self.state=IntegratedState(self.install,self.scope,workspace_layout=SHORT_LAYOUT,frame_enabled=True)
         self.rows=[]
@@ -160,6 +165,20 @@ class Test(unittest.TestCase):
         root,scratch=self.create()
         self.assertEqual(self.state.mix_workspace(root).path,scratch.path)
         self.assertTrue(resource_guard(root,FREE_FLOOR+1024**2,scratch))
+        # Same-volume identity replacement and reparse/link must fail closed.
+        row=read(root,"workspace.json")
+        (root.path/"workspace.json").unlink()
+        write(root,"workspace.json",{**row,"identity":[row["identity"][0],row["identity"][1]+1]})
+        with self.assertRaises(RuntimeError):self.state.mix_workspace(root)
+        (root.path/"workspace.json").unlink();write(root,"workspace.json",row)
+        other=mkdir(self.root/"outside")
+        link=scratch.path/"foreign"
+        if os.name=="nt":
+            subprocess.run(["cmd.exe","/c","mklink","/J",str(link),str(other)],check=True,capture_output=True)
+        else:link.symlink_to(other,target_is_directory=True)
+        self.assertFalse(resource_guard(root,FREE_FLOOR+1024**2,scratch))
+        if os.name=="nt":link.rmdir()
+        else:link.unlink()
         with installation_lock(self.state.install):
             with self.assertRaises(RuntimeError):admit_short_workspace(self.state,self.record)
         # Synthetic fixture mutation to test missing journal: never select a legacy path.
@@ -183,6 +202,7 @@ class Test(unittest.TestCase):
         self.assertEqual(scratch.path,self.install/"w"/self.ref["id"])
         self.assertFalse((root.path/"worker").exists())
         self.assertTrue((root.path/"verified.json").is_file())
+        self.assertEqual(read(root,"failure.json"),{"phase":"RECEIPT","code":"ResponseLost","supervisor_drained":False})
         self.assertFalse((self.state.reservations.path/(self.ref["id"]+".released")).exists())
         with self.assertRaises((RuntimeError,OSError)):s.assign({**self.choice,"ref":self.ref,"request_id":self.request})
         result=s.recover(self.ref["id"],consent=True)
@@ -217,6 +237,8 @@ class Test(unittest.TestCase):
                        cwd=worker,env=native_env(home,tmp),log=out,timeout=30,stop_requested=lambda:False)
         self.assertEqual(rc,0)
         self.assertIn(b"WORK009_NATIVE_MKDIR_NPZ=PASS",log.read_bytes())
-        self.assertEqual(len(list(worker.glob("ZuckerMixer/tracks-*/.zuckermixer/.song_analysis_*.npz.tmp.npz"))),1)
+        paths=list(worker.glob("ZuckerMixer/tracks-*/.zuckermixer/.song_analysis_*.npz.tmp.npz"))
+        self.assertEqual(len(paths),1)
+        self.assertEqual(len(str(paths[0]).encode("utf-16-le"))//2,240)
         print("WORK009_REAL_JOB_OBJECT=PASS DONOR_MKDIR=PASS NPZ=PASS NO_DSP")
 if __name__=="__main__":unittest.main(verbosity=2)
