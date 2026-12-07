@@ -27,10 +27,17 @@ class FrameOwnerBridge{
     const m=event.data;
     if(event.source!==this.popup||event.origin!==this.origin||!this.fields(m,["v","channel","type","body"])||
       m.v!==1||m.channel!==this.channel)return false;
-    if(!["preview-request","preview-stop","prepare-export","assignment","prepare-mix","mix-assignment","restore-mix","stop"].includes(m.type))return false;
+    if(!["preview-request","preview-stop","prepare-export","assignment","prepare-mix","mix-assignment","restore-mix","work-record","stop"].includes(m.type))return false;
     const b=m.body;
     try{
       if(m.type==="stop"){await this.stop();return true;}
+      if(m.type==="work-record"&&["mix-ready","ready"].includes(this.phase)){
+        const before=this.phase,serial=this.serial;
+        const r=await this.rpc("work-record",b);
+        if(this.phase!==before||serial!==this.serial)return true;
+        if(r.type!=="work-recorded")throw Error("WORK_RECORD");
+        this.send("work-recorded",r.body);return true;
+      }
       if(m.type==="restore-mix"&&this.phase==="media"){
         if(!this.fields(b,["scope","mix_revision_id","mix_plan_sha256","binding"])||!this.equalScope(b.scope))throw Error("MIX_REQUEST");
         this.phase="mix-restoring";

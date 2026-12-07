@@ -16,6 +16,7 @@ let session=null, project=null, invitation=null, scope=null, ref=null, requestId
 let projectCandidates=[],media=null,saved=null,draft=[],dirty=false,loaded=false,outputDuration=0;
 let frameParent=null,mixParent=null;
 let pendingExport=null, exportUntil=0, previewIdentity=null;
+let localRecordWait=null;
 let originals=null,mixRevision=null,masterBinding=null,pendingMix=null,mixUntil=0,closedPreview=null;
 let controls=[];
 const EXPORT_BUDGET=60000;
@@ -100,6 +101,7 @@ function waitFor(next,ms,code=null){
 }
 function halt(notify=true,code=null){
     if(fault)return;
+    if(localRecordWait){const p=localRecordWait;localRecordWait=null;clearTimeout(p.timer);p.reject(new Error("LOCAL_RECORD_STOP"));}
     const diagnostic=code||inviteStep||"UNEXPECTED";
     const safe=OWNER_CODES.has(diagnostic)||[...LOCAL_PHASES].some(p=>[...LOCAL_CODES].some(c=>diagnostic==="LOCAL_"+p.toUpperCase()+"_"+c));
     fault=true;clearTimer();phase="stop";probeChallenge=null;probeUntil=0;inviteStep=null;
@@ -361,12 +363,14 @@ async function receiveMedia(body){
     clearTimer();originals=rows;
     if(linkMode==="existing"&&body.recovery!==null){
         const x=body.recovery;
-        need(fields(x,["ref","request_id","state","journal"])&&fields(x.ref,REF)&&uuid(x.ref.id)&&uuid(x.ref.job_id)&&uuid(x.ref.task_id)&&positive(x.ref.generation)&&
+        need(fields(x,["ref","request_id","state","journal"])&&(x.ref===null&&x.state==="unknown"||
+             fields(x.ref,REF)&&uuid(x.ref.id)&&uuid(x.ref.job_id)&&uuid(x.ref.task_id)&&positive(x.ref.generation))&&
              typeof x.request_id==="string"&&x.request_id.startsWith("h42-")&&uuid(x.request_id.slice(4))&&typeof x.journal==="boolean"&&
-             ["running","succeeded","failed","cancelled","interrupted","superseded"].includes(x.state));
-        ref=x.ref;requestId=x.request_id;jobId=ref.job_id;workAuthorized=true;
-        halt(false);text("recovery","Core comunica "+x.state+" para el intento "+ref.id+" · trabajo "+ref.job_id+". "+
-            (x.journal?"Diario local exacto presente.":"No hay diario local de ejecución.")+" Conservar y conciliar; no repetir.");
+             ["unknown","running","succeeded","failed","cancelled","interrupted","superseded"].includes(x.state));
+        ref=x.ref;requestId=x.request_id;jobId=ref?.job_id??null;workAuthorized=true;
+        halt(false);text("recovery",ref?"Core comunica "+x.state+" para el intento "+ref.id+" · trabajo "+ref.job_id+". "+
+            (x.journal?"Diario local exacto presente.":"No hay diario local de ejecución.")+" Conservar y conciliar; no repetir.":
+            "Solicitud local pendiente sin referencia completa. El operador de Core debe conciliar la clave exacta "+requestId+". No repetir.");
         return;
     }
     mixParent=await latestMix();phase="mix-choice";
@@ -434,17 +438,30 @@ async function mixMutation(path,body){
     await checkSession();mixFresh();const value=await raw(path,body);
     mixFresh();await checkSession();mixFresh();return value;
 }
+function recordWork(operation,revision,digest,step,value){
+    guard();need(!localRecordWait&&uuid(revision)&&hex(digest)&&typeof requestId==="string");
+    const body={scope,operation,revision,digest,request_id:requestId,step,...(step==="intent"?{}:{value})};
+    return new Promise((resolve,reject)=>{
+        const timer=setTimeout(()=>{localRecordWait=null;reject(new Error("LOCAL_RECORD_TIMEOUT"));},10000);
+        localRecordWait={body,resolve,reject,timer};
+        try{send("work-record",body);}catch(e){clearTimeout(timer);localRecordWait=null;reject(e);}
+    });
+}
 async function mixReady(body){
     need(phase==="mix-preparing"&&sameMix(body,pendingMix));mixFresh();
     const exact=await getMix(mixRevision.id);mixFresh();need(canonical(exact)===canonical(mixRevision)&&exact.binding===null);
     phase="mix-assigning";render();requestId="h42-"+crypto.randomUUID();
+    // Persist the request before the first potentially committed mutation.
     workAuthorized=true;terminalReported=false;
+    await recordWork("mix",mixRevision.id,mixRevision.mix_plan_sha256,"intent");
     const job=await mixMutation("/api/companion/create-mix-job",{project_id:project.id,key:requestId,mix_revision_id:mixRevision.id,consent:true});
     need(fields(job,["id","project_id","state","generation","result","attempt_id","task_id"])&&
       uuid(job.id)&&job.project_id===project.id&&job.state==="queued"&&job.generation===0&&job.result===null&&job.attempt_id===null&&uuid(job.task_id));
     jobId=job.id;
+    await recordWork("mix",mixRevision.id,mixRevision.mix_plan_sha256,"job",jobId);
     ref=await mixMutation("/api/companion/claim",{job_id:job.id,consent:true});
     need(fields(ref,REF)&&ref.job_id===job.id&&ref.task_id===job.task_id&&uuid(ref.id)&&ref.generation===1);
+    await recordWork("mix",mixRevision.id,mixRevision.mix_plan_sha256,"ref",ref);
     const assigned=await mixMutation("/api/companion/assign",{device_id:scope.device,ref,request_id:requestId,consent:true});
     need(fields(assigned,["assigned"])&&assigned.assigned===true);mixFresh();
     const choice=pendingMix;pendingMix=null;mixUntil=0;
@@ -576,14 +593,17 @@ async function exportReady(body){
     const recipe=r.recipe,digest=r.snapshot_sha256;
     phase="assigning";render();requestId="h42-"+crypto.randomUUID();
     await checkSession();exportFresh();workAuthorized=true;outputDuration=shotDuration(recipe.shots);
+    await recordWork("export",recipe.id,digest,"intent");
     const job=await exportMutation("/api/companion/create-job",{project_id:project.id,key:requestId,recipe_id:recipe.id,consent:true});
     need(fields(job,["id","project_id","state","generation","result","attempt_id","task_id"])&&
         uuid(job.id)&&job.project_id===project.id&&job.state==="queued"&&job.generation===0&&job.result===null&&
         job.attempt_id===null&&uuid(job.task_id));
     jobId=job.id;
+    await recordWork("export",recipe.id,digest,"job",jobId);
     const candidate=await exportMutation("/api/companion/claim",{job_id:job.id,consent:true});
     need(fields(candidate,REF)&&candidate.job_id===job.id&&candidate.task_id===job.task_id&&uuid(candidate.id)&&candidate.generation===1);
     ref=candidate;
+    await recordWork("export",recipe.id,digest,"ref",ref);
     const assigned=await exportMutation("/api/companion/assign",{device_id:scope.device,ref,request_id:requestId,consent:true});
     need(fields(assigned,["assigned"])&&assigned.assigned===true);exportFresh();
     pendingExport=null;exportUntil=0;
@@ -647,6 +667,11 @@ window.addEventListener("message",event=>{
             text("preview-status","Previa local: "+b.state+" · canción f"+b.frame+(at?" · plano "+(at.index+1):"")+". Estado comunicado, no oráculo audiovisual.");
         }
         return;
+    }
+    if(m.type==="work-recorded"){
+        const p=localRecordWait;
+        if(!p||canonical(m.body)!==canonical(p.body)){halt();return;}
+        clearTimeout(p.timer);localRecordWait=null;p.resolve();return;
     }
     if(busy){halt();return;}
     const handlers={"probe-ok":inviteAfterProbe,csr:approve,active:activated,media:receiveMedia,"mix-ready":mixReady,"mix-restored":mixRestored,"mix-result":mixResult,"preview-ready":previewReady,"preview-stopped":previewStopped,"export-ready":exportReady,result:finished};
