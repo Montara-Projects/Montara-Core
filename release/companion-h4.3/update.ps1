@@ -74,17 +74,14 @@ try{
         Write-Output 'H43_UPDATE_BLOCK=PASS; ACTIVATION=NO; AV=0'
     }else{
         Digest $ManifestSha256;Digest $SealSha256
-        RunPython $py ($common+@('--mode','verify','--manifest-sha256',$ManifestSha256,'--seal-sha256',$SealSha256))
         if($Mode -eq 'Session'){
             Need ($Approval -ceq 'FER_APPROVED_H43_PHYSICAL_SESSION') 'session authorization'
             Digest $ConfigSha256;Plain $Config
             Need ((Hash $Config) -ceq $ConfigSha256) 'session config digest'
-            $slot=Join-Path $Root ('slots/'+$ManifestSha256)
-            $next=Join-Path $slot 'venv/Scripts/python.exe'
-            $launch=Join-Path $slot 'app/h43/launch.py'
-            Plain $next;Plain $launch
-            RunPython $next @('-I','-B',$launch,'--manifest-sha256',$ManifestSha256,'--seal-sha256',$SealSha256,
-                              '--config',$Config,'--config-sha256',$ConfigSha256,'--approval',$Approval)
+            RunPython $py ($common+@('--mode','session','--manifest-sha256',$ManifestSha256,'--seal-sha256',$SealSha256,
+                                  '--config',$Config,'--config-sha256',$ConfigSha256,'--approval',$Approval))
+        }else{
+            RunPython $py ($common+@('--mode','verify','--manifest-sha256',$ManifestSha256,'--seal-sha256',$SealSha256))
         }
     }
 }catch{

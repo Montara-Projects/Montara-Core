@@ -190,6 +190,58 @@ def verify_installed_candidate(root,expected):
     need(SHORT_LAYOUT==pkg.LAYOUT and callable(check_workspace_path_budget) and issubclass(EngineFailedDrained,Exception),"layout capability")
     return record,slot,launch,source,renderer,engine,pkg,args
 
+def managed_layout_admission(state,manifest,native):
+    """Managed selectors only: no promise about direct historic binaries.
+    Caller holds the EXISTING installation lock. Never mutate the fence."""
+    native.verify_private(state)
+    def checked_json(path):
+        native.verify_private(pkg.plain(path))
+        def unique(pairs):
+            obj={}
+            for key,val in pairs:
+                need(key not in obj,"duplicate layout journal");obj[key]=val
+            return obj
+        need(path.is_file() and path.stat().st_size<=1024**2,"layout journal bounds")
+        return json.loads(path.read_bytes(),object_pairs_hook=unique)
+    short=False
+    for assoc in state.iterdir():
+        if not hexid(assoc.name):continue
+        native.verify_private(pkg.plain(assoc))
+        intents=assoc/"owner-intents"
+        if os.path.lexists(intents):
+            native.verify_private(pkg.plain(intents))
+            if any(intents.iterdir()):short=True
+        mixes=assoc/"mix-attempts"
+        if not os.path.lexists(mixes):continue
+        native.verify_private(pkg.plain(mixes))
+        for attempt in mixes.iterdir():
+            native.verify_private(pkg.plain(attempt))
+            need(attempt.is_dir(),"MIX journal type")
+            record=checked_json(attempt/"attempt.json")
+            if "layout" in record:
+                need(record["layout"]=="short-v1","unknown MIX layout")
+                short=True
+            else:
+                need(not os.path.lexists(attempt/"workspace.json"),"ambiguous MIX layout")
+    if short:
+        compatibility=manifest.get("compatibility",{})
+        need(type(manifest.get("format")) is int and manifest["format"]>=6 and
+             manifest.get("layout")=="short-v1" and compatibility.get("mix_workspace")=="short-v1" and
+             compatibility.get("owner_journal")=="intent-v1","managed downgrade forbidden by local journal")
+    return short
+
+def managed_slot(root,expected,seal_digest,native):
+    """Verify exact candidate metadata under the caller's lock, before spawn."""
+    need(hexid(expected) and hexid(seal_digest),"slot pins")
+    slot=root/"slots"/expected
+    for path in (slot,slot/"manifest.json",slot/"installed.json"):
+        native.verify_private(pkg.plain(path))
+    need(sha(slot/"manifest.json")==expected and sha(slot/"installed.json")==seal_digest,"managed slot identity")
+    manifest=read(slot/"manifest.json");seal=read(slot/"installed.json")
+    need(seal["manifest_sha256"]==expected and seal["format"]==manifest["format"],"managed seal identity")
+    managed_layout_admission(root/"state",manifest,native)
+    return manifest
+
 def admit(root,expected):
     return verify_installed_candidate(root,expected)
 

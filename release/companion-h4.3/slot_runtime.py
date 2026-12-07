@@ -77,10 +77,10 @@ def preflight(expected_manifest,*,seal_sha=None):
          m["baseline_seal_sha256"]==BASE_SEAL and m["runtime"]==target() and m["tools"]==tools(),
          "manifest profile")
     compatibility=m["compatibility"]
-    need(set(compatibility)=={"protocol","capabilities","mix_workspace","owner_assets","local_bundle_sha256"} and
+    need(set(compatibility)=={"protocol","capabilities","mix_workspace","owner_journal","owner_assets","local_bundle_sha256"} and
          compatibility["protocol"]==1 and
          compatibility["capabilities"]==["lifecycle.v1","mix.pcm.v1","export.stage-frame-v1"] and
-         compatibility["mix_workspace"]=="short-v1" and
+         compatibility["mix_workspace"]=="short-v1" and compatibility["owner_journal"]=="intent-v1" and
          set(compatibility["owner_assets"])=={"index.html","owner.js","frame-editor.js","mix-levels.js","montara.css"} and
          all(isinstance(v,str) and len(v)==64 and all(c in "0123456789abcdef" for c in v) for v in compatibility["owner_assets"].values()) and
          compatibility["local_bundle_sha256"]==m["files"]["app/companion_h4_2/local-bundle.js"]["sha256"],
