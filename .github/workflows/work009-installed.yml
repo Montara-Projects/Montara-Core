@@ -1,0 +1,37 @@
+name: WORK009 installed Companion focal
+on:
+  push:
+    branches: [compi-004/work009-installed]
+  pull_request:
+    branches: [main]
+    paths:
+      - 'experiments/companion_h3_3/lifecycle.py'
+      - 'experiments/companion_h4_2/**'
+      - 'experiments/owner_h4_3/**'
+      - 'release/companion-h4.3/**'
+      - '.github/workflows/work009-installed.yml'
+permissions:
+  contents: read
+jobs:
+  workspace:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - if: runner.os == 'Windows'
+        uses: actions/checkout@v4
+        with:
+          repository: amehcgracia-byte/ZuckerMixer
+          ref: f15ff91c1b80fc5f157099dcd9451d958d553ae6
+          path: qa-donor
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12.10'
+      - run: python -m pip install . 'PyJWT[crypto]==2.15.1'
+      - if: runner.os == 'Windows'
+        run: python -m pip install pywin32==311
+      - run: python -B experiments/companion_h4_2/test_work009_workspace.py
