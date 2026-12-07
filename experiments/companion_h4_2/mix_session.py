@@ -85,7 +85,7 @@ _MIX_PATHS=(
     "worker-config.json","worker.log","state-"+"a"*32+".partial",
     "inputs/00000000-0000-4000-8000-000000000000.wav",
 )
-_JOURNAL_PATHS=("attempt.json","layout.json","workspace.json","started.json","stopped.json",
+_JOURNAL_PATHS=("attempt.json","workspace.json","started.json","stopped.json",
                 "verified.json","receipt.json","state-"+"a"*32+".partial")
 
 
@@ -132,7 +132,9 @@ def resource_guard(root,budget,workspace=None):
                     elif not stat.S_ISDIR(info.st_mode):return False
                     if total>budget-FREE_FLOOR:return False
         return True
-    except FileNotFoundError:
+    except Exception:
+        # Resource/path/identity failures deny the heartbeat. Never interpret
+        # them as confirmed worker drainage.
         return False
 
 class MixFailedDrained(RuntimeError):
@@ -261,18 +263,25 @@ class MixSession:
             # Full profile guard before lease, reservation, journal or copy.
             check(self.state.workspace_layout==SHORT_LAYOUT,"MIX short layout required")
             check_mix_admission_paths(self.state.install.path,self.state.root.path,ref["id"])
+            from montara_core.adapters.zucker_engine import check_windows_path_budget
+            registry=self.state.registry(env["sources"])
+            for source in registry.bindings.values():
+                check_windows_path_budget(source.root.path/source.filename)
             parent=admit_short_workspace(self.state,rec)
             lease=Lease(self.client,rec);check(lease.refresh(),"MIX execution unauthorized")
             budget=sum(s["size_bytes"] for s in env["sources"])+1024**3+FREE_FLOOR
             reserve(self.state,rec,budget)
             root=private_child(self.state.mixes,ref["id"])
-            write(root,"attempt.json",rec)
+            write(root,"attempt.json",{**rec,"layout":SHORT_LAYOUT})
             scratch=self.state.create_mix_workspace(root,parent,rec)
             worker=private_child(scratch,"worker")
             location=str(uuid4())
             def resources():
-                resolved=self.state.mix_workspace(root)
-                return resolved.identity==scratch.identity and resource_guard(root,budget,resolved)
+                try:
+                    resolved=self.state.mix_workspace(root)
+                    return resolved.identity==scratch.identity and resource_guard(root,budget,resolved)
+                except Exception:
+                    return False
             try:
                 with Watch(lease,check_resources=resources) as watch:
                     paths=self._stage(scratch,rec,watch)

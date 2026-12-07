@@ -35,7 +35,11 @@ class IntegratedState(State):
         check(uuid4_value(attempt),"MIX attempt identity")
         return private(self.mixes.path/attempt)
     def mix_record(self,root):
-        record=read(root,"attempt.json")
+        raw=read(root,"attempt.json")
+        check(set(raw) in ({"ref","request_id","envelope","envelope_sha256"},
+                           {"ref","request_id","envelope","envelope_sha256","layout"})
+              and raw.get("layout",SHORT_LAYOUT)==SHORT_LAYOUT,"MIX journal layout")
+        record={k:v for k,v in raw.items() if k!="layout"}
         ref=validated_ref(record["ref"]);env=record["envelope"]
         scope={**self.scope,"job":ref["job_id"],"task":ref["task_id"],"attempt":ref["id"],
                "generation":ref["generation"],"operation":"mix"}
@@ -46,19 +50,18 @@ class IntegratedState(State):
     def mix_workspace(self,root):
         """Read only the journal-selected layout; never guess from directory existence."""
         record=self.mix_record(root)
-        intent=root.path/"layout.json";stored=root.path/"workspace.json"
-        if not os.path.lexists(intent):
-            check(not os.path.lexists(stored),"MIX layout intent absent")
-            # Historical legacy MIX placed everything under the logical journal.
-            # The exact started/verified worker identity is checked by consumers.
+        raw=read(root,"attempt.json")
+        if "layout" not in raw:
+            check(not os.path.lexists(root.path/"workspace.json"),"MIX layout intent absent")
+            # Exact historical record has no layout field. Never search w/ for it.
             return root
-        check(read(root,"layout.json")=={"layout":SHORT_LAYOUT},"MIX layout intent changed")
+        check(raw["layout"]==SHORT_LAYOUT,"MIX layout intent changed")
         row=read(root,"workspace.json")
         return private(resolve_short_workspace(self,record,row))
     def create_mix_workspace(self,root,parent,record):
         """Reserve and journal first, exclusive mkdir, identity before any bytes."""
         from local import mkdir_at,sync_dir
-        write(root,"layout.json",{"layout":SHORT_LAYOUT})
+        check(read(root,"attempt.json")=={**record,"layout":SHORT_LAYOUT},"MIX layout intent changed")
         with parent.open() as fd:
             mkdir_at(fd,record["ref"]["id"]);sync_dir(fd)
         scratch=private(parent.path/record["ref"]["id"])
@@ -66,6 +69,9 @@ class IntegratedState(State):
         write(root,"workspace.json",short_workspace_record(record,scratch.identity))
         return self.mix_workspace(root)
     def _verify_master(self,root,record,manifest):
+        exact=self.mix_record(root)
+        if "ref" in record:check(record["ref"]==exact["ref"],"MIX derived ref changed")
+        if "plan" in record:check(record["plan"]==exact["envelope"]["snapshot"],"MIX derived plan changed")
         worker=private(self.mix_workspace(root).path/"worker")
         check(list(worker.identity)==record["worker_identity"],"MIX worker root changed")
         with worker.open() as fd,regular(fd,"master.wav") as inp:

@@ -221,6 +221,18 @@ def admit_short_workspace(state,record):
     """Under the installation lock, no aliases or reuse across operations."""
     ref=record["ref"]["id"]
     require(state.workspace_layout==SHORT_LAYOUT and uuid4_value(ref),"short workspace required")
+    # The UUID is global to this installation, including historical legacy
+    # journals. An export's own freshly written exact record is the only
+    # permissible journal at admission.
+    for scope_dir in state.install.path.iterdir():
+        if not sha_value(scope_dir.name):continue
+        association=private(scope_dir)
+        for folder in ("work","mix-attempts"):
+            require(not os.path.lexists(association.path/folder/ref),"attempt workspace already exists")
+        previous=association.path/"attempts"/(ref+".json")
+        if os.path.lexists(previous):
+            require(association.path==state.root.path and record["envelope"]["scope"]["operation"]=="export"
+                    and read(private(previous.parent),previous.name)==record,"attempt identity already exists")
     write(state.install,LAYOUT_FENCE,{"layout":SHORT_LAYOUT})
     parent=layout_parent(state,SHORT_LAYOUT,create=True)
     require(not os.path.lexists(parent.path/ref),"attempt workspace already exists")
@@ -250,6 +262,10 @@ def staged_record(state,ref):
 
 def workspace_path(state,ref,*,allow_cleaned=False):
     row,parent=staged_record(state,ref)
+    if row.get("layout")==SHORT_LAYOUT:
+        record=exact_record(state,ref)
+        return resolve_short_workspace(state,record,row,allow_cleaned=allow_cleaned and
+               not os.path.lexists(parent.path/ref) and read(state.attempts,ref+".cleanup")==row)
     path=parent.path/ref
     try:
         workspace=private(path)
