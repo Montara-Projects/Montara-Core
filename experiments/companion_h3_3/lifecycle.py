@@ -420,6 +420,20 @@ def installation_lock(root):
                 fcntl.flock(lock.fileno(),fcntl.LOCK_UN)
 
 
+def ensure_idle_reservations(install):
+    """Existing installation-wide reservation authority, under its lock."""
+    for scope_dir in install.path.iterdir():
+        if not sha_value(scope_dir.name):continue
+        folder=private(scope_dir).path/"reservations"
+        if not os.path.lexists(folder):continue
+        reservations=private(folder)
+        for file in reservations.path.glob("*.json"):
+            read(reservations,file.name)
+            released=read(reservations,file.stem+".released")
+            require(released in ({"reason":"published"},{"reason":"stopped"},{"reason":"parked"}),
+                    "previous reservation unresolved")
+
+
 def reserve(state,record,budget):
     """Logical admission reservation, not physical allocation or disk quota."""
     ref=record["ref"]["id"]

@@ -15,7 +15,7 @@ from uuid import uuid4
 import webbrowser
 
 from client import check,uuid4_value,sha_value,remote_service_option,validate_remote_endpoint
-from lifecycle import private,installation_lock
+from lifecycle import private,installation_lock,ensure_idle_reservations
 from local import regular,hash_stream,mkdir_at,sync_dir,locator
 from composition import (accepted_bridge,FrameAdapter,IntegratedCeremony,
                          loopback_server,file_sha,git_blob)
@@ -38,8 +38,13 @@ CONFIG_FIELDS={"schema","platform","environment","owner","project","origin","hos
 def fields(value,keys):return type(value) is dict and set(value)==set(keys)
 
 def config_shape(value,now,*,target):
-    check((fields(value,CONFIG_FIELDS) or fields(value,CONFIG_FIELDS|{"pilot_endpoint"})) and
-          type(value["schema"]) is int and value["schema"]==1 and
+    # Legacy schema1 remains the original test fixture. Schema2 names a
+    # stable association, not a session/attempt namespace or a caller path.
+    schema=value.get("schema")
+    expected=CONFIG_FIELDS|({"association_id"} if schema==2 else set())
+    check((fields(value,expected) or fields(value,expected|{"pilot_endpoint"})) and
+          type(schema) is int and schema in (1,2) and
+          (schema==1 or uuid4_value(value["association_id"])) and
           value["platform"]==target and target in ("win32","darwin") and
           value["environment"]==ENV and uuid4_value(value["owner"]) and uuid4_value(value["project"]),
           "physical synthetic configuration")
@@ -144,8 +149,11 @@ class NativePhysical:
             check(fs.get("FilesystemType")=="apfs","local APFS required")
         self.profiles=private(root/"wan-profiles")
         self.trust=private(root/"h43-trust").path
-        self.folder=self.profiles.path/"h43-physical"
-        self.export=root/"h43-export"
+        association=config.get("association_id")
+        # No attempt number, overlay or arbitrary destination supplied by web.
+        # The explicit association is reused for this device's lifecycle.
+        self.folder=self.profiles.path/(association or "h43-physical")
+        self.export=root/("export-"+association if association else "h43-export")
         self.environment=config["environment"];self.origin=config["origin"]
         self.host,self.port,self.close_at=config["host"],config["port"],config["close_at"]
         self.owner,self.project=config["owner"],config["project"]
@@ -155,14 +163,16 @@ class NativePhysical:
         check((self.state/"companion.lock").stat().st_size==1 and
               private(self.state).identity[0]==self.root.identity[0],"stable installation state")
         self.scope=None;self.choice=None;self.profile=None;self.invite=None
-        self.fresh()
+        with installation_lock(private(self.state)):
+            self.fresh()
         window_anchors(self.trust,config["anchors"],self.close_at)
         check_workspace_path_budget(self.state/"w"/"00000000-0000-4000-8000-000000000000")
         # Same complete MIX admission policy used before assignment.
         check_mix_admission_paths(self.state,self.state/("0"*64),
                                   "00000000-0000-4000-8000-000000000000")
     def fresh(self):
-        check(not os.path.lexists(self.folder) and not os.path.lexists(self.export),"previous attempt preserved")
+        check(not os.path.lexists(self.folder) and not os.path.lexists(self.export),"existing association requires explicit resume")
+        ensure_idle_reservations(private(self.state))
     def probe(self,body):
         self.accepted.stop_need(body["owner"]==self.owner and body["project"]==self.project,"SCOPE_MISMATCH")
         self.accepted.stop_need(self.close_at-time.time()>360,"PROBE_WINDOW")
@@ -215,7 +225,8 @@ def run(physical,accepted,adapter,worker,h41_folder,h42_folder):
                 if time.monotonic()>delivery:break
             server.handle_request()
         if ceremony.phase not in ("result","delivered"):
-            failure=server.rpc.failure or accepted.stop_body(ceremony.phase,"UNEXPECTED")
+            waiting=ceremony.waiting_stop(first)
+            failure=server.rpc.failure or getattr(base,"failure",None) or accepted.stop_body(ceremony.phase,waiting or "UNEXPECTED")
             print("H43_STOP_PHASE="+failure["phase"]+"; CODE="+failure["code"]+"; PRESERVE; NO_RETRY",flush=True)
             raise RuntimeError("physical session stopped; preserve")
         print("H43_LOCAL_RESULT=PASS; recibo y MP4 local; reproduccion humana y revocacion pendientes.",flush=True)

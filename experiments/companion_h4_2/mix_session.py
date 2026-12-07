@@ -86,7 +86,7 @@ _MIX_PATHS=(
     "inputs/00000000-0000-4000-8000-000000000000.wav",
 )
 _JOURNAL_PATHS=("attempt.json","workspace.json","started.json","stopped.json",
-                "verified.json","receipt.json","state-"+"a"*32+".partial")
+                "verified.json","receipt.json","failure.json","state-"+"a"*32+".partial")
 
 
 def check_mix_paths(workspace,journal,*,guard=None):
@@ -154,7 +154,12 @@ class MixWorker:
     def admit(self):
         from montara_core.adapters.native_engine_process import plain_path
         from montara_core.adapters.zucker_engine import check_windows_path_budget
-        for p in (self.worker,self.v1,self.mixer,self.ffmpeg,self.ffprobe,self.git):
+        paths=(self.worker,self.v1,self.mixer,self.ffmpeg,self.ffprobe,self.git)
+        if self.native_platform is not None:
+            paths+=(Path(sys.executable),self.mixer/"project_storage.py",self.mixer/"jam_app.py",
+                    self.mixer/"jam_mix_pipeline.py",self.v1/"mixer_adapter/single_song.py",
+                    self.v1/"mixer_adapter/extract.py")
+        for p in paths:
             check(p.is_absolute() and p.resolve(strict=True)==p,"noncanonical MIX tool or donor")
             if self.native_platform is not None:
                 check(plain_path(p),"native MIX path")
@@ -222,9 +227,8 @@ class MixSession:
             check(MIX_CAP in self.client.negotiated,"MIX capability unavailable")
         self.ready=choice;self.until=started+120;self.phase="ready"
         return dict(choice)
-    def _stage(self,root,record,watch):
+    def _stage(self,root,record,watch,registry):
         sources=record["envelope"]["sources"]
-        registry=self.state.registry(sources)
         context=tuple(self.state.scope[k] for k in ("environment","owner","project","device"))
         folder=private_child(root,"inputs")
         result={}
@@ -262,7 +266,11 @@ class MixSession:
             check(not os.path.lexists(self.state.mixes.path/ref["id"]),"MIX attempt already recorded")
             # Full profile guard before lease, reservation, journal or copy.
             check(self.state.workspace_layout==SHORT_LAYOUT,"MIX short layout required")
-            check_mix_admission_paths(self.state.install.path,self.state.root.path,ref["id"])
+            try:
+                check_mix_admission_paths(self.state.install.path,self.state.root.path,ref["id"])
+            except Exception:
+                print("MIX_LOCAL_PHASE=ADMISSION_PATHS; PRESERVE; NO_RETRY",flush=True)
+                raise
             from montara_core.adapters.zucker_engine import check_windows_path_budget
             registry=self.state.registry(env["sources"])
             for source in registry.bindings.values():
@@ -273,9 +281,7 @@ class MixSession:
             reserve(self.state,rec,budget)
             root=private_child(self.state.mixes,ref["id"])
             write(root,"attempt.json",{**rec,"layout":SHORT_LAYOUT})
-            scratch=self.state.create_mix_workspace(root,parent,rec)
-            worker=private_child(scratch,"worker")
-            location=str(uuid4())
+            phase="WORKSPACE"
             def resources():
                 try:
                     resolved=self.state.mix_workspace(root)
@@ -283,19 +289,35 @@ class MixSession:
                 except Exception:
                     return False
             try:
+                scratch=self.state.create_mix_workspace(root,parent,rec)
+                worker=private_child(scratch,"worker")
+                location=str(uuid4())
+                phase="STAGING"
                 with Watch(lease,check_resources=resources) as watch:
-                    paths=self._stage(scratch,rec,watch)
+                    paths=self._stage(scratch,rec,watch,registry)
                     check(not watch.should_stop() and resources(),"MIX resources or authority")
                     check_mix_paths(scratch.path,root.path)
                     write(root,"started.json",{"ref":ref,"location_id":location,"worker_identity":list(worker.identity)})
+                    phase="WORKER"
                     manifest=self.worker.execute(scratch,worker,paths,rec,stop_requested=lambda:watch.should_stop() or self.cutoff())
+                    phase="VERIFY"
                     check(resources(),"MIX workspace exceeded bounds")
                     write(root,"verified.json",{"manifest":manifest,"location_id":location,"worker_identity":list(worker.identity)})
-            except (NativeStopped,NativeTimeoutDrained,MixFailedDrained):
-                write(root,"stopped.json",{"reason":"supervisor-drained"})
+                phase="RECEIPT"
+                result=self._finish(rec,root)
+            except Exception as exc:
+                # One diagnostic record, no exception text/path/secret, no
+                # change to the portable receipt or the existing stop contract.
+                drained=phase=="WORKER" and isinstance(exc,(NativeStopped,NativeTimeoutDrained,MixFailedDrained))
+                if drained:write(root,"stopped.json",{"reason":"supervisor-drained"})
+                code=type(exc).__name__
+                if code not in {"EnginePathBudgetError","ChannelError","ChannelRejected","ResponseLost",
+                                "NativeStopped","NativeTimeoutDrained","MixFailedDrained","NativeStopUnconfirmed",
+                                "OSError","FileNotFoundError","PermissionError","ValueError","LocalError"}:code="OTHER"
+                print("MIX_LOCAL_PHASE="+phase+"; CODE="+code+"; PRESERVE; NO_RETRY",flush=True)
+                try:write(root,"failure.json",{"phase":phase,"code":code,"supervisor_drained":drained})
+                except Exception:print("MIX_DIAGNOSTIC_PERSIST=UNAVAILABLE",flush=True)
                 raise
-            # Generic failure/unknown stop preserves reservation, no automatic DSP.
-            result=self._finish(rec,root)
         self.phase="idle";self.ready=None
         return result
     def _finish(self,rec,root):
