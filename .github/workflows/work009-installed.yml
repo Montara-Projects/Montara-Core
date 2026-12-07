@@ -49,3 +49,4 @@ jobs:
       - run: node --check experiments/companion_h4_2/local-app.js
       - run: node --check experiments/owner_h4_3/owner.js
       - run: python -B experiments/companion_h4_2/test_work009_browser.py
+      - run: python -B experiments/companion_h4_2/test_work009_existing_browser.py
