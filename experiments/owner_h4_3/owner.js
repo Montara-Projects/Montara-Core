@@ -7,13 +7,14 @@ const HEX=/^[0-9a-f]{64}$/;
 const CODE=/^[A-Za-z0-9_-]{43}$/;
 // Attended synthetic physical scope ONLY. No public activation or production pins.
 const ENV="h43-physical";
-const PROJECT="H4.3 Stage ensayo físico";
-const LABEL="Companion Windows";
+const LABELS=new Set(["Companion Windows","Companion Mac","Companion laboratorio Linux"]);
+let deviceLabel=null;
 const SCOPE=["owner","project","device","origin","environment"];
 const REF=["job_id","id","generation","task_id"];
 let peer=null, peerOrigin=null, channel=null;
 let session=null, project=null, invitation=null, scope=null, ref=null, requestId=null, jobId=null;
-let projectCandidate=null, media=null, saved=null, draft=[], dirty=false, loaded=false, outputDuration=0;
+let projectCandidates=[],media=null,saved=null,draft=[],dirty=false,loaded=false,outputDuration=0;
+let frameParent=null,mixParent=null;
 let pendingExport=null, exportUntil=0, previewIdentity=null;
 let originals=null,mixRevision=null,masterBinding=null,pendingMix=null,mixUntil=0,closedPreview=null;
 let controls=[];
@@ -68,6 +69,7 @@ function text(id,value){$(id).textContent=value;}
 function render(){
     $("session").disabled=busy||fault||phase!=="linked";
     $("choose-project").disabled=busy||fault||phase!=="choose";
+    $("project-select").disabled=busy||fault||phase!=="choose";
     $("link").disabled=busy||fault||phase!=="ready";
     $("footage").hidden=!(["active","media","mix-choice","mix-preparing","mix-assigning","mix-running","song-choice","editing","preview-requested","preview-active","preview-stopping","export-preparing","assigning","running","complete"].includes(phase));
     $("mix").hidden=!(["mix-choice","mix-preparing","mix-assigning","mix-running","song-choice","editing","preview-requested","preview-active","preview-stopping","export-preparing","assigning","running","complete"].includes(phase));
@@ -162,34 +164,33 @@ async function preflight(){
     const projects=await api("/api/projects");
     need(Array.isArray(projects)&&projects.every(p=>fields(p,["id","owner_id","name"])&&uuid(p.id)&&
         p.owner_id===session.account_id&&typeof p.name==="string"));
-    const candidates=projects.filter(p=>p.name===PROJECT);
-    need(candidates.length===1);
-    projectCandidate=candidates[0];phase="choose";
+    need(projects.length>0&&new Set(projects.map(p=>p.id)).size===projects.length);
+    projectCandidates=projects;
+    const select=$("project-select");select.replaceChildren();
+    if(projects.length>1){
+        const placeholder=document.createElement("option");placeholder.value="";placeholder.textContent="Selecciona un proyecto";
+        select.append(placeholder);
+    }
+    for(const p of projects){
+        const option=document.createElement("option");option.value=p.id;option.textContent=p.name;select.append(option);
+    }
+    phase="choose";
     text("owner","Cuenta autenticada: "+session.account_id);
-    text("project","Proyecto de prueba: "+PROJECT);
-    text("choose-project","Elegir proyecto de ensayo físico existente");
-    text("status","Comprueba la cuenta y elige expresamente el proyecto de prueba. No se toca el histórico.");
-
+    text("status","Elige expresamente el proyecto autorizado en Companion.");
 }
 $("session").addEventListener("click",()=>operation(preflight));
 $("choose-project").addEventListener("click",()=>operation(async()=>{
     need(phase==="choose"&&session);
-    // Physical profile pins owner/project before launch: no creation or adoption here.
+    const chosen=projectCandidates.find(p=>p.id===$("project-select").value);need(chosen);
     const all=await api("/api/projects");
     need(Array.isArray(all)&&all.every(p=>fields(p,["id","owner_id","name"])&&uuid(p.id)&&p.owner_id===session.account_id));
-    const matches=all.filter(p=>p.name===PROJECT);
-    need(projectCandidate&&matches.length===1&&matches[0].id===projectCandidate.id);
+    const matches=all.filter(p=>p.id===chosen.id);
+    need(matches.length===1&&canonical(matches[0])===canonical(chosen));
     project=matches[0];
-    const latest=await api("/api/projects/"+project.id+"/recipe");
-    // A prior recipe can be read but a new device must not silently adopt
-    // old source IDs. This slice deliberately stops before new pairing.
-    if(latest!==null){
-        need((fields(latest,RECIPE_KEYS)||fields(latest,RECIPE_KEYS.filter(k=>k!=="schema")))&&latest.project_id===project.id&&uuid(latest.id));
-        text("status","Proyecto con revisión existente "+latest.revision+" conservada; no adoptar sus medios en un nuevo vínculo.");
-        halt(false);return;
-    }
+    frameParent=await latestFrame();
     phase="ready";
-    text("status","Proyecto elegido. Autoriza vincular el Companion de esta sesión.");
+    text("project","Proyecto: "+project.name);
+    text("status","Proyecto elegido. Autoriza el vínculo; el histórico se conserva.");
 }));
 $("link").addEventListener("click",()=>operation(async()=>{
     need(phase==="ready"&&session&&project);
@@ -278,6 +279,19 @@ function canonical(v){
 function shotDuration(shots){return shots.reduce((n,s)=>n+s.frame_count,0);}
 function editorContext(){return {songFrames:FIXTURE_FRAMES,sourceFrames:Object.fromEntries(media.slice(0,2).map(m=>[m.representation_id,FIXTURE_FRAMES]))};}
 function validShots(shots){return !!media&&FrameEditor.validate(shots,editorContext());}
+function validFrameHistory(r){
+    return (fields(r,RECIPE_KEYS)||fields(r,RECIPE_KEYS.filter(k=>k!=="schema")))&&
+        (r.schema===undefined||r.schema===1||r.schema===2)&&uuid(r.id)&&r.project_id===project.id&&
+        positive(r.revision)&&(r.revision===1?r.parent_id===null:uuid(r.parent_id));
+}
+async function latestFrame(){
+    const latest=await api("/api/projects/"+project.id+"/recipe");
+    if(latest===null)return null;
+    need(validFrameHistory(latest));
+    const exact=await api("/api/recipes/"+latest.id);
+    need(validFrameHistory(exact)&&canonical(exact)===canonical(latest));
+    return exact;
+}
 function validRecipe(r){
     return fields(r,RECIPE_KEYS)&&r.schema===2&&uuid(r.id)&&r.project_id===project.id&&positive(r.revision)&&
         (r.revision===1?r.parent_id===null:uuid(r.parent_id))&&r.master_representation_id===media[2].representation_id&&
@@ -299,13 +313,24 @@ function validBinding(b,r){
         uuid(b.representation_id)&&b.mix_revision_id===r.id&&b.mix_plan_sha256===r.mix_plan_sha256&&
         hex(b.sha256)&&positive(b.size_bytes)&&b.size_bytes<=32*1024*1024;
 }
-function validMix(r){
+function validMixHistory(r){
     return fields(r,["id","project_id","revision","parent_id","device_id","plan","mix_plan_sha256","binding"])&&
-        uuid(r.id)&&r.project_id===project.id&&r.device_id===scope.device&&positive(r.revision)&&
+        uuid(r.id)&&r.project_id===project.id&&uuid(r.device_id)&&positive(r.revision)&&
         (r.revision===1?r.parent_id===null:uuid(r.parent_id))&&hex(r.mix_plan_sha256)&&r.plan&&
-        r.plan.mix_revision_id===r.id&&r.plan.sample_rate===48000&&r.plan.song_start_sample===0&&
-        r.plan.sample_count===FIXTURE_FRAMES*1600&&Array.isArray(r.plan.tracks)&&r.plan.tracks.length===2&&
+        r.plan.mix_revision_id===r.id&&r.plan.sample_rate===48000&&Number.isSafeInteger(r.plan.song_start_sample)&&
+        positive(r.plan.sample_count)&&Array.isArray(r.plan.tracks)&&r.plan.tracks.length===2&&
         (r.binding===null||validBinding(r.binding,r));
+}
+function validMix(r){
+    return validMixHistory(r)&&r.device_id===scope.device&&r.plan.song_start_sample===0&&
+        r.plan.sample_count===FIXTURE_FRAMES*1600;
+}
+async function latestMix(){
+    const latest=await api("/api/companion/get-mix-recipe",{project_id:project.id,mix_revision_id:null,consent:true});
+    if(latest===null)return null;
+    need(validMixHistory(latest));
+    const exact=await api("/api/companion/get-mix-recipe",{project_id:project.id,mix_revision_id:latest.id,consent:true});
+    need(validMixHistory(exact)&&canonical(exact)===canonical(latest));return exact;
 }
 function drawMix(){
     $("strips").replaceChildren();
@@ -326,7 +351,7 @@ async function receiveMedia(body){
     need(phase==="media"&&fields(body,["scope","representations"])&&sameScope(body.scope));
     const rows=body.representations;
     need(Array.isArray(rows)&&rows.length===4&&rows.every(validMedia)&&new Set(rows.map(m=>m.representation_id)).size===4);
-    clearTimer();originals=rows;phase="mix-choice";
+    clearTimer();originals=rows;mixParent=await latestMix();phase="mix-choice";
     $("videoFiles").replaceChildren();$("audioFiles").replaceChildren();
     rows.forEach((m,i)=>{const li=document.createElement("li");li.textContent=(i<2?"Cámara "+(i+1):"Pista PCM "+(i-1))+" · "+m.size_bytes+" bytes";$(i<2?"videoFiles":"audioFiles").append(li);});
     controls=rows.slice(2).map((m,i)=>MixLevels.prepare({representation_id:m.representation_id,offset_samples:0,
@@ -342,7 +367,9 @@ async function getMix(id){
 }
 $("useMix").addEventListener("click",()=>operation(async()=>{
     need(phase==="mix-choice"&&originals&&!previewIdentity&&!workAuthorized);
-    const parent=mixRevision;
+    const parent=mixParent;
+    // Historical parent is authority for CAS, not an executable revision.
+    need(canonical(await latestMix())===canonical(parent));
     const tracks=controls.map(c=>({representation_id:c.representation_id,offset_samples:c.offset_samples,
       role:c.role,fader_db:MixLevels.offset(c),mute:c.mute}));
     const r=await api("/api/companion/save-mix-recipe",{project_id:project.id,expected_revision:parent?parent.id:null,
@@ -353,7 +380,7 @@ $("useMix").addEventListener("click",()=>operation(async()=>{
         need(x&&source&&Object.keys(t).every(k=>x[k]===t[k])&&x.sha256===source.sha256&&x.size_bytes===source.size_bytes);
     }
     const exact=await getMix(r.id);need(canonical(exact)===canonical(r));
-    mixRevision=exact;masterBinding=null;closedPreview=null;pendingMix=mixCorrelation(exact);mixUntil=performance.now()+EXPORT_BUDGET;
+    mixRevision=exact;mixParent=exact;masterBinding=null;closedPreview=null;pendingMix=mixCorrelation(exact);mixUntil=performance.now()+EXPORT_BUDGET;
     waitFor("mix-preparing",EXPORT_BUDGET);send("prepare-mix",pendingMix);
     text("mixStatusText","Mezcla "+r.revision+" guardada y reabierta. Esperando consentimiento y capacidad local.");
 }));
@@ -378,7 +405,7 @@ async function mixReady(body){
     const choice=pendingMix;pendingMix=null;mixUntil=0;
     waitFor("mix-running",300000);
     send("mix-assignment",{...choice,ref,request_id:requestId});
-    text("mixStatusText","Mixer ejecuta localmente la revisión "+mixRevision.revision+". No repetir si se pierde la respuesta.");
+    text("mixStatusText","Revisión "+mixRevision.revision+" asignada a Companion. Ejecución aún no confirmada; no repetir si se pierde la respuesta.");
 }
 async function mixResult(body){
     need(phase==="mix-running"&&fields(body,["scope","ref","status","receipt_sha256","binding"])&&sameScope(body.scope)&&
@@ -387,7 +414,7 @@ async function mixResult(body){
     const exact=await getMix(mixRevision.id);
     need(canonical({...exact,binding:null})===canonical(mixRevision)&&validBinding(exact.binding,exact)&&
          canonical(exact.binding)===canonical(body.binding));
-    clearTimer();mixRevision=exact;masterBinding=exact.binding;
+    clearTimer();mixRevision=exact;mixParent=exact;masterBinding=exact.binding;
     media=[...originals.slice(0,2),{kind:"audio",revision:1,representation_id:masterBinding.representation_id,
           sha256:masterBinding.sha256,size_bytes:masterBinding.size_bytes}];
     workAuthorized=false;terminalReported=false;ref=null;requestId=null;jobId=null;closedPreview=null;
@@ -401,19 +428,21 @@ $("changeMix").addEventListener("click",()=>operation(async()=>{
 }));
 $("continueCameras").addEventListener("click",()=>operation(async()=>{
     need(phase==="song-choice"&&media);phase="editing";
-    const latest=await api("/api/projects/"+project.id+"/recipe");
-    if(latest!==null){
-        if(saved&&canonical(latest)===canonical(saved)&&saved.master_representation_id!==masterBinding.representation_id){
-            need(validShots(draft));dirty=true;loaded=false;draw();
-            editNotice("Conserva los cortes. Guarda una nueva revisión vinculada al nuevo máster.");
-        }else{useRecipe(latest);editNotice("Revisión recuperada de Core.");}
-    }
-    else{
-        // Banco sintético de 6s, fuentes alineadas al mismo t0 acreditado.
-        // No inferir esta correspondencia para originales reales.
+    const latest=await latestFrame();
+    need(canonical(latest)===canonical(frameParent));
+    if(latest!==null&&validRecipe(latest)){
+        useRecipe(latest);editNotice("Revisión recuperada de Core.");
+    }else if(latest!==null&&saved&&canonical(latest)===canonical(saved)&&saved.master_representation_id!==masterBinding.representation_id){
+        need(validShots(draft));dirty=true;loaded=false;draw();
+        editNotice("Conserva los cortes. Guarda una nueva revisión vinculada al nuevo máster.");
+    }else{
+        // Never reinterpret old representation IDs as newly registered sources.
+        // The user explicitly starts a new draft; the CAS parent is preserved.
+        saved=null;
         draft=[{representation_id:media[0].representation_id,song_start_frame:0,source_start_frame:0,frame_count:60},
                {representation_id:media[1].representation_id,song_start_frame:60,source_start_frame:60,frame_count:120}];
-        dirty=true;loaded=false;draw();editNotice("Canción sintética completa. Edita el corte por fotograma y guarda.");
+        dirty=true;loaded=false;draw();
+        editNotice(latest?"Histórico conservado. Nuevo borrador con las fuentes consentidas de este vínculo.":"Canción sintética completa. Edita el corte por fotograma y guarda.");
     }
     text("status","Editor de ensayo físico listo. Guarda y reabre antes de solicitar previa/export.");
 }));
@@ -422,14 +451,15 @@ $("save").addEventListener("click",()=>{
     if(!validShots(draft)){editNotice("Intervalos incompatibles: no se ha guardado ni redondeado nada.");return;}
     const shots=draft.map(s=>({...s}));
     void operation(async()=>{
-        const parent=saved;
+        const parent=frameParent;
+        need(canonical(await latestFrame())===canonical(parent));
         const r=await api("/api/companion/save-frame-recipe",{project_id:project.id,expected_revision:parent?parent.id:null,
             master:media[2].representation_id,shots,consent:true});
         need(validRecipe(r)&&r.parent_id===(parent?parent.id:null)&&r.revision===(parent?parent.revision+1:1)&&
             (!parent||r.id!==parent.id)&&canonical(r.shots)===canonical(shots));
         const reloaded=await api("/api/recipes/"+r.id);
         need(validRecipe(reloaded)&&canonical(reloaded)===canonical(r));
-        useRecipe(reloaded);editNotice("Revisión "+saved.revision+" guardada y reabierta desde Core.");
+        frameParent=reloaded;useRecipe(reloaded);editNotice("Revisión "+saved.revision+" guardada y reabierta desde Core.");
     });
 });
 $("reopen").addEventListener("click",()=>operation(async()=>{
@@ -546,9 +576,9 @@ window.addEventListener("message",event=>{
     const m=event.data;
     if(!fields(m,["v","channel","type","body"])||m.v!==1||!hex(m.channel)||typeof m.type!=="string")return;
     if(!peer){
-        if(fault||phase!=="waiting"||m.type!=="init"||!same(m.body,{device_label:LABEL,mode:"initial"},["device_label","mode"]))return;
-        peer=event.source;peerOrigin=event.origin;channel=m.channel;
-        phase="linked";text("device","Dispositivo: "+LABEL+" · sesión "+channel.slice(0,8));
+        if(fault||phase!=="waiting"||m.type!=="init"||!(fields(m.body,["device_label","mode"])&&LABELS.has(m.body.device_label)&&m.body.mode==="initial"))return;
+        peer=event.source;peerOrigin=event.origin;channel=m.channel;deviceLabel=m.body.device_label;
+        phase="linked";text("device","Dispositivo: "+deviceLabel+" · sesión "+channel.slice(0,8));
         try{send("ready",{});}catch{halt(false);return;}
         void operation(preflight);return;
     }
@@ -556,7 +586,7 @@ window.addEventListener("message",event=>{
     if(m.type==="init"){
         // A delayed duplicate of the non-mutating handshake cannot create
         // a second invitation or reset the state. ACK only before mutation.
-        if(same(m.body,{device_label:LABEL,mode:"initial"},["device_label","mode"])&&
+        if(same(m.body,{device_label:deviceLabel,mode:"initial"},["device_label","mode"])&&
             ["linked","choose","ready"].includes(phase))try{send("ready",{});}catch{halt(false);}
         return;
     }
@@ -582,3 +612,6 @@ setInterval(()=>{
     if(peer&&!fault&&!revoking&&!["complete","revoked"].includes(phase)&&!live())halt(false,"PEER_CLOSED");
 },1000);
 render();
+// The listener is ready before CSS is applied; a slow stylesheet cannot block INIT.
+const stageStyle=document.getElementById("stage-style");
+if(stageStyle&&stageStyle.rel==="preload")stageStyle.rel="stylesheet";
