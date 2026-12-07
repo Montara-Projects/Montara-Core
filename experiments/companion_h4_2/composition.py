@@ -102,6 +102,23 @@ def local_assets(h41_folder,local_folder,origin,*,native_platform=None,source_la
           }
         }});
     send(r);$("status").textContent="Cuatro originales registrados. Mezcla y montaje sólo locales.";''')
+    # Native attended MIX requires a real click in the local document,
+    # not a modal opened asynchronously from a cross-origin message.
+    if native:
+        base=exact_replace(base,'let integrated=null,localPlayer=null;',
+                           'let integrated=null,localPlayer=null,localMixConsent=null;')
+        base=exact_replace(base,'    integrated=new FrameOwnerBridge({origin,popup,channel,scope:r.body.scope,rpc,player:localPlayer,',
+          '''    localMixConsent=new LocalMixConsent({panel:$("mix-local-consent"),summary:$("mix-local-summary"),
+        approve:$("mix-local-approve"),deny:$("mix-local-deny"),
+        alive:()=>phase==="media"&&popup&&!popup.closed&&integrated?.phase==="mix-preparing"});
+    integrated=new FrameOwnerBridge({origin,popup,channel,scope:r.body.scope,rpc,player:localPlayer,''')
+        base=exact_replace(base,'askMix:async()=>window.confirm("Autorizar esta revisión de mezcla local"),',
+          'askMix:b=>localMixConsent.ask(b),cancelMixConsent:()=>localMixConsent.cancel(),')
+        base=exact_replace(base,'onStop:()=>stop(new LocalStop("LOCAL_STATE",phase)),',
+          '''onStop:reason=>{
+          stop(new LocalStop("LOCAL_STATE",phase));
+          if(reason)$("status").textContent+=" Diagnostico local: "+reason+".";
+        },''')
     # Preserve the accepted one response + hashed inline JS technique.
     base=exact_replace(base,"boot();",'''
 $("preview-play").addEventListener("click",()=>{if(localPlayer?.ready)localPlayer.play().catch(()=>stop());});
@@ -124,6 +141,11 @@ boot();''')
 <button id="preview-play">Reproducir</button><button id="preview-pause">Pausa</button>
 <label>Fotograma <input id="preview-seek" type="range" min="0" max="0" value="0" step="1"></label>
 </section><p id="result"></p>''')
+    if native:
+        html=exact_replace(html,'<p id="result"></p>', '''<section id="mix-local-consent" hidden>
+<h2>Autorizar mezcla local</h2><p id="mix-local-summary"></p>
+<button id="mix-local-approve" disabled>Autorizar esta mezcla</button>
+<button id="mix-local-deny" disabled>Cancelar mezcla</button></section><p id="result"></p>''')
     check(b"</script" not in script.lower() and b"\r" not in script,"invalid inline assets")
     raw=exact_replace(html,'<script src="/app.js" defer></script>','<script>'+script.decode()+'</script>').encode()
     return {"/":(raw,"text/html; charset=utf-8")},base64.b64encode(hashlib.sha256(script).digest()).decode()
