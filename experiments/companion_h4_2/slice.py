@@ -35,6 +35,12 @@ class FrameSlice:
               body["scope"]==state.scope and body["operation"]==kind and
               ready=={"scope":state.scope,rk:body["revision"],dk:body["digest"]},"owner work correlation")
         row={k:v for k,v in body.items() if k not in ("step","value")}
+        from montara_core.adapters.zucker_engine import check_windows_path_budget
+        journal=state.root.path/"owner-intents"
+        for name in (request+".json",request+".job",request+".ref",request+".done","state-"+"a"*32+".partial"):
+            check_windows_path_budget(journal/name)
+        check(self.mix.clock()<self.mix.until if kind=="mix" else self.frame.clock()<self.frame.ready_until,
+              "owner admission expired")
         with installation_lock(state.install):
             if step=="intent":
                 ensure_idle_reservations(state.install)
@@ -143,8 +149,9 @@ class FrameSlice:
             kind,body=packet["type"],packet["body"]
             if kind=="work-record":
                 out=self.record_owner(body);response="work-recorded"
-            elif kind=="restore-mix" and self.phase=="media" and self.existing and self.mix is not None:
-                with installation_lock(self.mix.state.install):out=self.mix.state.restore_mix(self.mix.client,body)
+            elif kind in ("restore-mix","restore-master") and self.phase=="media" and self.existing and self.mix is not None:
+                with installation_lock(self.mix.state.install):
+                    out=(self.mix.state.restore_mix if kind=="restore-mix" else self.mix.state.restore_master)(self.mix.client,body)
                 response="mix-restored"
             elif kind in {"preview-open","preview-read","preview-check","preview-close"} and self.phase=="media":
                 response,out=self.preview.dispatch(kind,body)

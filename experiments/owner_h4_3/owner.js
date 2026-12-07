@@ -14,7 +14,7 @@ const REF=["job_id","id","generation","task_id"];
 let peer=null, peerOrigin=null, channel=null;
 let session=null, project=null, invitation=null, scope=null, ref=null, requestId=null, jobId=null;
 let projectCandidates=[],media=null,saved=null,draft=[],dirty=false,loaded=false,outputDuration=0;
-let frameParent=null,mixParent=null;
+let frameParent=null,mixParent=null,restoreMasterId=null;
 let pendingExport=null, exportUntil=0, previewIdentity=null;
 let localRecordWait=null;
 let originals=null,mixRevision=null,masterBinding=null,pendingMix=null,mixUntil=0,closedPreview=null;
@@ -379,6 +379,16 @@ async function receiveMedia(body){
     controls=rows.slice(2).map((m,i)=>MixLevels.prepare({representation_id:m.representation_id,offset_samples:0,
           role:i===0?"bass":"keys",auto_gain_db:0,fader_db:0,mute:false}));
     drawMix();
+    if(linkMode==="existing"&&frameParent!==null&&frameParent.schema===2){
+        // Reopening a saved recipe must not substitute the latest MIX.
+        // Old sources from a different device are never silently remapped.
+        need(uuid(frameParent.master_representation_id)&&Array.isArray(frameParent.shots)&&
+             frameParent.shots.every(s=>originals.slice(0,2).some(x=>x.representation_id===s.representation_id)));
+        restoreMasterId=frameParent.master_representation_id;
+        waitFor("mix-restoring",20000);
+        send("restore-master",{scope,representation_id:restoreMasterId});
+        text("status","Comprobando el máster exacto de la revisión guardada.");return;
+    }
     if(linkMode==="existing"&&mixParent&&validMix(mixParent)&&mixParent.binding!==null){
         const r=mixParent;
         need(r.plan.tracks.every(t=>originals.slice(2).some(x=>x.representation_id===t.representation_id&&x.sha256===t.sha256&&x.size_bytes===t.size_bytes))&&
@@ -390,12 +400,17 @@ async function receiveMedia(body){
     text("status","Fuentes consentidas. Configura la mezcla de dos pistas; el máster será derivado y autorizado por Core.");
 }
 async function mixRestored(body){
-    need(phase==="mix-restoring"&&mixParent&&validMix(mixParent)&&
-         fields(body,["scope","mix_revision_id","mix_plan_sha256","binding"])&&
-         sameScope(body.scope)&&body.mix_revision_id===mixParent.id&&body.mix_plan_sha256===mixParent.mix_plan_sha256&&
-         canonical(body.binding)===canonical(mixParent.binding));
-    const exact=await getMix(mixParent.id);need(canonical(exact)===canonical(mixParent));
-    clearTimer();mixRevision=exact;masterBinding=exact.binding;
+    need(phase==="mix-restoring"&&fields(body,["scope","mix_revision_id","mix_plan_sha256","binding"])&&
+         sameScope(body.scope)&&uuid(body.mix_revision_id)&&hex(body.mix_plan_sha256));
+    if(restoreMasterId!==null)need(body.binding?.representation_id===restoreMasterId);
+    else need(mixParent&&validMix(mixParent)&&body.mix_revision_id===mixParent.id&&
+              body.mix_plan_sha256===mixParent.mix_plan_sha256&&canonical(body.binding)===canonical(mixParent.binding));
+    const exact=await getMix(body.mix_revision_id);
+    need(exact.mix_plan_sha256===body.mix_plan_sha256&&validBinding(body.binding,exact)&&
+         canonical(exact.binding)===canonical(body.binding)&&
+         exact.plan.tracks.every(t=>originals.slice(2).some(x=>x.representation_id===t.representation_id&&x.sha256===t.sha256&&x.size_bytes===t.size_bytes))&&
+         new Set(exact.plan.tracks.map(t=>t.representation_id)).size===2);
+    clearTimer();mixRevision=exact;masterBinding=exact.binding;restoreMasterId=null;
     // Preserve controls of these exact IDs; no association by filename or hash.
     controls=originals.slice(2).map(m=>{
         const t=exact.plan.tracks.find(x=>x.representation_id===m.representation_id);need(t);

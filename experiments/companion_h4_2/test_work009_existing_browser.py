@@ -14,7 +14,11 @@ def main():
     history={"id":mix_id,"project_id":project_id,"revision":1,"parent_id":None,"device_id":device_id,
              "plan":{"mix_revision_id":mix_id,"sample_rate":48000,"song_start_sample":0,"sample_count":288000,"tracks":tracks},
              "mix_plan_sha256":"a"*64,"binding":master}
-    current=[history]
+    # A later unbound MIX must not replace the exact master used by recipe.
+    newer=uid()
+    later={**history,"id":newer,"revision":2,"parent_id":mix_id,"binding":None,
+           "mix_plan_sha256":"c"*64,"plan":{**history["plan"],"mix_revision_id":newer}}
+    current=[later]
     recipe={"id":recipe_id,"project_id":project_id,"revision":1,"parent_id":None,"schema":2,
             "master_representation_id":master["representation_id"],
             "shots":[{"representation_id":rows[0]["representation_id"],"song_start_frame":0,"source_start_frame":0,"frame_count":61},
@@ -42,13 +46,13 @@ def main():
             assert data.pop("session_context")==ctx
             if self.path=="/api/companion/get-mix-recipe":
                 assert data["project_id"]==project_id
-                assert data["mix_revision_id"] in (None,current[0]["id"])
-                return self.json(current[0])
+                assert data["mix_revision_id"] in (None,current[0]["id"],mix_id)
+                return self.json(history if data["mix_revision_id"]==mix_id else current[0])
             op=self.path.rsplit("/",1)[1];mutations.append(op)
             if op=="save-mix-recipe":
-                assert data["expected_revision"]==mix_id and data["device_id"]==device_id
+                assert data["expected_revision"]==newer and data["device_id"]==device_id
                 ident=uid()
-                current[0]={**history,"id":ident,"revision":2,"parent_id":mix_id,"binding":None,
+                current[0]={**history,"id":ident,"revision":3,"parent_id":newer,"binding":None,
                             "mix_plan_sha256":"b"*64,"plan":{**history["plan"],"mix_revision_id":ident,
                             "tracks":[{**t,**{k:r[k] for k in ("sha256","size_bytes")}} for t in data["tracks"]
                                       for r in rows if r["representation_id"]==t["representation_id"]]}}
@@ -89,9 +93,9 @@ def main():
                     assert b=={"owner":owner_id,"project":project_id};self.phase="active";return reply("active",scope)
                 if kind=="prepare-av" and self.phase=="active":
                     assert b=={"scope":scope};self.phase="media";return reply("media",{"scope":scope,"representations":rows,"recovery":assigned[0]})
-                if kind=="restore-mix" and self.phase=="media":
-                    assert b=={"scope":scope,"mix_revision_id":mix_id,"mix_plan_sha256":"a"*64,"binding":master}
-                    return reply("mix-restored",b)
+                if kind=="restore-master" and self.phase=="media":
+                    assert b=={"scope":scope,"representation_id":master["representation_id"]}
+                    return reply("mix-restored",{"scope":scope,"mix_revision_id":mix_id,"mix_plan_sha256":"a"*64,"binding":master})
                 if kind=="prepare-mix" and self.phase=="media":
                     assert b.pop("local_consent") is True
                     assert b=={"scope":scope,"mix_revision_id":current[0]["id"],"mix_plan_sha256":"b"*64}
@@ -126,9 +130,9 @@ def main():
                     stage.locator("#continueCameras:enabled").click(timeout=15000)
                     stage.locator("#reopen:enabled").click(timeout=15000)
                     stage.get_by_text("Revisión 1 reabierta desde Core.",exact=True).wait_for(timeout=15000)
-                    assert stage.evaluate("saved.id")==recipe_id and stage.evaluate("draft[0].frame_count")==61
-                    assert mutations==[] and calls==["info","ready","resume","prepare-av","restore-mix"]
-                    print("WORK009_BROWSER_EXISTING=PASS SAME_DEVICE_FOUR_REFS_MASTER_RECIPE ZERO_MUTATIONS",flush=True)
+                    assert stage.evaluate("saved.id")==recipe_id and stage.evaluate("draft[0].frame_count")==61 and stage.evaluate("mixRevision.id")==mix_id and stage.evaluate("mixParent.id")==newer
+                    assert mutations==[] and calls==["info","ready","resume","prepare-av","restore-master"]
+                    print("WORK009_BROWSER_EXISTING=PASS SAME_DEVICE_FOUR_REFS_HISTORIC_MASTER_RECIPE ZERO_MUTATIONS",flush=True)
                     stage.locator("#changeMix:enabled").click(timeout=15000)
                     stage.locator("#useMix:enabled").click(timeout=15000)
                     local_page.bring_to_front();local_page.locator("#mix-local-approve:enabled").click(timeout=15000)

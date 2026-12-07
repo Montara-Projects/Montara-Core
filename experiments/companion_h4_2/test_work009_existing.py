@@ -108,6 +108,7 @@ class Existing(unittest.TestCase):
         before=snap(state.install.path)
         choice={**self.choice,"binding":self.peer.b}
         self.assertEqual(fresh.dispatch({"v":1,"channel":"synthetic","type":"restore-mix","body":choice})["body"],choice)
+        self.assertEqual(fresh.dispatch({"v":1,"channel":"synthetic","type":"restore-master","body":{"scope":self.scope,"representation_id":self.peer.b["representation_id"]}})["body"],choice)
         self.assertEqual(before,snap(state.install.path))
         with self.assertRaises(RuntimeError):
             state.restore_mix(self.peer,{**choice,"mix_plan_sha256":"0"*64})

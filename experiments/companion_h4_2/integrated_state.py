@@ -64,6 +64,19 @@ class IntegratedState(State):
         self.registry(regs) # exact directory identity and rehash, no registration
         return rows
 
+    def restore_master(self,peer,body):
+        # A saved frame revision may refer to a retained master older than
+        # latest MIX. Select ONLY its exact representation, not a basename,
+        # source hash, or most recent mix.
+        from client import exact_dict
+        check(exact_dict(body,{"scope","representation_id"}) and body["scope"]==self.scope and
+              uuid4_value(body["representation_id"]),"restore master identity")
+        row=read(self.derived,body["representation_id"]+".json")
+        b=binding(row["binding"])
+        check(b["representation_id"]==body["representation_id"],"retained representation changed")
+        return self.restore_mix(peer,{"scope":self.scope,"mix_revision_id":b["mix_revision_id"],
+                                      "mix_plan_sha256":b["mix_plan_sha256"],"binding":b})
+
     def restore_mix(self,peer,choice):
         from mix_session import mix_choice,exact_receipt
         from client import exact_dict
