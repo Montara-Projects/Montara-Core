@@ -27,10 +27,19 @@ class FrameOwnerBridge{
     const m=event.data;
     if(event.source!==this.popup||event.origin!==this.origin||!this.fields(m,["v","channel","type","body"])||
       m.v!==1||m.channel!==this.channel)return false;
-    if(!["preview-request","preview-stop","prepare-export","assignment","prepare-mix","mix-assignment","stop"].includes(m.type))return false;
+    if(!["preview-request","preview-stop","prepare-export","assignment","prepare-mix","mix-assignment","restore-mix","stop"].includes(m.type))return false;
     const b=m.body;
     try{
       if(m.type==="stop"){await this.stop();return true;}
+      if(m.type==="restore-mix"&&this.phase==="media"){
+        if(!this.fields(b,["scope","mix_revision_id","mix_plan_sha256","binding"])||!this.equalScope(b.scope))throw Error("MIX_REQUEST");
+        this.phase="mix-restoring";
+        const r=await this.rpc("restore-mix",b);
+        if(this.phase!=="mix-restoring")return true;
+        if(r.type!=="mix-restored"||!this.equalScope(r.body.scope)||r.body.mix_revision_id!==b.mix_revision_id||
+            r.body.mix_plan_sha256!==b.mix_plan_sha256||Object.keys(b.binding).some(k=>r.body.binding[k]!==b.binding[k]))throw Error("MIX_RESULT");
+        this.phase="media";this.send("mix-restored",r.body);return true;
+      }
       if(m.type==="preview-request"&&this.phase==="media"){
         if(!this.fields(b,["scope","recipe_revision_id","snapshot_sha256","snapshot"])||!this.correlation(b))
           throw Error("PREVIEW_REQUEST");

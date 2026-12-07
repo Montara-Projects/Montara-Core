@@ -3,7 +3,7 @@ const $=id=>document.getElementById(id);
 const HEX=/^[0-9a-f]{64}$/;
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 let key,channel,origin,popup,seq=0,phase="idle",busy=false,timer=null,pending=null,linkTimer=null;
-let integrated=null,localPlayer=null,localMixConsent=null,handoffUntil=0,linkUntilMs=0;
+let integrated=null,localPlayer=null,localMixConsent=null,handoffUntil=0,linkUntilMs=0,linkMode="initial";
 const pageProfile=document.body.dataset.profile;
 const deviceLabel=document.body.dataset.deviceLabel;
 const ownerOrigin=document.body.dataset.ownerOrigin;
@@ -78,6 +78,7 @@ async function boot(){
     linkTimer=setTimeout(()=>{
       if(["idle","info","opening","handshake","ready"].includes(phase))stop(new LocalStop("PROBE_WINDOW",phase));
     },remaining);
+    need(["initial","existing"].includes(data.body.mode),"RPC_RESPONSE");linkMode=data.body.mode;
     origin=data.body.origin;
     const url=new URL(origin);
     need(url.protocol==="https:"&&url.origin===origin&&origin===ownerOrigin);
@@ -103,7 +104,7 @@ $("open").addEventListener("click",async()=>{
     try{
       if(Date.now()>=linkUntilMs){stop(new LocalStop("PROBE_WINDOW",phase));return;}
       if(performance.now()>=handoffUntil||++tries>120||popup.closed){stop(new LocalStop("HANDOFF_TIMEOUT",phase));return;}
-      send(message("init",{device_label:deviceLabel,mode:"initial"}));
+      send(message("init",{device_label:deviceLabel,mode:linkMode}));
     }catch{stop();}
   };
   timer=setInterval(handshake,1000);handshake();
@@ -124,7 +125,16 @@ window.addEventListener("message",async event=>{
       clearInterval(timer);phase="ready";$("status").textContent="Autoriza el vínculo en Montara cuando estés listo. Comprobaremos la conexión al pulsar; no hay que darse prisa.";return;
     }
     if(m.type==="ready")return; // identical non-mutating handshake ACK
-    if(m.type==="probe"&&phase==="ready"){
+    if(m.type==="resume"&&phase==="ready"&&linkMode==="existing"){
+      need(fields(m.body,["owner","project"])&&UUID.test(m.body.owner)&&UUID.test(m.body.project),"RPC_PROTOCOL");
+      phase="confirming";clearTimeout(linkTimer);
+      const r=await rpc("resume",m.body);
+      if(phase!=="confirming")return;
+      need(r.type==="active"&&r.body.owner===m.body.owner&&r.body.project===m.body.project,"RPC_RESPONSE");
+      $("project").textContent="Proyecto elegido en Montara: "+m.body.project;
+      phase="active";send(r);$("status").textContent="Vínculo existente autenticado por mTLS.";return;
+    }
+    if(m.type==="probe"&&phase==="ready"&&linkMode==="initial"){
       need(fields(m.body,["challenge","owner","project"])&&HEX.test(m.body.challenge)&&UUID.test(m.body.owner)&&UUID.test(m.body.project),"RPC_PROTOCOL");
       phase="probing";$("status").textContent="Comprobando que Companion sigue disponible...";
       const r=await rpc("probe",m.body);
@@ -146,7 +156,9 @@ window.addEventListener("message",async event=>{
     }
     if(m.type==="prepare-av"&&phase==="active"){
       pending=m.body;phase="consent";$("av").hidden=false;$("consent").disabled=false;
-      $("status").textContent="Autoriza los originales y el destino local.";return;
+      $("status").textContent=linkMode==="existing"?"Confirma reabrir los mismos originales y destino, y consultar un eventual intento pendiente sin repetir procesamiento.":"Autoriza los originales y el destino local.";
+      if(linkMode==="existing")$("consent").textContent="Reabrir y conciliar (sin nueva ejecución)";
+      return;
     }
     if(m.type==="assignment"&&phase==="media"){
       phase="running";$("status").textContent="Montaje autorizado en curso. No cierres Companion.";
@@ -201,7 +213,7 @@ $("consent").addEventListener("click",async()=>{
             rpc("delivered",{}).catch(()=>{});
           }
         }});
-    send(r);$("status").textContent="Cuatro originales registrados. Mezcla y montaje sólo locales.";
+    send(r);$("status").textContent=linkMode==="existing"?"Originales existentes comprobados. Mezcla y montaje sólo locales.":"Cuatro originales registrados. Mezcla y montaje sólo locales.";
   }catch(error){stop(error);}
 });
 $("preview-play").addEventListener("click",()=>{if(localPlayer?.ready)localPlayer.play().catch(()=>stop());});
