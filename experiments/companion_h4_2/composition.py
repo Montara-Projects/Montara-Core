@@ -204,7 +204,7 @@ class IntegratedCeremony:
         # Both individual operation consents additionally require explicit
         # signed local_consent from local-page dialog; no owner-supplied flag.
         self.slice=FrameSlice(self.channel,frame,preview,export_consent=lambda:True,mix=mix,mix_consent=lambda:True,
-                              existing=existing)
+                              existing=existing,managed=self.environment=="h43-physical")
         out={"scope":scope,"representations":rows}
         if existing:out["recovery"]=self.slice.reopen_work()
         return out

@@ -420,11 +420,40 @@ def installation_lock(root):
                 fcntl.flock(lock.fileno(),fcntl.LOCK_UN)
 
 
+def pending_owner_intents(association):
+    """Durable correlation only, never execution authority. No fallback on
+    incomplete/ambiguous owner request creation or assignment."""
+    directory=association.path/"owner-intents"
+    if not os.path.lexists(directory):return []
+    root=private(directory);rows=[];files={p.name for p in root.path.iterdir()}
+    require(len(files)<=2048,"owner intent capacity")
+    for filename in files:
+        stem,suffix=filename.rsplit(".",1)
+        require(stem.startswith("h42-") and uuid4_value(stem[4:]) and suffix in ("json","job","ref","done")
+                and stem+".json" in files,"owner intent journal")
+    for filename in sorted(files):
+        if not filename.endswith(".json"):continue
+        row=read(root,filename);request=filename[:-5]
+        require(set(row)=={"scope","operation","request_id","revision","digest"}
+                and row["request_id"]==request and row["operation"] in ("mix","export")
+                and uuid4_value(row["revision"]) and sha_value(row["digest"])
+                and binding_id(row["scope"])==association.path.name,"owner intent identity")
+        job=read(root,request+".job") if request+".job" in files else None
+        ref=read(root,request+".ref") if request+".ref" in files else None
+        if job is not None:require(uuid4_value(job),"owner job")
+        if ref is not None:require(validated_ref(ref)==ref and ref["job_id"]==job,"owner ref")
+        if request+".done" in files:
+            require(ref is not None and read(root,request+".done")=={"ref":ref,"state":"succeeded"},"owner terminal journal")
+        else:rows.append((root,row,ref))
+    return rows
+
 def ensure_idle_reservations(install):
     """Existing installation-wide reservation authority, under its lock."""
     for scope_dir in install.path.iterdir():
         if not sha_value(scope_dir.name):continue
-        folder=private(scope_dir).path/"reservations"
+        association=private(scope_dir)
+        require(not pending_owner_intents(association),"previous owner intent unresolved")
+        folder=association.path/"reservations"
         if not os.path.lexists(folder):continue
         reservations=private(folder)
         for file in reservations.path.glob("*.json"):
