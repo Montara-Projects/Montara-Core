@@ -165,27 +165,34 @@ class IntegratedCeremony:
     def _prepare(self):
         p=self.base.p
         check(not self.cutoff() and p.scope["environment"]==self.environment,"synthetic active scope required")
-        # Selected credential is real and still tied to the accepted scope.
-        folder,scope=p.profile.selected()
-        check(scope==p.scope,"selected credential scope changed")
+        existing=getattr(p,"mode","initial")=="existing"
+        # Selected credential is checked under the same lock as custody.
+        with installation_lock(private(p.state)):
+            folder,scope=p.profile.selected()
+            check(scope==p.scope,"selected credential scope changed")
         args=(p.host,p.port,p.trust/"server-ca.pem",folder/"device.crt",folder/"device.key",scope)
         kw={"timeout":5,"remote_service":p.service}
         cutoff=lambda:self.cutoff()
         with installation_lock(private(p.state)):
-            state=IntegratedState(p.state,scope,workspace_layout=SHORT_LAYOUT,frame_enabled=True)
-            check(not any(state.selections.path.iterdir()) and not any(state.mixes.path.iterdir()) and
-                  not any(state.attempts.path.iterdir()),"new explicit lab media context")
-            state.destination(p.export,True)
+            check(p.profile.selected()==(folder,scope),"selected credential changed")
             registration=IntegratedClient(*args,**kw,mix_enabled=True,close_at=p.close_at)
             registration.hello()
-            rows=[]
-            for path,kind,sha,size in self.sources:
-                sel=str(uuid4());local=state.selection(sel,Path(path),kind,True)
-                check((local["sha256"],local["size_bytes"])==(sha,size),"local source changed")
-                reg=state.register(registration,sel)
-                check(reg["revision"]==1 and (reg["sha256"],reg["size_bytes"],reg["kind"])==(sha,size,kind),
-                      "registered original mismatch")
-                rows.append({k:reg[k] for k in ("kind","representation_id","revision","sha256","size_bytes")})
+            if existing:
+                state=IntegratedState.open_existing(p.state,scope)
+                rows=state.reopen_originals(self.sources,p.export)
+            else:
+                state=IntegratedState(p.state,scope,workspace_layout=SHORT_LAYOUT,frame_enabled=True)
+                check(not any(state.selections.path.iterdir()) and not any(state.mixes.path.iterdir()) and
+                      not any(state.attempts.path.iterdir()),"new explicit lab media context")
+                state.destination(p.export,True)
+                rows=[]
+                for path,kind,sha,size in self.sources:
+                    sel=str(uuid4());local=state.selection(sel,Path(path),kind,True)
+                    check((local["sha256"],local["size_bytes"])==(sha,size),"local source changed")
+                    reg=state.register(registration,sel)
+                    check(reg["revision"]==1 and (reg["sha256"],reg["size_bytes"],reg["kind"])==(sha,size,kind),
+                          "registered original mismatch")
+                    rows.append({k:reg[k] for k in ("kind","representation_id","revision","sha256","size_bytes")})
         preview_peer=IntegratedClient(*args,**kw,mix_enabled=True,close_at=p.close_at)
         frame_peer=IntegratedClient(*args,**kw,mix_enabled=True,frame_enabled=True,close_at=p.close_at)
         mix_peer=IntegratedClient(*args,**kw,mix_enabled=True,close_at=p.close_at)
@@ -196,10 +203,23 @@ class IntegratedCeremony:
             preview_closed=lambda:preview.closed,preview_authority=lambda:preview.last_authorized)
         # Both individual operation consents additionally require explicit
         # signed local_consent from local-page dialog; no owner-supplied flag.
-        self.slice=FrameSlice(self.channel,frame,preview,export_consent=lambda:True,mix=mix,mix_consent=lambda:True)
-        return {"scope":scope,"representations":rows}
+        self.slice=FrameSlice(self.channel,frame,preview,export_consent=lambda:True,mix=mix,mix_consent=lambda:True,
+                              existing=existing)
+        out={"scope":scope,"representations":rows}
+        if existing:out["recovery"]=self.slice.reopen_work()
+        return out
     def dispatch(self,packet):
         check(not self.cutoff(),"window closed")
+        if getattr(self.base.p,"mode","initial")=="existing":
+            if self.base.phase=="idle" and packet.get("type")=="info":
+                reply=self.base.dispatch(packet);reply["body"]["mode"]="existing";return reply
+            if self.base.phase=="ready" and packet.get("type")=="resume":
+                check(packet==self.accepted.message(self.channel,"resume",packet["body"]),"existing resume packet")
+                self.base.phase="confirming"
+                scope=self.base.p.resume(packet["body"])
+                self.base.phase="active"
+                return self.accepted.message(self.channel,"active",scope)
+            check(packet.get("type") not in {"probe","invite","certificate"},"existing cannot invite")
         if self.base.phase=="active" and packet.get("type")=="prepare-av":
             check(packet==self.accepted.message(self.channel,"prepare-av",{"scope":self.base.p.scope}),"media scope")
             self.base.phase="registering"

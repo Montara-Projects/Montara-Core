@@ -4,7 +4,7 @@ Never register a mix as an original. Both preview and export use registry().
 import os
 from client import check,uuid4_value,sha_value,validated_ref
 from local import Registry,derived_binding,regular,hash_stream
-from lifecycle import (State,private,read,write,child,SHORT_LAYOUT,short_workspace_record,
+from lifecycle import (State,private,read,write,child,binding_id,SHORT_LAYOUT,short_workspace_record,
                        resolve_short_workspace,admit_short_workspace,ensure_idle_reservations)
 from montara_core.domain.companion import envelope_digest
 from integrated_client import validate_mix_envelope
@@ -17,6 +17,74 @@ class IntegratedState(State):
         super().__init__(*args,**kwargs)
         self.mixes=child(self.root,"mix-attempts")
         self.derived=child(self.root,"derived-masters")
+    @classmethod
+    def open_existing(cls,install,scope):
+        """Read exact existing binding without State constructor mkdir/write."""
+        self=cls.__new__(cls)
+        self.install=private(install);self.scope=scope
+        self.workspace_layout=SHORT_LAYOUT;self.frame_enabled=True
+        self.root=private(self.install.path/binding_id(scope))
+        check(read(self.root,"scope.json")==scope,"existing state scope")
+        for attr,name in (("selections","selections"),("attempts","attempts"),("work","work"),
+                          ("reservations","reservations"),("mixes","mix-attempts"),("derived","derived-masters")):
+            setattr(self,attr,private(self.root.path/name))
+        return self
+
+    def reopen_originals(self,sources,export):
+        from pathlib import Path
+        from client import exact_dict
+        rows=[];used=set()
+        dest=private(export)
+        check(read(self.root,"destination.json")=={"root":str(dest.path),"identity":list(dest.identity)}
+              and dest.identity[0]==self.install.identity[0],"existing destination")
+        files=list(self.selections.path.iterdir())
+        names={p.name for p in files}
+        check(len(names)==8 and all(p.suffix in (".json",".registered") and uuid4_value(p.stem) for p in files)
+              and {p.stem for p in files if p.suffix==".json"}=={p.stem for p in files if p.suffix==".registered"},
+              "existing original selection journals")
+        regs=[]
+        for path,kind,sha,size in sources:
+            match=[]
+            for file in files:
+                if file.suffix!=".registered":continue
+                sel=read(self.selections,file.stem+".json");reg=read(self.selections,file.name)
+                check(exact_dict(sel,{"selection_id","root","identity","filename","kind","sha256","size_bytes"})
+                      and sel["selection_id"]==file.stem and
+                      exact_dict(reg,{"representation_id","revision","sha256","size_bytes","kind","role","location_id"})
+                      and uuid4_value(reg["representation_id"]) and uuid4_value(reg["location_id"]) and
+                      reg["revision"]==1 and reg["role"]=="original","registered selection")
+                if Path(sel["root"])/sel["filename"]==Path(path):
+                    check((sel["kind"],sel["sha256"],sel["size_bytes"])==(kind,sha,size) and
+                          (reg["kind"],reg["sha256"],reg["size_bytes"])==(kind,sha,size),"existing original changed")
+                    match.append(reg)
+            check(len(match)==1 and match[0]["representation_id"] not in used,"existing source path/identity")
+            reg=match[0];used.add(reg["representation_id"]);regs.append(reg)
+            rows.append({k:reg[k] for k in ("kind","representation_id","revision","sha256","size_bytes")})
+        check(len(rows)==4 and len({x["location_id"] for x in regs})==4,"existing originals distinct")
+        self.registry(regs) # exact directory identity and rehash, no registration
+        return rows
+
+    def restore_mix(self,peer,choice):
+        from mix_session import mix_choice,exact_receipt
+        from client import exact_dict
+        check(exact_dict(choice,{"scope","mix_revision_id","mix_plan_sha256","binding"}),"restore mix correlation")
+        b=binding(choice["binding"])
+        check(choice["scope"]==self.scope and b["mix_revision_id"]==choice["mix_revision_id"]
+              and b["mix_plan_sha256"]==choice["mix_plan_sha256"],"restore mix binding")
+        row=read(self.derived,b["representation_id"]+".json")
+        root=self.mix_root(row["ref"]["id"]);rec=self.mix_record(root)
+        verified=read(root,"verified.json")
+        check(exact_receipt(rec,verified,row["receipt"])==b and read(root,"receipt.json")==row["receipt"] and
+              read(self.reservations,rec["ref"]["id"]+".released")=={"reason":"published"},"retained receipt")
+        peer.hello()
+        check(peer.read_mix_binding(b["mix_revision_id"])=={"scope":self.scope,"binding":b,"manifest":row["manifest"]},
+              "retained master authority")
+        source={**{k:b[k] for k in ("representation_id","sha256","size_bytes")},"kind":"audio",
+                "role":"derived-master","revision":1,"mix_binding":b,
+                "catalog_location_ids":[row["receipt"]["location"]["id"]]}
+        self.registry([source])
+        return choice
+
     def ensure_idle_reservations(self):
         ensure_idle_reservations(self.install)
     def mix_root(self,attempt):

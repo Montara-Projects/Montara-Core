@@ -41,10 +41,12 @@ def config_shape(value,now,*,target):
     # Legacy schema1 remains the original test fixture. Schema2 names a
     # stable association, not a session/attempt namespace or a caller path.
     schema=value.get("schema")
-    expected=CONFIG_FIELDS|({"association_id"} if schema==2 else set())
+    mode=value.get("mode","initial")
+    expected=CONFIG_FIELDS|({"association_id","mode"} if schema==2 else set())|({"device_id"} if mode=="existing" else set())
     check((fields(value,expected) or fields(value,expected|{"pilot_endpoint"})) and
           type(schema) is int and schema in (1,2) and
-          (schema==1 or uuid4_value(value["association_id"])) and
+          (schema==1 and mode=="initial" or schema==2 and uuid4_value(value["association_id"]) and mode in ("initial","existing")
+           and (mode=="initial" or uuid4_value(value["device_id"]))) and
           value["platform"]==target and target in ("win32","darwin") and
           value["environment"]==ENV and uuid4_value(value["owner"]) and uuid4_value(value["project"]),
           "physical synthetic configuration")
@@ -149,6 +151,7 @@ class NativePhysical:
             check(fs.get("FilesystemType")=="apfs","local APFS required")
         self.profiles=private(root/"wan-profiles")
         self.trust=private(root/"h43-trust").path
+        self.mode=config.get("mode","initial")
         association=config.get("association_id")
         # No attempt number, overlay or arbitrary destination supplied by web.
         # The explicit association is reused for this device's lifecycle.
@@ -164,13 +167,46 @@ class NativePhysical:
               private(self.state).identity[0]==self.root.identity[0],"stable installation state")
         self.scope=None;self.choice=None;self.profile=None;self.invite=None
         with installation_lock(private(self.state)):
-            self.fresh()
+            if self.mode=="initial":self.fresh()
+            else:self.existing_profile()
         window_anchors(self.trust,config["anchors"],self.close_at)
         check_workspace_path_budget(self.state/"w"/"00000000-0000-4000-8000-000000000000")
         # Same complete MIX admission policy used before assignment.
         check_mix_admission_paths(self.state,self.state/("0"*64),
                                   "00000000-0000-4000-8000-000000000000")
+    def existing_profile(self):
+        from credentials import CredentialProfile
+        from lifecycle import binding_id,read
+        check(self.mode=="existing","explicit existing association")
+        folder=private(self.folder);export=private(self.export)
+        profile=CredentialProfile(folder.path,self.state,self.trust/"server-ca.pem",
+                                  self.trust/"client-ca.pem",self.service)
+        selected,scope=profile.selected()
+        expected={"owner":self.owner,"project":self.project,"device":self.config["device_id"],
+                  "origin":self.origin,"environment":self.environment}
+        check(scope==expected,"existing credential scope")
+        assoc=private(self.state/binding_id(scope))
+        check(read(assoc,"scope.json")==scope and
+              read(assoc,"destination.json")=={"root":str(export.path),"identity":list(export.identity)} and
+              export.identity[0]==self.root.identity[0],"existing destination identity")
+        return profile,selected,scope
+
+    def resume(self,body):
+        from integrated_client import IntegratedClient,MIX_CAP
+        check(body=={"owner":self.owner,"project":self.project} and self.close_at-time.time()>360,
+              "existing explicit owner/project/window")
+        with installation_lock(private(self.state)):
+            window_anchors(self.trust,self.config["anchors"],self.close_at)
+            profile,folder,scope=self.existing_profile()
+            peer=IntegratedClient(self.host,self.port,self.trust/"server-ca.pem",folder/"device.crt",
+                                  folder/"device.key",scope,timeout=5,remote_service=self.service,
+                                  mix_enabled=True,close_at=self.close_at)
+            check(peer.hello()["scope"]==scope and MIX_CAP in peer.negotiated,"existing device not active")
+            self.profile,self.scope=profile,scope
+        return scope
+
     def fresh(self):
+        check(self.mode=="initial","new association requires initial mode")
         check(not os.path.lexists(self.folder) and not os.path.lexists(self.export),"existing association requires explicit resume")
         ensure_idle_reservations(private(self.state))
     def probe(self,body):
