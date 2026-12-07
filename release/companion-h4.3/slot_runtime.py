@@ -72,13 +72,22 @@ def preflight(expected_manifest,*,seal_sha=None):
     protected.verify_slot_manifest(m)
     protected.verify_wheel(SLOT/"wheels"/protected.WHEEL)
     protected.verify_provenance(HERE/"protected-bundle-manifest.json")
-    need(m["format"]==5 and m["scope"]=="private-synthetic-windows" and
+    need(m["format"]==6 and m["scope"]=="private-synthetic-windows" and
          m["core_commit"]==CORE and m["core_tree"]==TREE and m["layout"]=="short-v1" and
          m["baseline_seal_sha256"]==BASE_SEAL and m["runtime"]==target() and m["tools"]==tools(),
          "manifest profile")
+    compatibility=m["compatibility"]
+    need(set(compatibility)=={"protocol","capabilities","mix_workspace","owner_assets","local_bundle_sha256"} and
+         compatibility["protocol"]==1 and
+         compatibility["capabilities"]==["lifecycle.v1","mix.pcm.v1","export.stage-frame-v1"] and
+         compatibility["mix_workspace"]=="short-v1" and
+         set(compatibility["owner_assets"])=={"index.html","owner.js","frame-editor.js","mix-levels.js","montara.css"} and
+         all(isinstance(v,str) and len(v)==64 and all(c in "0123456789abcdef" for c in v) for v in compatibility["owner_assets"].values()) and
+         compatibility["local_bundle_sha256"]==m["files"]["app/companion_h4_2/local-bundle.js"]["sha256"],
+         "installed compatibility manifest")
     if seal_sha is not None:
         p=SLOT/"installed.json";native.verify_private(p);s=read(p)
-        need(sha(p)==seal_sha and s["format"]==5 and s["manifest_sha256"]==expected_manifest and
+        need(sha(p)==seal_sha and s["format"]==6 and s["manifest_sha256"]==expected_manifest and
              s["files"]==inventory(SLOT,native),"sealed candidate inventory")
     for rel,row in m["files"].items():
         from package_helper import filename
@@ -94,7 +103,7 @@ def preflight(expected_manifest,*,seal_sha=None):
         mod=importlib.import_module(name)
         need(Path(mod.__file__).resolve().is_relative_to(site),"dependency imported outside slot")
     for name,folder in (("client","companion_h3_3"),("lifecycle","companion_h3_3"),("credentials","companion_h3_3"),
-                        ("local","companion_h3_2"),("composition","companion_h4_2"),("mix_session","companion_h4_2"),
+                        ("local","companion_h3_2"),("composition","companion_h4_2"),("local_page","companion_h4_2"),("mix_session","companion_h4_2"),
                         ("mix_pcm","av_h4_2")):
         mod=importlib.import_module(name)
         need(Path(mod.__file__).resolve()==APP/folder/(name+".py"),"client import outside slot")

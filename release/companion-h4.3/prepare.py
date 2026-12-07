@@ -47,10 +47,10 @@ def payload_paths():
         ("companion_h3_2",("local.py","native_fs.py")),
         ("companion_h3_3",("client.py","credentials.py","lifecycle.py","pairing.py")),
         ("companion_h4_2",("composition.py","integrated_client.py","integrated_state.py","mix_session.py",
-            "frame_session.py","preview.py","slice.py","owner-bridge.js","preview-player.js")),
+            "frame_session.py","preview.py","slice.py","local_page.py","local-page.html")),
         ("av_h4_2",("mix_pcm.py",))):
         for name in names:result["app/"+folder+"/"+name]=RECIPE/"experiments"/folder/name
-    for name in ("bridge.py","local.js","local.html"):result["app/h41/"+name]=RECIPE/"release/companion-h4.1"/name
+    for name in ("bridge.py",):result["app/h41/"+name]=RECIPE/"release/companion-h4.1"/name
     for name in ("physical.py","slot_runtime.py","launch.py","protected_release.py","protected-bundle-manifest.json"):result["app/h43/"+name]=HERE/name
     result["app/h43/package_helper.py"]=RECIPE/"release/companion-h3.10-wan/package.py"
     return result
@@ -220,10 +220,19 @@ def build(a,ctx,plan,found,update):
             need(len(names)==len(set(names)) and set(names)==set(expected) and
                  all(hashlib.sha256(z.read(n)).hexdigest()==expected[n] for n in names),"Core wheel exact source")
         members=payload_paths();members["wheels/"+cw.name]=cw
+        local_page=load("work009_local_page",RECIPE/"experiments/companion_h4_2/local_page.py")
+        bundle=scratch/"local-bundle.js"
+        durable(bundle,local_page.build_local_bundle(RECIPE/"experiments/companion_h4_2"),native)
+        members["app/companion_h4_2/local-bundle.js"]=bundle
         files={rel:{"bytes":p.stat().st_size,"sha256":sha(p)} for rel,p in sorted(members.items())}
         versions={k:{"version":v["version"],"sha256":v["sha256"],"bytes":v["bytes"],"file":p.name} for k,(p,v) in found.items()}
         versions["montara-core"]={"version":pkg.wheel_info(cw)["version"],"sha256":sha(cw),"bytes":cw.stat().st_size,"file":cw.name}
-        manifest={"format":5,"scope":"private-synthetic-windows","layout":"short-v1","core_commit":CORE,"core_tree":TREE,
+        owner_assets={name:sha(RECIPE/"experiments/owner_h4_3"/name) for name in
+                      ("index.html","owner.js","frame-editor.js","mix-levels.js","montara.css")}
+        manifest={"format":6,"scope":"private-synthetic-windows","layout":"short-v1","core_commit":CORE,"core_tree":TREE,
+            "compatibility":{"protocol":1,"capabilities":["lifecycle.v1","mix.pcm.v1","export.stage-frame-v1"],
+                             "mix_workspace":"short-v1","owner_assets":owner_assets,
+                             "local_bundle_sha256":files["app/companion_h4_2/local-bundle.js"]["sha256"]},
             "core_manifest_sha256":protected.MANIFEST_SHA256,
             "recipe_commit":a.recipe_commit,"recipe_tree":a.recipe_tree,"baseline_seal_sha256":OLD_SEAL,
             "release_decision_sha256":a.closure_sha256,"runtime":runtime,"tools":tools,"wheels":versions,"files":files}
@@ -250,10 +259,10 @@ def build(a,ctx,plan,found,update):
              pkg.inventory(old,native)==read(old/"installed.json")["files"],"historic evidence changed")
         selector.checkout(RECIPE,a.recipe_commit,a.recipe_tree)
         inventory=pkg.inventory(slot,native)
-        durable(slot/"installed.json",enc({"format":5,"manifest_sha256":digest,"files":inventory}),native)
+        durable(slot/"installed.json",enc({"format":6,"manifest_sha256":digest,"files":inventory}),native)
         seal=sha(slot/"installed.json")
         need(pkg.inventory(slot,native)==inventory,"new seal changed");space()
-        durable(update/"candidate-h43.json",enc({"format":5,"manifest_sha256":digest,"seal_sha256":seal,
+        durable(update/"candidate-h43.json",enc({"format":6,"manifest_sha256":digest,"seal_sha256":seal,
              "recipe_commit":a.recipe_commit,"recipe_tree":a.recipe_tree,"scope":"private-synthetic-windows",
              "activation":"NOT_AUTHORIZED"}),native)
         print("H43_CANDIDATE_PREPARED=PASS; AV=0; ACTIVATION=NO; MANIFEST="+digest+"; SEAL="+seal,flush=True)
@@ -264,7 +273,7 @@ def verify_candidate(a,ctx,update):
     need(pkg.HEX.fullmatch(a.manifest_sha256) and pkg.HEX.fullmatch(a.seal_sha256),"candidate digests")
     record=update/"candidate-h43.json";native.verify_private(record)
     row=read(record)
-    need(row=={"format":5,"manifest_sha256":a.manifest_sha256,"seal_sha256":a.seal_sha256,
+    need(row=={"format":6,"manifest_sha256":a.manifest_sha256,"seal_sha256":a.seal_sha256,
                "recipe_commit":a.recipe_commit,"recipe_tree":a.recipe_tree,"scope":"private-synthetic-windows",
                "activation":"NOT_AUTHORIZED"},"candidate record")
     slot=a.root/"slots"/a.manifest_sha256
@@ -276,9 +285,15 @@ def verify_candidate(a,ctx,update):
     protected.verify_wheel(slot/"wheels"/protected.WHEEL)
     protected.verify_provenance(slot/"app/h43/protected-bundle-manifest.json")
     need(sha(manifest)==a.manifest_sha256 and sha(seal)==a.seal_sha256 and
-         s["format"]==5 and s["manifest_sha256"]==a.manifest_sha256 and
+         s["format"]==6 and s["manifest_sha256"]==a.manifest_sha256 and
          m["recipe_commit"]==a.recipe_commit and m["recipe_tree"]==a.recipe_tree and
          s["files"]==pkg.inventory(slot,native),"candidate verification")
+    local_page=load("work009_local_page_verify",RECIPE/"experiments/companion_h4_2/local_page.py")
+    bundle=slot/"app/companion_h4_2/local-bundle.js"
+    need(bundle.read_bytes()==local_page.build_local_bundle(RECIPE/"experiments/companion_h4_2") and
+         m["compatibility"]["local_bundle_sha256"]==sha(bundle),"sealed static local bundle")
+    need(m["compatibility"]["owner_assets"]=={name:sha(RECIPE/"experiments/owner_h4_3"/name) for name in
+         ("index.html","owner.js","frame-editor.js","mix-levels.js","montara.css")},"owner asset identity")
     for rel,source in payload_paths().items():
         need(m["files"][rel]=={"bytes":source.stat().st_size,"sha256":sha(source)} and
              s["files"][rel]==m["files"][rel],"installed source identity")

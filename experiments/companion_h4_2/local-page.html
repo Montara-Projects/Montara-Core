@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="es"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Montara Companion</title>
+<body data-profile="@@PROFILE@@" data-device-label="@@DEVICE_LABEL@@" data-owner-origin="@@OWNER_ORIGIN@@">
+<h1>Montara Companion</h1>
+<p id="status" role="status">Comprobando la instalación...</p>
+<p id="device"></p>
+<p><a id="login" target="_blank" rel="noopener noreferrer" hidden>Iniciar sesión en Montara si es necesario</a></p>
+<button id="open" disabled>Abrir Stage (sesión ya autenticada)</button>
+<section id="av" hidden><h2>Montaje sintético de una receta editable</h2>
+<p>Se utilizarán dos cámaras y dos pistas PCM sintéticas consentidas. El máster será derivado por Mixer. No se subirán archivos.</p>
+@@SOURCE_LABELS@@
+<p>Confirma los originales y el destino local.</p>
+<p id="project"></p><p id="destination"></p>
+<button id="consent" disabled>Autorizar proyecto, originales, destino local y montaje</button></section>
+<section id="preview-controls" hidden>
+<h2>Previa local</h2><video id="preview-video" muted preload="auto"></video><audio id="preview-audio" preload="auto"></audio>
+<button id="preview-play">Reproducir</button><button id="preview-pause">Pausa</button>
+<label>Fotograma <input id="preview-seek" type="range" min="0" max="0" value="0" step="1"></label>
+</section>
+<section id="mix-local-consent" hidden>
+<h2>Autorizar mezcla local</h2><p id="mix-local-summary"></p>
+<button id="mix-local-approve" disabled>Autorizar esta mezcla</button>
+<button id="mix-local-deny" disabled>Cancelar mezcla</button></section><p id="result"></p>
+<p>El vínculo se autoriza en Montara. No copies certificados ni códigos. Si el navegador bloquea la conexión, conserva el estado; no repitas el alta.</p>
+@@LOCAL_SCRIPT@@</body></html>
