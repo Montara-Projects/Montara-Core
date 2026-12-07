@@ -32,6 +32,7 @@ class Existing(unittest.TestCase):
         self.choice=self.f.choice;self.record=self.f.record
         self.export=fixture.mkdir(self.f.root/"export")
         self.state.destination(self.export,True)
+        with installation_lock(self.state.install):pass # existing permanent lock
         rows=[]
         for i in range(2):
             path=self.f.root/(str(i)+".mp4");path.write_bytes(b"synthetic-camera"+bytes([i]));fixture.own(path)
