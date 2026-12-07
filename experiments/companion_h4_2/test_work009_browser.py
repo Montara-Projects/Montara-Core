@@ -105,21 +105,21 @@ def main():
                         context=browser.new_context(ignore_https_errors=True)
                         local_page=context.new_page()
                         local_page.goto("http://127.0.0.1:"+str(local.server_port)+"/#"+key.hex()+"-"+channel)
-                        local_page.wait_for_function("phase==='info'")
+                        local_page.locator("#open:enabled").wait_for(timeout=15000)
                         body=local_page.locator("script").text_content()
                         assert hashlib.sha256(body.encode()).digest()==hashlib.sha256(bundle).digest()
                         assert local_page.locator("body").get_attribute("data-profile")=="native"
                         with context.expect_page(timeout=15000) as opened:
                             local_page.locator("#open").click(no_wait_after=True)
                         stage=opened.value
-                        local_page.wait_for_function("phase==='ready'",timeout=15000)
+                        local_page.get_by_text("Autoriza el vínculo en Montara cuando estés listo.",exact=False).wait_for(timeout=15000)
                         assert css_started.wait(3) and not css_release.is_set()
                         assert calls==["info","ready"]
                         # No project name special case, authenticated history
                         # read by latest and exact ID, no old device adoption.
                         css_release.set()
                         stage.locator("#choose-project").click(timeout=15000)
-                        stage.wait_for_function("phase==='ready'")
+                        stage.locator("#link:enabled").wait_for(timeout=15000)
                         assert stage.evaluate("project.name")=="Proyecto normal"
                         assert stage.evaluate("latestMix()")["id"]==mix_id
                         assert reads==[None,mix_id]
