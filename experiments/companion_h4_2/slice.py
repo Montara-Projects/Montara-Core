@@ -4,7 +4,7 @@ Trusted launcher supplies clients/State/admitted adapter. Old physical
 launcher does not import this module. Reuse H4.1 authenticated Rpc/handler
 and opener; no second transport, no server-side media proxy.
 """
-from client import check,validated_ref,uuid4_value,sha_value
+from client import check,validated_ref,uuid4_value,sha_value,ChannelRejected
 from lifecycle import (installation_lock,read,write,private,child,exact_record,finish,ensure_idle_reservations,
                        pending_owner_intents)
 from pathlib import Path
@@ -98,7 +98,11 @@ class FrameSlice:
             else:owner_ref=None
             ref=pending[0] if pending else assigned[0]["ref"] if assigned else owner_ref
             check(ref is not None and (owner_ref is None or ref==owner_ref),"owner/ref changed")
-            status=peer.status(ref)
+            try:status=peer.status(ref)
+            except ChannelRejected:
+                if not intents or assigned or pending:raise
+                self.phase="recovery"
+                return {"ref":ref,"request_id":intent["request_id"],"state":"unknown","journal":False}
             check(status["ref"]==ref and (not assigned or assigned[0]==status),"discovery/status identity")
             request=status["request_id"]
             mid=state.mixes.path/ref["id"]

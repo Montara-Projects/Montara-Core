@@ -171,8 +171,8 @@ window.addEventListener("message",async event=>{
     stop();
   }catch(error){stop(error);}
 });
-$("consent").addEventListener("click",async()=>{
-  if(phase!=="consent"||busy)return;
+$("consent").addEventListener("click",async event=>{
+  if(phase!=="consent"||busy||pageProfile==="native"&&(!event.isTrusted||document.visibilityState!=="visible"||!document.hasFocus()))return;
   $("consent").disabled=true;phase="registering";
   try{
     const r=await rpc("prepare-av",pending);need(r.type==="media");
@@ -194,13 +194,13 @@ $("consent").addEventListener("click",async()=>{
     if(pageProfile==="native"){
       localMixConsent=new LocalMixConsent({panel:$("mix-local-consent"),summary:$("mix-local-summary"),
         approve:$("mix-local-approve"),deny:$("mix-local-deny"),
-        alive:()=>phase==="media"&&popup&&!popup.closed&&integrated?.phase==="mix-preparing"});
+        alive:()=>phase==="media"&&popup&&!popup.closed&&["mix-preparing","preview-pending","preparing"].includes(integrated?.phase)});
     }
     integrated=new FrameOwnerBridge({origin,popup,channel,scope:r.body.scope,rpc,player:localPlayer,
-        askPreview:async()=>window.confirm("Autorizar esta previa local de la revisión guardada"),
+        askPreview:b=>localMixConsent?localMixConsent.ask(b,"preview"):window.confirm("Autorizar esta previa local de la revisión guardada"),
         askMix:b=>localMixConsent?localMixConsent.ask(b):window.confirm("Autorizar esta revisión de mezcla local"),
         cancelMixConsent:()=>localMixConsent?.cancel(),
-        askExport:async()=>window.confirm("Autorizar el montaje local de la misma revisión de previa"),
+        askExport:b=>localMixConsent?localMixConsent.ask(b,"export"):window.confirm("Autorizar el montaje local de la misma revisión de previa"),
         onStop:reason=>{
           stop(new LocalStop("LOCAL_STATE",phase));
           if(reason)$("status").textContent+=" Diagnostico local: "+reason+".";

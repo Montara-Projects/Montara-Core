@@ -64,6 +64,7 @@ class FrameOwnerBridge{
         if(!this.fields(b,["scope","recipe_revision_id","snapshot_sha256"])||!this.same(b))
           throw Error("PREVIEW_STOP");
         const before=this.phase;++this.serial;this.phase="preview-closing";
+        if(before==="preview-pending"&&this.cancelMixConsent)this.cancelMixConsent();
         if(before!=="preview-pending"&&await this.player.stop()!==true)throw Error("PREVIEW_CLOSE");
         this.phase="media";this.send("preview-stopped",this.choice);this.choice=null;return true;
       }
@@ -135,14 +136,20 @@ class LocalMixConsent {
     this.hide();
   }
   hide(){this.panel.hidden=true;this.approve.disabled=true;this.deny.disabled=true;this.summary.textContent="";}
-  ask(choice){
-    if(this.pending||!this.alive())return Promise.resolve(false);
-    this.summary.textContent="Revision "+choice.mix_revision_id.slice(0,8)+" / plan "+choice.mix_plan_sha256.slice(0,12)+
-      ". Autoriza solo esta revision y los originales ya consentidos. No se subiran archivos.";
+  ask(choice,operation="mix"){
+    if(this.pending||!this.alive()||!["mix","preview","export"].includes(operation))return Promise.resolve(false);
+    const id=operation==="mix"?choice.mix_revision_id:choice.recipe_revision_id;
+    const hash=operation==="mix"?choice.mix_plan_sha256:choice.snapshot_sha256;
+    if(typeof id!=="string"||typeof hash!=="string")return Promise.resolve(false);
+    const label={mix:"mezcla",preview:"previa",export:"exportación"}[operation];
+    this.summary.textContent="Autoriza "+label+" de la revisión "+id.slice(0,8)+" / "+hash.slice(0,12)+
+      ". Sólo originales consentidos. No se subirán archivos.";
+    this.approve.textContent="Autorizar "+label;this.deny.textContent="Cancelar "+label;
     this.panel.hidden=false;this.approve.disabled=false;this.deny.disabled=false;
-    const until=this.clock()+this.budget;
+    const budget=operation==="preview"?Math.min(this.budget,15000):this.budget;
+    const until=this.clock()+budget;
     return new Promise(resolve=>{
-      this.pending={resolve,until,timer:setTimeout(()=>this.finish(false),this.budget)};
+      this.pending={resolve,until,timer:setTimeout(()=>this.finish(false),budget)};
     });
   }
   decide(event,approved){
