@@ -35,6 +35,7 @@ jobs:
       - if: runner.os == 'Windows'
         run: python -m pip install pywin32==311
       - run: python -B experiments/companion_h4_2/test_work009_workspace.py
+      - run: python -B experiments/companion_h4_2/test_work009_existing.py
   browser:
     runs-on: windows-2022
     timeout-minutes: 10
