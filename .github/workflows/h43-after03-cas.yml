@@ -1,0 +1,40 @@
+name: H4.3 after03 historical MIX CAS focal
+on:
+  push:
+    branches: ['archi-003/h43-after03-cas-focal']
+permissions:
+  contents: read
+jobs:
+  continuity:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12.12'
+      - name: Exact installed source and test-only delta
+        run: |
+          set -eu
+          test "$(id -u)" -ne 0
+          test "$(git rev-parse HEAD^)" = "5895e883e21d3cb3e59f154c832cb8e6016428a1"
+          test "$(git rev-parse HEAD^1^{tree})" = "94c8678e72a21401975fdcf080f8e67a0df61945"
+          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf '%s\n' '.github/workflows/h43-after03-cas.yml' 'tests/test_h43_after03_cas.py')"
+      - name: Install unchanged Core
+        run: |
+          set -eu
+          python -m venv "$RUNNER_TEMP/h43-venv"
+          p="$RUNNER_TEMP/h43-venv/bin/python"
+          "$p" -m pip install setuptools==75.8.2 wheel==0.45.1
+          "$p" -m pip install cryptography==50.0.2 cffi==2.1.1 pycparser==3.12
+          "$p" -m pip install --no-build-isolation --no-deps .
+          "$p" -m pip check
+      - name: Only after03 historical CAS (no AV)
+        run: |
+          set -eu
+          source="$GITHUB_WORKSPACE"
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/h43-venv/bin/python" -I -B -m unittest discover -s "$source/tests" -p test_h43_after03_cas.py -v
