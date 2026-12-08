@@ -9,6 +9,8 @@ const CODE=/^[A-Za-z0-9_-]{43}$/;
 const ENV="h43-physical";
 const LABELS=new Set(["Companion Windows","Companion Mac","Companion laboratorio Linux"]);
 let deviceLabel=null,linkMode=null;
+const FLOW="ui-flow-v2";
+let flowV2=false,flowCutoff=0,flowMono=0,flowSerial=0,flowRequest=null,queuedClose=null;
 const SCOPE=["owner","project","device","origin","environment"];
 const REF=["job_id","id","generation","task_id"];
 let peer=null, peerOrigin=null, channel=null;
@@ -38,8 +40,8 @@ let deadlineTimer=null;
 const PROBE_BUDGET_MS=10000;
 let probeChallenge=null, probeUntil=0, inviteStep=null;
 const LOCAL_PHASES=new Set("idle info ready armed preparing csr confirming active registering media running result delivered stop opening handshake probing consent".split(" "));
-const LOCAL_CODES=new Set("HANDOFF_TIMEOUT WINDOW_CLOSED PROBE_WINDOW PROBE_EXPIRED PROBE_STATE PROBE_LOCK PROFILE_EXISTS INVITE_WINDOW INVITE_INVALID SCOPE_MISMATCH BEGIN_LOCK PROFILE_CREATE PROFILE_PREPARE RPC_PROTOCOL RPC_NETWORK RPC_HTTP RPC_MAC RPC_RESPONSE LOCAL_STATE OWNER_STOP POPUP_UNAVAILABLE UNEXPECTED".split(" "));
-const OWNER_CODES=new Set("SESSION_PRE_PROBE PROBE_SEND PROBE_TIMEOUT PROBE_INVALID PROBE_EXPIRED SESSION_PRE_INVITE INVITE_HTTP_CONTEXT SESSION_POST_INVITE INVITE_RESPONSE INVITE_SEND CSR_TIMEOUT PEER_CLOSED LOCAL_STOP LOCAL_STOP_UNKNOWN MASTER_NOT_CURRENT UNEXPECTED".split(" "));
+const LOCAL_CODES=new Set("HANDOFF_TIMEOUT WINDOW_CLOSED PROBE_WINDOW PROBE_EXPIRED PROBE_STATE PROBE_LOCK PROFILE_EXISTS INVITE_WINDOW INVITE_INVALID SCOPE_MISMATCH BEGIN_LOCK PROFILE_CREATE PROFILE_PREPARE RPC_PROTOCOL RPC_NETWORK RPC_HTTP RPC_MAC RPC_RESPONSE LOCAL_STATE OWNER_STOP POPUP_UNAVAILABLE UNEXPECTED PREVIEW_REQUEST PREVIEW_CONSENT PREVIEW_STOP PREVIEW_CLOSE PREVIEW_EXPIRED PREVIEW_MEDIA PREVIEW_RECHECK EXPORT_REQUEST EXPORT_CONSENT EXPORT_READY FLOW_PROTOCOL".split(" "));
+const OWNER_CODES=new Set("SESSION_PRE_PROBE PROBE_SEND PROBE_TIMEOUT PROBE_INVALID PROBE_EXPIRED SESSION_PRE_INVITE INVITE_HTTP_CONTEXT SESSION_POST_INVITE INVITE_RESPONSE INVITE_SEND CSR_TIMEOUT PEER_CLOSED LOCAL_STOP LOCAL_STOP_UNKNOWN MASTER_NOT_CURRENT UNEXPECTED RESUME_SESSION RESUME_HELLO RESUME_SESSION_POST PREVIEW_REQUEST PREVIEW_OPEN_TIMEOUT PREVIEW_READY_SESSION PREVIEW_STOP_SESSION_PRE PREVIEW_STOP_SEND PREVIEW_CLOSE_TIMEOUT PREVIEW_CLOSE_ACK PREVIEW_STOP_SESSION_POST PREVIEW_CLOSE_UNCERTAIN PREVIEW_AUTHORITY_CHANGED EXPORT_REQUEST EXPORT_PREPARE_TIMEOUT EXPORT_READY FLOW_PROTOCOL FLOW_WINDOW_CLOSED".split(" "));
 function probeFresh(){return probeChallenge!==null&&performance.now()<probeUntil;}
 function requireFresh(){if(!probeFresh()){inviteStep="PROBE_EXPIRED";need(false);}}
 function localStop(b){
@@ -99,15 +101,31 @@ function send(type,body){
     peer.postMessage({v:1,channel,type,body},peerOrigin);
 }
 function clearTimer(){if(deadlineTimer!==null){clearTimeout(deadlineTimer);deadlineTimer=null;}}
+function flowRemaining(){return Math.min(flowCutoff*1000-Date.now(),flowMono-performance.now());}
+function newFlow(kind,choice){
+    need(flowV2&&flowRemaining()>0&&!flowRequest);
+    const q={...choice,serial:++flowSerial};
+    flowRequest={kind,choice:q};return q;
+}
+function flowBase(b){return {scope:b.scope,recipe_revision_id:b.recipe_revision_id,snapshot_sha256:b.snapshot_sha256};}
+function sameFlow(b,extra=[]){
+    return flowRequest&&fields(b,["scope","recipe_revision_id","snapshot_sha256","serial",...extra])&&
+        b.serial===flowRequest.choice.serial&&sameCorrelation(flowBase(b),flowBase(flowRequest.choice));
+}
+function waitHuman(next){need(flowRemaining()>0);waitFor(next,Math.max(1,flowRemaining()),"FLOW_WINDOW_CLOSED");}
+function waitTechnical(next,budget,code){
+    need(flowRemaining()>0);waitFor(next,Math.min(budget,flowRemaining()),code);
+}
 function waitFor(next,ms,code=null){
     clearTimer();phase=next;deadlineTimer=setTimeout(()=>halt(true,code==="PROBE_TIMEOUT"&&phase!=="probing"?(inviteStep||"PROBE_EXPIRED"):code),ms);
 }
 function halt(notify=true,code=null){
     if(fault)return;
     if(localRecordWait){const p=localRecordWait;localRecordWait=null;clearTimeout(p.timer);p.reject(new Error("LOCAL_RECORD_STOP"));}
-    const diagnostic=code||inviteStep||"UNEXPECTED";
+    const diagnostic=code||(["ready","probing","inviting","csr","approving","hello"].includes(phase)?inviteStep:null)||"UNEXPECTED";
     const safe=OWNER_CODES.has(diagnostic)||[...LOCAL_PHASES].some(p=>[...LOCAL_CODES].some(c=>diagnostic==="LOCAL_"+p.toUpperCase()+"_"+c));
     fault=true;clearTimer();phase="stop";probeChallenge=null;probeUntil=0;inviteStep=null;
+    queuedClose=null;flowRequest=null;closedPreview=null;
     // A STOP message is a request to stop, NOT proof that the engine drained.
     if(notify&&live())try{peer.postMessage({v:1,channel,type:"stop",body:{reason:"STOP"}},peerOrigin);}catch{}
     // No raw exceptions, certificates, invitation, CSR, session_context or tokens in UI.
@@ -155,10 +173,13 @@ async function api(path,body){
     await checkSession();
     return value;
 }
-async function operation(fn){
+async function operation(fn,code=null){
     if(busy||fault)return;
     busy=true;render();
-    try{guard();await fn();}catch{halt();}finally{busy=false;render();}
+    try{guard();await fn();}catch{halt(true,code);}finally{
+        busy=false;render();
+        if(!fault&&queuedClose){const b=queuedClose;queuedClose=null;void operation(()=>previewStoppedV2(b),"PREVIEW_CLOSE_ACK");}
+    }
 }
 async function preflight(){
     need(phase==="linked");
@@ -200,10 +221,11 @@ $("choose-project").addEventListener("click",()=>operation(async()=>{
 }));
 $("link").addEventListener("click",()=>operation(async()=>{
     need(phase==="ready"&&session&&project);
-    inviteStep="SESSION_PRE_PROBE";
+    inviteStep=linkMode==="existing"?"RESUME_SESSION":"SESSION_PRE_PROBE";
     await checkSession();
     if(linkMode==="existing"){
-        waitFor("hello",20000);send("resume",{owner:session.account_id,project:project.id});
+        inviteStep="RESUME_HELLO";
+        waitFor("hello",20000,"RESUME_HELLO");send("resume",{owner:session.account_id,project:project.id});
         text("status","Verificando vínculo existente sin invitar ni renovar.");return;
     }
     guard();
@@ -265,10 +287,10 @@ async function approve(p){
 }
 async function activated(s){
     need(phase==="hello");
-    if(linkMode==="existing"){need(validScope(s));scope=s;approved=true;}
+    if(linkMode==="existing"){inviteStep="RESUME_SESSION_POST";need(validScope(s));scope=s;approved=true;}
     need(approved&&sameScope(s));clearTimer();
     await checkSession();
-    phase="active";text("status","Companion vinculado y confirmado. Prepara las fuentes locales.");
+    inviteStep=null;phase="active";text("status","Companion vinculado y confirmado. Prepara las fuentes locales.");
 }
 $("mount").addEventListener("click",()=>operation(async()=>{
     need(phase==="active"&&scope&&!workAuthorized);
@@ -589,24 +611,82 @@ function sameCorrelation(b,c){return c&&fields(b,["scope","recipe_revision_id","
 $("preview").addEventListener("click",()=>operation(async()=>{
     need(phase==="editing");
     const r=await exactSaved();closedPreview=null;previewIdentity=correlation(r);
-    waitFor("preview-requested",20000);
-    send("preview-request",{...previewIdentity,snapshot:r.snapshot});
-    text("preview-status","Previa local solicitada. Aún no se ha acreditado reproducción.");
-}));
+    if(flowV2){
+        const q=newFlow("preview",previewIdentity);waitHuman("preview-consent");
+        send("preview-request-v2",{...q,snapshot:r.snapshot});
+    }else{
+        waitFor("preview-requested",20000,"PREVIEW_OPEN_TIMEOUT");
+        send("preview-request",{...previewIdentity,snapshot:r.snapshot});
+    }
+    text("preview-status","Previa local solicitada. Autorízala en Companion.");
+},"PREVIEW_REQUEST"));
 async function previewReady(body){
     need(phase==="preview-requested"&&sameCorrelation(body,previewIdentity));
-    clearTimer();await checkSession();phase="preview-active";
-    text("preview-status","Companion confirma preparación de previa local exacta; comprueba la reproducción en su ventana.");
+    clearTimer();
+    try{await checkSession();}catch{halt(true,"PREVIEW_READY_SESSION");return;}
+    phase="preview-active";
+    text("preview-status","Companion confirma preparación de previa local exacta. Reproduce y cierra desde su ventana.");
 }
 $("preview-stop").addEventListener("click",()=>operation(async()=>{
-    need(phase==="preview-active"&&previewIdentity);await checkSession();
-    waitFor("preview-stopping",20000);send("preview-stop",previewIdentity);
-}));
+    need(phase==="preview-active"&&previewIdentity);
+    if(flowV2){
+        need(flowRequest?.kind==="preview");
+        // Local cleanup must not depend on an Owner HTTP request.
+        waitFor("preview-stopping",20000,"PREVIEW_CLOSE_TIMEOUT");send("preview-stop-v2",flowRequest.choice);
+    }else{
+        try{await checkSession();}catch{halt(true,"PREVIEW_STOP_SESSION_PRE");return;}
+        waitFor("preview-stopping",20000,"PREVIEW_CLOSE_TIMEOUT");send("preview-stop",previewIdentity);
+    }
+},"PREVIEW_STOP_SEND"));
 async function previewStopped(body){
     need(phase==="preview-stopping"&&sameCorrelation(body,previewIdentity));
-    clearTimer();await checkSession();closedPreview=previewIdentity;previewIdentity=null;phase="editing";
+    clearTimer();
+    try{await checkSession();}catch{halt(true,"PREVIEW_STOP_SESSION_POST");return;}
+    closedPreview=previewIdentity;previewIdentity=null;phase="editing";
     text("preview-status","Previa detenida; puedes editar.");
 }
+async function flowDecision(kind,b){
+    need(flowRequest?.kind===kind&&sameFlow(b,["approved"])&&typeof b.approved==="boolean"&&
+         phase===(kind==="preview"?"preview-consent":"export-consent"));
+    if(!b.approved){
+        clearTimer();flowRequest=null;phase="editing";
+        if(kind==="preview"){previewIdentity=null;closedPreview=null;}
+        else{pendingExport=null;exportUntil=0;}
+        text("preview-status",kind==="preview"?"Previa cancelada. Puedes editar o solicitar otra.":"Exportación cancelada; no se ha creado trabajo.");
+        return;
+    }
+    if(kind==="preview")waitTechnical("preview-requested",20000,"PREVIEW_OPEN_TIMEOUT");
+    else{
+        exportUntil=performance.now()+Math.min(EXPORT_BUDGET,flowRemaining());
+        waitTechnical("export-preparing",EXPORT_BUDGET,"EXPORT_PREPARE_TIMEOUT");
+    }
+}
+async function previewReadyV2(b){
+    need(flowRequest?.kind==="preview"&&sameFlow(b)&&phase==="preview-requested");
+    await previewReady(flowBase(b));
+}
+async function previewStoppedV2(b){
+    need(flowRequest?.kind==="preview"&&sameFlow(b,["outcome"])&&
+        ["preview-active","preview-stopping"].includes(phase)&&["qualified","unqualified","uncertain"].includes(b.outcome));
+    clearTimer();closedPreview=null;
+    if(b.outcome==="uncertain"){halt(true,"PREVIEW_CLOSE_UNCERTAIN");return;}
+    try{await checkSession();}catch{halt(true,"PREVIEW_STOP_SESSION_POST");return;}
+    if(b.outcome==="qualified"){
+        try{
+            const r=await exactSaved();
+            need(sameCorrelation(correlation(r),previewIdentity));
+            if(await refreshCurrentMaster())closedPreview=previewIdentity;
+        }catch{halt(true,"PREVIEW_AUTHORITY_CHANGED");return;}
+    }
+    flowRequest=null;previewIdentity=null;phase="editing";
+    text("preview-status",closedPreview?"Previa cerrada y autorizada para exportar.":b.outcome==="qualified"?
+      "Previa cerrada; el máster no está vigente.":"Previa cerrada sin autorización de exportación. Puedes solicitar otra.");
+}
+async function exportReadyV2(b){
+    need(flowRequest?.kind==="export"&&sameFlow(b)&&phase==="export-preparing");
+    await exportReady(flowBase(b));
+}
+
 function exportFresh(){guard();need(pendingExport&&performance.now()<exportUntil);}
 $("renderFrames").addEventListener("click",()=>operation(async()=>{
     need(phase==="editing"&&!previewIdentity);
@@ -614,11 +694,16 @@ $("renderFrames").addEventListener("click",()=>operation(async()=>{
     const r=await exactSaved();
     if(!await refreshCurrentMaster())return;
     pendingExport=correlation(r);
-    need(sameCorrelation(closedPreview,pendingExport));exportUntil=performance.now()+EXPORT_BUDGET;
-    waitFor("export-preparing",EXPORT_BUDGET);
-    send("prepare-export",pendingExport);
-    text("status","Comprobando capacidad de ejecución por fotograma. Todavía no hay trabajo.");
-}));
+    need(sameCorrelation(closedPreview,pendingExport));
+    if(flowV2){
+        const q=newFlow("export",pendingExport);waitHuman("export-consent");
+        send("prepare-export-v2",q);
+    }else{
+        exportUntil=performance.now()+EXPORT_BUDGET;waitFor("export-preparing",EXPORT_BUDGET,"EXPORT_PREPARE_TIMEOUT");
+        send("prepare-export",pendingExport);
+    }
+    text("status","Autoriza la exportación en Companion. Todavía no hay trabajo.");
+},"EXPORT_REQUEST"));
 async function exportMutation(path,body){
     await checkSession();exportFresh();
     // An uncertain ACK is never permission to repeat or fall back.
@@ -649,7 +734,7 @@ async function exportReady(body){
     await recordWork("export",recipe.id,digest,"ref",ref);
     const assigned=await exportMutation("/api/companion/assign",{device_id:scope.device,ref,request_id:requestId,consent:true});
     need(fields(assigned,["assigned"])&&assigned.assigned===true);exportFresh();
-    pendingExport=null;exportUntil=0;
+    pendingExport=null;exportUntil=0;flowRequest=null;
     waitFor("running",300000);
     send("assignment",{scope,ref,request_id:requestId,recipe_revision_id:recipe.id,snapshot_sha256:digest});
     text("status","Revisión "+recipe.revision+" asignada. Companion verificará el snapshot y el intento exactos.");
@@ -684,18 +769,32 @@ window.addEventListener("message",event=>{
     const m=event.data;
     if(!fields(m,["v","channel","type","body"])||m.v!==1||!hex(m.channel)||typeof m.type!=="string")return;
     if(!peer){
-        if(fault||phase!=="waiting"||m.type!=="init"||!(fields(m.body,["device_label","mode"])&&LABELS.has(m.body.device_label)&&["initial","existing"].includes(m.body.mode)))return;
-        peer=event.source;peerOrigin=event.origin;channel=m.channel;deviceLabel=m.body.device_label;linkMode=m.body.mode;
+        if(fault||phase!=="waiting"||m.type!=="init")return;
+        const b=m.body;
+        if(!b||!LABELS.has(b.device_label)||!["initial","existing"].includes(b.mode))return;
+        const legacy=fields(b,["device_label","mode"]);
+        const extended=fields(b,["device_label","mode","capabilities","cutoff"])&&
+          Array.isArray(b.capabilities)&&b.capabilities.length===1&&b.capabilities[0]===FLOW&&
+          Number.isSafeInteger(b.cutoff)&&b.cutoff>unix()&&b.cutoff<=unix()+3600;
+        if(!legacy&&!extended){halt(false,"FLOW_PROTOCOL");return;}
+        peer=event.source;peerOrigin=event.origin;channel=m.channel;deviceLabel=b.device_label;linkMode=b.mode;
+        flowV2=extended;
+        if(flowV2){flowCutoff=b.cutoff;flowMono=performance.now()+flowCutoff*1000-Date.now();}
         phase="linked";text("device","Dispositivo: "+deviceLabel+" · sesión "+channel.slice(0,8));
-        try{send("ready",{});}catch{halt(false);return;}
+        try{send("ready",flowV2?{capability:FLOW}:{});}catch{halt(false);return;}
         void operation(preflight);return;
     }
     if(m.channel!==channel||fault||revoking||phase==="revoked")return;
     if(m.type==="init"){
         // A delayed duplicate of the non-mutating handshake cannot create
         // a second invitation or reset the state. ACK only before mutation.
-        if(same(m.body,{device_label:deviceLabel,mode:linkMode},["device_label","mode"])&&
-            ["linked","choose","ready"].includes(phase))try{send("ready",{});}catch{halt(false);}
+        const legacy=same(m.body,{device_label:deviceLabel,mode:linkMode},["device_label","mode"]);
+        const extended=flowV2&&fields(m.body,["device_label","mode","capabilities","cutoff"])&&
+          m.body.device_label===deviceLabel&&m.body.mode===linkMode&&m.body.cutoff===flowCutoff&&
+          Array.isArray(m.body.capabilities)&&m.body.capabilities.length===1&&m.body.capabilities[0]===FLOW;
+        if(!legacy&&!extended){halt(true,"FLOW_PROTOCOL");return;}
+        if(["linked","choose","ready"].includes(phase))
+          try{send("ready",flowV2?{capability:FLOW}:{});}catch{halt(false);}
         return;
     }
     if(m.type==="stop"){const code=localStop(m.body);if(!revoking&&phase!=="revoked")halt(false,code||"LOCAL_STOP_UNKNOWN");return;}
@@ -716,10 +815,27 @@ window.addEventListener("message",event=>{
         if(!p||canonical(m.body)!==canonical(p.body)){halt();return;}
         clearTimeout(p.timer);localRecordWait=null;p.resolve();return;
     }
+    const flowHandlers={"preview-decision-v2":b=>flowDecision("preview",b),"export-decision-v2":b=>flowDecision("export",b),
+      "preview-ready-v2":previewReadyV2,"preview-stopped-v2":previewStoppedV2,"export-ready-v2":exportReadyV2};
+    if(Object.prototype.hasOwnProperty.call(flowHandlers,m.type)){
+        if(!flowV2){halt(true,"FLOW_PROTOCOL");return;}
+        const b=m.body;
+        // A terminal/stale serial cannot unlock a later request. Only exact
+        // live serials can change the machine; malformed live packets STOP.
+        if(b&&Number.isSafeInteger(b.serial)&&b.serial>0&&b.serial<=flowSerial&&
+           (!flowRequest||b.serial<flowRequest.choice.serial))return;
+        if(m.type==="preview-stopped-v2"&&busy&&sameFlow(b,["outcome"])){
+            if(queuedClose&&canonical(queuedClose)!==canonical(b)){halt(true,"PREVIEW_CLOSE_ACK");return;}
+            queuedClose=b;return;
+        }
+        if(busy){halt(true,"FLOW_PROTOCOL");return;}
+        void operation(()=>flowHandlers[m.type](b),m.type==="preview-stopped-v2"?"PREVIEW_CLOSE_ACK":"FLOW_PROTOCOL");return;
+    }
+    if(flowV2&&["preview-ready","preview-stopped","export-ready"].includes(m.type)){halt(true,"FLOW_PROTOCOL");return;}
     if(busy){halt();return;}
     const handlers={"probe-ok":inviteAfterProbe,csr:approve,active:activated,media:receiveMedia,"mix-ready":mixReady,"mix-restored":mixRestored,"mix-result":mixResult,"preview-ready":previewReady,"preview-stopped":previewStopped,"export-ready":exportReady,result:finished};
     if(!Object.prototype.hasOwnProperty.call(handlers,m.type)){halt();return;}
-    void operation(()=>handlers[m.type](m.body));
+    void operation(()=>handlers[m.type](m.body),m.type==="preview-stopped"?"PREVIEW_CLOSE_ACK":null);
 });
 setInterval(()=>{
     if(peer&&!fault&&!revoking&&!["complete","revoked"].includes(phase)&&!live())halt(false,"PEER_CLOSED");
