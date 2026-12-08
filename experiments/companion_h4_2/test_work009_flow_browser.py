@@ -277,6 +277,20 @@ def main():
                     assert stage.locator("#renderFrames").is_disabled()
                 calls.clear()
                 with session(browser) as (local,stage,ceremony):
+                    ask(local,stage,"preview");approve(local,stage)
+                    # Model an indefinitely lost response without starting a
+                    # second native request. Actual player clears media first.
+                    local.evaluate("""() => {
+                        const rpc=localPlayer.rpc;
+                        localPlayer.rpc=(kind,body)=>kind==="preview-close"?new Promise(()=>{}):rpc(kind,body);
+                    }""")
+                    local.bring_to_front();local.locator("#preview-close:visible").click()
+                    local.clock.fast_forward(21000)
+                    stage.get_by_text("STOP PREVIEW_CLOSE_UNCERTAIN",exact=False).wait_for(timeout=15000)
+                    assert local.evaluate("localPlayer.closed&&localPlayer.urls.size===0")
+                    assert not mutations and not records
+                calls.clear()
+                with session(browser) as (local,stage,ceremony):
                     ask(local,stage,"preview")
                     stage.close()
                     local.clock.fast_forward(2000)
@@ -306,7 +320,7 @@ def main():
                     assert calls.count("prepare-export")==1 and not mutations and not records
                     assert stage.evaluate("saved.id")==recipe_id and stage.evaluate("draft")==recipe["shots"]
                 current[0]=history
-                print("WORK009_FLOW_NEGATIVE=PASS SESSION_POST_CLOSE ACK_LOST PEER_LOST CUTOFF WRONG_SCOPE HISTORIC_RACE NO_REPLAY NO_INTENT",flush=True)
+                print("WORK009_FLOW_NEGATIVE=PASS SESSION_POST_CLOSE ACK_LOST CLOSE_TIMEOUT PEER_LOST CUTOFF WRONG_SCOPE HISTORIC_RACE NO_REPLAY NO_INTENT",flush=True)
                 browser.close()
         finally:owner.shutdown();owner.server_close();ot.join(5)
 if __name__=="__main__":main()

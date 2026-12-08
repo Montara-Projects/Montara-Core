@@ -20,7 +20,13 @@ class FrameOwnerBridge{
     if(this.phase==="stop")return;
     this.phase="stop";++this.serial;if(this.techTimer!==null)clearTimeout(this.techTimer);this.qualifiedChoice=null;
     if(this.cancelMixConsent)this.cancelMixConsent();
-    try{await this.player.stop(false);}catch{}
+    // A STOP must not wait indefinitely for a lost native ACK. Local
+    // media cleanup starts synchronously; do not retry an uncertain RPC.
+    try{
+      const cleanup=this.player.stop(false);
+      if(this.flowV2)Promise.resolve(cleanup).catch(()=>{});
+      else await cleanup;
+    }catch{}
     const allowed=["MIX_REQUEST","MIX_CONSENT","MIX_PREPARE_RPC","MIX_READY",
       "MIX_ASSIGNMENT","MIX_ASSIGN_RPC","MIX_RESULT"];
     if(this.flowV2)allowed.push("PREVIEW_REQUEST","PREVIEW_CONSENT","PREVIEW_STOP","PREVIEW_CLOSE",
@@ -84,7 +90,13 @@ class FrameOwnerBridge{
     if(this.phase!=="preview-active"||!this.flowRequest)return;
     const q=this.flowRequest,serial=++this.serial;
     this.phase="preview-closing";
-    const ok=await this.player.stop(qualify);
+    const deadline=performance.now()+20000;
+    let timer,ok=false;
+    try{
+      const cleanup=this.player.stop(qualify&&this.flowAlive());
+      ok=await Promise.race([cleanup,new Promise(resolve=>{timer=setTimeout(()=>resolve(false),20000);})]);
+      ok=ok===true&&performance.now()<deadline;
+    }catch{}finally{clearTimeout(timer);}
     if(serial!==this.serial||this.phase!=="preview-closing")return;
     const outcome=ok&&["qualified","unqualified"].includes(this.player.closeOutcome)&&
       (!reason||reason==="PREVIEW_EXPIRED")?this.player.closeOutcome:"uncertain";
