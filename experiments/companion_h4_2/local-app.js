@@ -5,9 +5,9 @@ const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}
 let key,channel,origin,popup,seq=0,phase="idle",busy=false,timer=null,pending=null,linkTimer=null;
 let integrated=null,localPlayer=null,localMixConsent=null,handoffUntil=0,linkUntilMs=0,linkMode="initial";
 const FLOW="ui-flow-v2";
-let flowV2=false,operationUntil=0,operationMono=0;
+let flowV2=false,flowOffered=false,operationUntil=0,operationMono=0;
 function flowRemaining(){return Math.min(operationUntil*1000-Date.now(),operationMono-performance.now());}
-function flowAlive(){return popup&&!popup.closed&&flowRemaining()>0;}
+function flowAlive(){return phase==="media"&&popup&&!popup.closed&&flowRemaining()>0;}
 const pageProfile=document.body.dataset.profile;
 const deviceLabel=document.body.dataset.deviceLabel;
 const ownerOrigin=document.body.dataset.ownerOrigin;
@@ -113,8 +113,10 @@ $("open").addEventListener("click",async()=>{
     try{
       if(Date.now()>=linkUntilMs){stop(new LocalStop("PROBE_WINDOW",phase));return;}
       if(performance.now()>=handoffUntil||++tries>120||popup.closed){stop(new LocalStop("HANDOFF_TIMEOUT",phase));return;}
-      if(operationUntil&&pageProfile==="native")
+      if(operationUntil&&pageProfile==="native"){
+        flowOffered=true;
         send(message("init",{device_label:deviceLabel,mode:linkMode,capabilities:[FLOW],cutoff:operationUntil}));
+      }
       send(message("init",{device_label:deviceLabel,mode:linkMode}));
     }catch{stop();}
   };
@@ -131,7 +133,7 @@ window.addEventListener("message",async event=>{
   if(m.type==="stop"){stop(new LocalStop("OWNER_STOP",phase),false);return;}
   try{
     if(m.type==="ready"&&phase==="handshake"&&(fields(m.body,[])||
-       operationUntil&&fields(m.body,["capability"])&&m.body.capability===FLOW)){
+       flowOffered&&fields(m.body,["capability"])&&m.body.capability===FLOW)){
       flowV2=m.body.capability===FLOW;
       if(Date.now()>=linkUntilMs){stop(new LocalStop("PROBE_WINDOW",phase));return;}
       if(performance.now()>=handoffUntil){stop(new LocalStop("HANDOFF_TIMEOUT",phase));return;}

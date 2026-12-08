@@ -18,7 +18,7 @@ class FrameOwnerBridge{
     b.snapshot_sha256===this.choice.snapshot_sha256;}
   async stop(reason=null){
     if(this.phase==="stop")return;
-    this.phase="stop";++this.serial;clearTimeout(this.techTimer);this.qualifiedChoice=null;
+    this.phase="stop";++this.serial;if(this.techTimer!==null)clearTimeout(this.techTimer);this.qualifiedChoice=null;
     if(this.cancelMixConsent)this.cancelMixConsent();
     try{await this.player.stop(false);}catch{}
     const allowed=["MIX_REQUEST","MIX_CONSENT","MIX_PREPARE_RPC","MIX_READY",
