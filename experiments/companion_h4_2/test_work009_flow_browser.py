@@ -221,15 +221,20 @@ def main():
                     assert stage.evaluate("phase==='preview-consent'")
                     approve(local,stage)
                     assert local.evaluate("localPlayer.snapshot.shots")==recipe["shots"]
+                    closed_choice=stage.evaluate("flowRequest.choice")
                     close_local(local,stage)
                     assert stage.locator("#renderFrames:enabled").is_visible()
                     assert ceremony.preview.last_authorized is not None
+                    local.evaluate("(q)=>send(message('preview-stopped-v2',{...q,outcome:'qualified'}))",closed_choice)
+                    assert stage.evaluate("phase==='editing'&&!fault")
                     assert calls.count("preview-close")==1
                     # A second preview expires before explicit close; no eligibility.
                     ask(local,stage,"preview");approve(local,stage)
                     clock[0]=90.1
                     local.evaluate("localPlayer.clock=()=>performance.now()+91000")
-                    close_local(local,stage)
+                    local.evaluate("localPlayer.autoStop('PREVIEW_EXPIRED')")
+                    stage.locator("#preview:enabled").wait_for(timeout=15000)
+                    assert local.evaluate("localPlayer.closed&&localPlayer.urls.size===0")
                     assert ceremony.preview.last_authorized is None
                     assert stage.locator("#renderFrames").is_disabled()
                     local.evaluate("localPlayer.clock=()=>performance.now()")
@@ -256,7 +261,8 @@ def main():
                 with session(browser) as (local,stage,ceremony):
                     ask(local,stage,"preview");approve(local,stage)
                     fail_me[0]=True
-                    local.bring_to_front();local.locator("#preview-close:visible").click()
+                    # Stage alternative still sends cleanup BEFORE any GET.
+                    stage.locator("#preview-stop:enabled").click()
                     stage.get_by_text("STOP PREVIEW_STOP_SESSION_POST",exact=False).wait_for(timeout=15000)
                     assert local.evaluate("localPlayer.closed&&localPlayer.urls.size===0")
                     assert calls.count("preview-close")==1 and not mutations and not records
@@ -282,7 +288,25 @@ def main():
                     local.clock.fast_forward(600000)
                     stage.wait_for_function("fault",timeout=15000)
                     assert "preview-open" not in calls and not mutations and not records
-                print("WORK009_FLOW_NEGATIVE=PASS SESSION_POST_CLOSE ACK_LOST PEER_LOST CUTOFF NO_REPLAY NO_INTENT",flush=True)
+                calls.clear()
+                with session(browser) as (local,stage,ceremony):
+                    ask(local,stage,"preview")
+                    q=stage.evaluate("flowRequest.choice")
+                    q["scope"]["device"]=uid()
+                    local.evaluate("(q)=>send(message('preview-decision-v2',{...q,decision:'approved'}))",q)
+                    stage.get_by_text("STOP FLOW_PROTOCOL",exact=False).wait_for(timeout=15000)
+                    assert "preview-open" not in calls and not mutations
+                calls.clear()
+                with session(browser) as (local,stage,ceremony):
+                    ask(local,stage,"preview");approve(local,stage);close_local(local,stage)
+                    ask(local,stage,"export")
+                    current[0]=later
+                    local.locator("#mix-local-approve:enabled").click()
+                    stage.get_by_text("STOP MASTER_NOT_CURRENT",exact=False).wait_for(timeout=15000)
+                    assert calls.count("prepare-export")==1 and not mutations and not records
+                    assert stage.evaluate("saved.id")==recipe_id and stage.evaluate("draft")==recipe["shots"]
+                current[0]=history
+                print("WORK009_FLOW_NEGATIVE=PASS SESSION_POST_CLOSE ACK_LOST PEER_LOST CUTOFF WRONG_SCOPE HISTORIC_RACE NO_REPLAY NO_INTENT",flush=True)
                 browser.close()
         finally:owner.shutdown();owner.server_close();ot.join(5)
 if __name__=="__main__":main()
