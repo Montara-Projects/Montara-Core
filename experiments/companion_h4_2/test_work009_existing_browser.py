@@ -100,7 +100,11 @@ def main():
                     assert b.pop("local_consent") is True
                     assert b=={"scope":scope,"mix_revision_id":current[0]["id"],"mix_plan_sha256":"b"*64}
                     self.phase="mix-ready";return reply("mix-ready",b)
-                if kind=="work-record" and self.phase=="mix-ready":
+                if kind=="prepare-export" and self.phase=="media":
+                    assert b.pop("local_consent") is True
+                    assert b["scope"]==scope and b["recipe_revision_id"]==recipe_id
+                    self.phase="export-ready";return reply("export-ready",b)
+                if kind=="work-record" and self.phase in ("mix-ready","export-ready"):
                     records.append(b);return reply("work-recorded",b)
                 raise AssertionError("fixture permits no pairing/execution")
         @contextmanager
@@ -123,9 +127,47 @@ def main():
                     stage.close()
                 finally:
                     local_page.close();local.shutdown();thread.join(5)
+        def open_and_close_preview(local_page,stage):
+            # Model only the player/AV effects: exercise real owner request,
+            # exact snapshot, native consent, bridge and correlated stop.
+            local_page.evaluate("""() => {
+                localPlayer.open=async function(request,consent){
+                    if(!consent||!this.closed||!this.alive())throw Error("fixture preview consent");
+                    this.choice={scope:request.scope,recipe_revision_id:request.recipe_revision_id,
+                                 snapshot_sha256:request.snapshot_sha256};
+                    this.snapshot=request.snapshot;this.closed=false;this.frames=180;
+                    this.signal("preview-ready");
+                };
+                localPlayer.stop=async function(){this.closed=true;return true;};
+            }""")
+            stage.locator("#preview:enabled").click(timeout=15000)
+            local_page.bring_to_front();local_page.locator("#mix-local-approve:enabled").click(timeout=15000)
+            stage.locator("#preview-stop:enabled").wait_for(timeout=15000)
+            snapshot=local_page.evaluate("localPlayer.snapshot")
+            assert snapshot["recipe_revision_id"]==recipe_id
+            assert snapshot["master_representation_id"]==master["representation_id"] and snapshot["shots"]==recipe["shots"]
+            stage.locator("#preview-stop:enabled").click(timeout=15000)
+            stage.locator("#preview:enabled").wait_for(timeout=15000)
+            assert stage.evaluate("closedPreview.recipe_revision_id")==recipe_id
         try:
             with sync_playwright() as pw:
                 browser=pw.chromium.launch(headless=True);context=browser.new_context(ignore_https_errors=True)
+                # A current master becomes historical only after prepare-export
+                # (while the user is deciding on local consent). No intent/create.
+                current[0]=history
+                with session(context) as (local_page,stage):
+                    stage.locator("#continueCameras:enabled").click(timeout=15000)
+                    open_and_close_preview(local_page,stage)
+                    stage.locator("#renderFrames:enabled").click(timeout=15000)
+                    local_page.bring_to_front();local_page.locator("#mix-local-approve:enabled").wait_for(timeout=15000)
+                    current[0]=later
+                    local_page.locator("#mix-local-approve:enabled").click(timeout=15000)
+                    stage.get_by_text("STOP MASTER_NOT_CURRENT",exact=False).wait_for(timeout=15000)
+                    assert stage.evaluate("!workAuthorized && requestId===null && saved.id") == recipe_id
+                    assert stage.evaluate("draft")==recipe["shots"] and not mutations and not records
+                    assert calls.count("prepare-export")==1 and "work-record" not in calls
+                    print("WORK009_MASTER_RACE=PASS STOP_BEFORE_INTENT_CREATE ZERO_MUTATIONS",flush=True)
+                calls.clear()
                 with session(context) as (local_page,stage):
                     stage.locator("#continueCameras:enabled").click(timeout=15000)
                     stage.locator("#reopen:enabled").click(timeout=15000)
@@ -133,7 +175,21 @@ def main():
                     assert stage.evaluate("saved.id")==recipe_id and stage.evaluate("draft[0].frame_count")==61 and stage.evaluate("mixRevision.id")==mix_id and stage.evaluate("mixParent.id")==newer
                     assert mutations==[] and calls==["info","ready","resume","prepare-av","restore-master"]
                     print("WORK009_BROWSER_EXISTING=PASS SAME_DEVICE_FOUR_REFS_HISTORIC_MASTER_RECIPE ZERO_MUTATIONS",flush=True)
+                    assert stage.locator("#framesHint").is_visible() and "Máster histórico" in stage.locator("#framesHint").text_content()
+                    open_and_close_preview(local_page,stage)
+                    assert stage.locator("#renderFrames").is_disabled()
+                    stage.locator("#renderFrames").dispatch_event("click")  # bypass UI disabled attribute
+                    stage.get_by_role("slider",name="Mover corte 1").press("ArrowRight")
+                    assert stage.evaluate("dirty && draft[0].frame_count===62") is True
+                    assert stage.locator("#save").is_disabled()
+                    stage.locator("#save").dispatch_event("click")
+                    stage.wait_for_function("!busy")
+                    assert mutations==[] and records==[] and "prepare-export" not in calls
+                    assert stage.evaluate("saved.id")==recipe_id
                     stage.locator("#changeMix:enabled").click(timeout=15000)
+                    assert stage.evaluate("draft[0].frame_count")==62 and stage.evaluate("mixRevision.id")==mix_id
+                    assert not mutations and not records
+                    print("WORK009_HISTORIC_MASTER=PASS PREVIEW_ALLOWED SAVE_EXPORT_DENIED ZERO_INTENT CUTS_PRESERVED EXPLICIT_MIX",flush=True)
                     stage.locator("#useMix:enabled").click(timeout=15000)
                     local_page.bring_to_front();local_page.locator("#mix-local-approve:enabled").click(timeout=15000)
                     stage.get_by_text("STOP",exact=False).first.wait_for(timeout=15000)

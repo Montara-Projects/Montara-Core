@@ -39,7 +39,7 @@ const PROBE_BUDGET_MS=10000;
 let probeChallenge=null, probeUntil=0, inviteStep=null;
 const LOCAL_PHASES=new Set("idle info ready armed preparing csr confirming active registering media running result delivered stop opening handshake probing consent".split(" "));
 const LOCAL_CODES=new Set("HANDOFF_TIMEOUT WINDOW_CLOSED PROBE_WINDOW PROBE_EXPIRED PROBE_STATE PROBE_LOCK PROFILE_EXISTS INVITE_WINDOW INVITE_INVALID SCOPE_MISMATCH BEGIN_LOCK PROFILE_CREATE PROFILE_PREPARE RPC_PROTOCOL RPC_NETWORK RPC_HTTP RPC_MAC RPC_RESPONSE LOCAL_STATE OWNER_STOP POPUP_UNAVAILABLE UNEXPECTED".split(" "));
-const OWNER_CODES=new Set("SESSION_PRE_PROBE PROBE_SEND PROBE_TIMEOUT PROBE_INVALID PROBE_EXPIRED SESSION_PRE_INVITE INVITE_HTTP_CONTEXT SESSION_POST_INVITE INVITE_RESPONSE INVITE_SEND CSR_TIMEOUT PEER_CLOSED LOCAL_STOP LOCAL_STOP_UNKNOWN UNEXPECTED".split(" "));
+const OWNER_CODES=new Set("SESSION_PRE_PROBE PROBE_SEND PROBE_TIMEOUT PROBE_INVALID PROBE_EXPIRED SESSION_PRE_INVITE INVITE_HTTP_CONTEXT SESSION_POST_INVITE INVITE_RESPONSE INVITE_SEND CSR_TIMEOUT PEER_CLOSED LOCAL_STOP LOCAL_STOP_UNKNOWN MASTER_NOT_CURRENT UNEXPECTED".split(" "));
 function probeFresh(){return probeChallenge!==null&&performance.now()<probeUntil;}
 function requireFresh(){if(!probeFresh()){inviteStep="PROBE_EXPIRED";need(false);}}
 function localStop(b){
@@ -82,9 +82,12 @@ function render(){
     for(const element of $("strips").querySelectorAll("input,select,button"))element.disabled=busy||fault||phase!=="mix-choice";
     $("continueCameras").disabled=busy||fault||phase!=="song-choice";
     const editing=!busy&&!fault&&phase==="editing";
-    $("save").disabled=!editing||!dirty;
+    const currentMaster=masterIsCurrent();
+    $("save").disabled=!editing||!dirty||!currentMaster;
+    text("framesHint",mixRevision&&masterBinding&&!currentMaster?
+        "Máster histórico: puedes consultar la receta y su previa guardada. Para guardar o exportar, cambia la mezcla explícitamente.":"");
     $("reopen").disabled=!editing||!saved||!masterBinding||saved.master_representation_id!==masterBinding.representation_id;
-    $("renderFrames").disabled=!editing||!saved||dirty||!loaded||!closedPreview||closedPreview.recipe_revision_id!==saved.id;
+    $("renderFrames").disabled=!editing||!currentMaster||!saved||dirty||!loaded||!closedPreview||closedPreview.recipe_revision_id!==saved.id;
     $("preview").disabled=!editing||!saved||dirty||!loaded;
     $("preview-stop").disabled=busy||fault||phase!=="preview-active";
     for(const id of ["musicCuts","frameGrid"])for(const element of $(id).querySelectorAll("input,select,button"))element.disabled=!editing;
@@ -341,6 +344,21 @@ async function latestMix(){
     const exact=await api("/api/companion/get-mix-recipe",{project_id:project.id,mix_revision_id:latest.id,consent:true});
     need(validMixHistory(exact)&&canonical(exact)===canonical(latest));return exact;
 }
+// The exact retained master is valid for historical viewing/preview, but
+// Core requires the latest complete MIX for new frame recipes and jobs.
+function masterIsCurrent(){
+    return !!(mixRevision&&masterBinding&&mixParent&&validMix(mixRevision)&&
+        validBinding(masterBinding,mixRevision)&&canonical(mixRevision.binding)===canonical(masterBinding)&&
+        canonical(mixParent)===canonical(mixRevision));
+}
+async function refreshCurrentMaster(){
+    const latest=await latestMix(); // latest plus exact ID readback, not a local guess
+    need(latest!==null&&mixRevision&&masterBinding);
+    // A changed immutable revision with the same ID is not a normal historical transition.
+    if(latest.id===mixRevision.id)need(canonical(latest)===canonical(mixRevision));
+    mixParent=latest; // CAS parent only; never replace the retained master or the cuts.
+    return masterIsCurrent();
+}
 function drawMix(){
     $("strips").replaceChildren();
     controls.forEach((c,i)=>{
@@ -507,6 +525,7 @@ $("continueCameras").addEventListener("click",()=>operation(async()=>{
     need(phase==="song-choice"&&media);phase="editing";
     const latest=await latestFrame();
     need(canonical(latest)===canonical(frameParent));
+    await refreshCurrentMaster();
     if(latest!==null&&validRecipe(latest)){
         useRecipe(latest);editNotice("Revisión recuperada de Core.");
     }else if(latest!==null&&saved&&canonical(latest)===canonical(saved)&&saved.master_representation_id!==masterBinding.representation_id){
@@ -524,12 +543,13 @@ $("continueCameras").addEventListener("click",()=>operation(async()=>{
     text("status","Editor de ensayo físico listo. Guarda y reabre antes de solicitar previa/export.");
 }));
 $("save").addEventListener("click",()=>{
-    if(busy||fault||phase!=="editing"||!dirty)return;
+    if(busy||fault||phase!=="editing"||!dirty||!masterIsCurrent())return;
     if(!validShots(draft)){editNotice("Intervalos incompatibles: no se ha guardado ni redondeado nada.");return;}
     const shots=draft.map(s=>({...s}));
     void operation(async()=>{
         const parent=frameParent;
         need(canonical(await latestFrame())===canonical(parent));
+        if(!await refreshCurrentMaster())return;
         const r=await api("/api/companion/save-frame-recipe",{project_id:project.id,expected_revision:parent?parent.id:null,
             master:media[2].representation_id,shots,consent:true});
         need(validRecipe(r)&&r.parent_id===(parent?parent.id:null)&&r.revision===(parent?parent.revision+1:1)&&
@@ -590,7 +610,10 @@ async function previewStopped(body){
 function exportFresh(){guard();need(pendingExport&&performance.now()<exportUntil);}
 $("renderFrames").addEventListener("click",()=>operation(async()=>{
     need(phase==="editing"&&!previewIdentity);
-    const r=await exactSaved();pendingExport=correlation(r);
+    if(!masterIsCurrent())return;
+    const r=await exactSaved();
+    if(!await refreshCurrentMaster())return;
+    pendingExport=correlation(r);
     need(sameCorrelation(closedPreview,pendingExport));exportUntil=performance.now()+EXPORT_BUDGET;
     waitFor("export-preparing",EXPORT_BUDGET);
     send("prepare-export",pendingExport);
@@ -606,6 +629,11 @@ async function exportReady(body){
     need(phase==="export-preparing"&&sameCorrelation(body,pendingExport));exportFresh();
     const r=await exactSaved();exportFresh();need(sameCorrelation(correlation(r),pendingExport));
     const recipe=r.recipe,digest=r.snapshot_sha256;
+    // The local bridge is already prepared. A newly historical master here
+    // must STOP before intent/create; no reset, replay or new wire operation.
+    const current=await refreshCurrentMaster();exportFresh();
+    if(!current){halt(true,"MASTER_NOT_CURRENT");
+        text("status","STOP MASTER_NOT_CURRENT. El máster ha dejado de estar vigente. No se ha registrado ni creado un trabajo de exportación. La receta guardada y los cortes se conservan.");return;}
     phase="assigning";render();requestId="h42-"+crypto.randomUUID();
     await checkSession();exportFresh();workAuthorized=true;outputDuration=shotDuration(recipe.shots);
     await recordWork("export",recipe.id,digest,"intent");
