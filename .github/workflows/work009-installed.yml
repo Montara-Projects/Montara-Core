@@ -41,6 +41,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12.10'
@@ -50,3 +52,5 @@ jobs:
       - run: node --check experiments/owner_h4_3/owner.js
       - run: python -B experiments/companion_h4_2/test_work009_browser.py
       - run: python -B experiments/companion_h4_2/test_work009_existing_browser.py
+      - run: python -B experiments/companion_h4_2/test_work009_flow_contract.py
+      - run: python -B experiments/companion_h4_2/test_work009_flow_browser.py
