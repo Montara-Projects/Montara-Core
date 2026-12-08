@@ -209,8 +209,8 @@ $("consent").addEventListener("click",async event=>{
           if(!(flowV2&&kind==="preview-ready"))send(message(kind,body));
         }});
     localPlayer.typedClose=flowV2;
-    localPlayer.onAutoClose=(reason,ok)=>{if(flowV2&&integrated?.phase==="preview-active"){
-      integrated.closeFlow(false,ok?reason:"PREVIEW_CLOSE").catch(()=>stop(new LocalStop("PREVIEW_CLOSE",phase)));
+    localPlayer.onAutoClose=reason=>{if(flowV2&&integrated?.phase==="preview-active"){
+      integrated.closeFlow(false,reason).catch(()=>stop(new LocalStop("PREVIEW_CLOSE",phase)));
     }};
     // Native installed path always needs the real local click. The explicit
     // Linux synthetic fixture retains its historical dialog for lab only.
@@ -230,6 +230,12 @@ $("consent").addEventListener("click",async event=>{
         },
         send:(kind,body)=>{
           send(message(kind,body));
+          if(kind==="preview-ready-v2")$("status").textContent="Previa preparada. Reproduce, pausa o cierra aquí.";
+          if(kind==="preview-stopped-v2"&&body.outcome!=="uncertain")
+            $("status").textContent=body.outcome==="qualified"?"Previa local cerrada. Vuelve a Stage para verificar y exportar.":"Previa local cerrada sin autorización de exportación. Vuelve a Stage.";
+          if(["preview-decision-v2","export-decision-v2"].includes(kind)&&body.decision!=="approved")
+            $("status").textContent="Solicitud cancelada sin ejecución. Vuelve a Stage.";
+          if(kind==="export-ready-v2")$("status").textContent="Preparación de exportación confirmada; esperando asignación exacta.";
           if(kind==="mix-result")$("status").textContent="Máster PCM real y recibo confirmados.";
           if(kind==="result"){
             phase="result";$("status").textContent="MP4 local y recibo confirmados.";

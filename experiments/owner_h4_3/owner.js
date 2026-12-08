@@ -564,7 +564,7 @@ $("continueCameras").addEventListener("click",()=>operation(async()=>{
         dirty=true;loaded=false;draw();
         editNotice(latest?"Histórico conservado. Nuevo borrador con las fuentes consentidas de este vínculo.":"Canción sintética completa. Edita el corte por fotograma y guarda.");
     }
-    text("status","Editor de ensayo físico listo. Guarda y reabre antes de solicitar previa/export.");
+    text("status",saved&&loaded&&!dirty?"Revisión guardada recuperada. Solicita la previa local.":"Editor de ensayo físico listo. Guarda y reabre antes de solicitar previa/export.");
 }));
 $("save").addEventListener("click",()=>{
     if(busy||fault||phase!=="editing"||!dirty||!masterIsCurrent())return;
@@ -657,6 +657,7 @@ async function flowDecision(kind,b){
         clearTimer();flowRequest=null;phase="editing";
         if(kind==="preview"){previewIdentity=null;closedPreview=null;}
         else{pendingExport=null;exportUntil=0;}
+        text("status","Edición conservada. No se ha iniciado trabajo.");
         text("preview-status",kind==="preview"?"Previa cancelada. Puedes editar o solicitar otra.":"Exportación cancelada; no se ha creado trabajo.");
         return;
     }
@@ -688,6 +689,7 @@ async function previewStoppedV2(b){
     }
     if(flowRemaining()<=0){halt(true,"FLOW_WINDOW_CLOSED");return;}
     flowRequest=null;previewIdentity=null;phase="editing";
+    text("status","Edición conservada. "+(closedPreview?"Exportación disponible.":"Puedes solicitar otra previa."));
     text("preview-status",closedPreview?"Previa cerrada y autorizada para exportar.":b.outcome==="qualified"?
       "Previa cerrada; el máster no está vigente.":"Previa cerrada sin autorización de exportación. Puedes solicitar otra.");
 }

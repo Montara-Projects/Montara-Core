@@ -284,7 +284,9 @@ def main():
                         const rpc=localPlayer.rpc;
                         localPlayer.rpc=(kind,body)=>kind==="preview-close"?new Promise(()=>{}):rpc(kind,body);
                     }""")
-                    local.bring_to_front();local.locator("#preview-close:visible").click()
+                    # A timer-driven close must be bounded too, even if its
+                    # native close response never settles. Do not await it.
+                    local.evaluate("() => { void localPlayer.autoStop('PREVIEW_EXPIRED'); }")
                     local.clock.fast_forward(21000)
                     stage.get_by_text("STOP PREVIEW_CLOSE_UNCERTAIN",exact=False).wait_for(timeout=15000)
                     assert local.evaluate("localPlayer.closed&&localPlayer.urls.size===0")

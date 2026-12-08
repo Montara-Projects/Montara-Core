@@ -146,7 +146,7 @@ class LocalPreview{
       await this.audio.play();this.guard(epoch);
       if(action!==this.action){this.audio.pause();this.video.pause();return;}
       this.playing=true;this.tick(epoch);
-    }catch{this.autoStop("PREVIEW_MEDIA");}finally{this.starting=false;}
+    }catch{this.autoStop(this.clock()>=this.deadline?"PREVIEW_EXPIRED":"PREVIEW_MEDIA");}finally{this.starting=false;}
   }
   async tick(epoch){
     try{
@@ -171,11 +171,12 @@ class LocalPreview{
         this.lastFrame=frame;this.lastReport=this.clock();this.signal("preview-state",{frame,state:"playing"});
       }
       this.animation=requestAnimationFrame(()=>this.tick(epoch));
-    }catch{this.autoStop("PREVIEW_MEDIA");}
+    }catch{this.autoStop(this.clock()>=this.deadline?"PREVIEW_EXPIRED":"PREVIEW_MEDIA");}
   }
   pause(){++this.action;this.playing=false;cancelAnimationFrame(this.animation);this.audio.pause();this.video.pause();}
   async recheck(epoch){
     if(this.checking||this.closed)return;
+    if(this.clock()>=this.deadline){this.autoStop("PREVIEW_EXPIRED");return;}
     this.checking=true;
     try{
       this.guard(epoch);
@@ -184,12 +185,17 @@ class LocalPreview{
       if(r.type!=="preview-live"||r.body.session!==this.session||
          !Number.isInteger(r.body.remaining_ms)||r.body.remaining_ms<=0)throw Error("PREVIEW_REVOKED");
       this.deadline=Math.min(this.deadline,this.clock()+r.body.remaining_ms);
+      clearTimeout(this.timer);
+      this.timer=setTimeout(()=>this.autoStop("PREVIEW_EXPIRED"),Math.max(0,this.deadline-this.clock()));
     }catch{this.autoStop("PREVIEW_RECHECK");}finally{this.checking=false;}
   }
-  async autoStop(reason){
-    if(this.closed)return;
-    const ok=await this.stop(false);
-    if(this.typedClose&&this.onAutoClose)this.onAutoClose(reason,ok);
+  autoStop(reason){
+    if(this.closed)return this.cleanup;
+    const cleanup=this.stop(false);
+    // Notify the bridge immediately, not after a potentially lost ACK.
+    // It owns the bounded close outcome, never a second close request.
+    if(this.typedClose&&this.onAutoClose)this.onAutoClose(reason);
+    return cleanup;
   }
   stop(qualify=true){
     if(this.closed)return this.cleanup;
