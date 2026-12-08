@@ -6,11 +6,12 @@ let key,channel,origin,popup,seq=0,phase="idle",busy=false,timer=null,pending=nu
 let integrated=null,localPlayer=null,localMixConsent=null,handoffUntil=0,linkUntilMs=0,linkMode="initial";
 const FLOW="ui-flow-v2";
 let flowV2=false,operationUntil=0,operationMono=0;
-function flowAlive(){return popup&&!popup.closed&&Date.now()<operationUntil*1000&&performance.now()<operationMono;}
+function flowRemaining(){return Math.min(operationUntil*1000-Date.now(),operationMono-performance.now());}
+function flowAlive(){return popup&&!popup.closed&&flowRemaining()>0;}
 const pageProfile=document.body.dataset.profile;
 const deviceLabel=document.body.dataset.deviceLabel;
 const ownerOrigin=document.body.dataset.ownerOrigin;
-const STOP_CODES=new Set(["HANDOFF_TIMEOUT","WINDOW_CLOSED","PROBE_WINDOW","PROBE_EXPIRED","PROBE_STATE","PROBE_LOCK","PROFILE_EXISTS","INVITE_WINDOW","INVITE_INVALID","SCOPE_MISMATCH","BEGIN_LOCK","PROFILE_CREATE","PROFILE_PREPARE","RPC_PROTOCOL","RPC_NETWORK","RPC_HTTP","RPC_MAC","RPC_RESPONSE","LOCAL_STATE","OWNER_STOP","POPUP_UNAVAILABLE","UNEXPECTED","PREVIEW_REQUEST","PREVIEW_CONSENT","PREVIEW_STOP","PREVIEW_CLOSE","PREVIEW_EXPIRED","PREVIEW_MEDIA","PREVIEW_RECHECK","EXPORT_REQUEST","EXPORT_CONSENT","EXPORT_READY","FLOW_PROTOCOL"]);
+const STOP_CODES=new Set(["HANDOFF_TIMEOUT","WINDOW_CLOSED","PROBE_WINDOW","PROBE_EXPIRED","PROBE_STATE","PROBE_LOCK","PROFILE_EXISTS","INVITE_WINDOW","INVITE_INVALID","SCOPE_MISMATCH","BEGIN_LOCK","PROFILE_CREATE","PROFILE_PREPARE","RPC_PROTOCOL","RPC_NETWORK","RPC_HTTP","RPC_MAC","RPC_RESPONSE","LOCAL_STATE","OWNER_STOP","POPUP_UNAVAILABLE","UNEXPECTED","PREVIEW_REQUEST","PREVIEW_CONSENT","PREVIEW_STOP","PREVIEW_CLOSE","PREVIEW_EXPIRED","PREVIEW_MEDIA","PREVIEW_RECHECK","PREVIEW_OPEN_TIMEOUT","EXPORT_PREPARE_TIMEOUT","EXPORT_REQUEST","EXPORT_CONSENT","EXPORT_READY","FLOW_PROTOCOL"]);
 const STOP_PHASES=new Set(["idle","info","ready","armed","preparing","csr","confirming","active","registering","media","running","result","delivered","stop","opening","handshake","probing","consent"]);
 class LocalStop extends Error{constructor(code,at){super("STOP");this.code=code;this.at=at;}}
 const enc=new TextEncoder(),dec=new TextDecoder();
@@ -56,7 +57,7 @@ function stop(error=new LocalStop("LOCAL_STATE",phase),notify=true){
   if(phase==="stop"||phase==="result")return;
   const before=phase,detail=diagnostic(error,before);
   phase="stop";clearInterval(timer);clearTimeout(linkTimer);$("open").disabled=true;$("consent").disabled=true;
-  localMixConsent?.cancel();localPlayer?.stop(false);
+  localMixConsent?.cancel();try{localPlayer?.stop(false).catch(()=>{});}catch{}
   $("status").textContent="STOP ("+detail.phase+" / "+detail.code+"). Conserva el estado; no repitas. Consulta a Alfred.";
   try{if(notify&&popup&&!popup.closed)send(message("stop",detail));}catch{}
   // A clean handshake failure can stop the local service without effects.
@@ -194,7 +195,7 @@ $("consent").addEventListener("click",async event=>{
     const r=await rpc("prepare-av",pending);need(r.type==="media");
     pending=null;phase="media";
     localPlayer=new LocalPreview({rpc,audio:$("preview-audio"),video:$("preview-video"),
-        alive:()=>phase==="media"&&popup&&!popup.closed,
+        alive:()=>phase==="media"&&popup&&!popup.closed&&(!flowV2||flowAlive()),
         report:(kind,body)=>{
           if(kind==="preview-ready"){
             $("preview-controls").hidden=false;$("preview-seek").max=String(localPlayer.frames-1);
@@ -216,7 +217,7 @@ $("consent").addEventListener("click",async event=>{
         approve:$("mix-local-approve"),deny:$("mix-local-deny"),
         alive:()=>phase==="media"&&popup&&!popup.closed&&(!flowV2||flowAlive())&&["mix-preparing","preview-pending","preparing"].includes(integrated?.phase)});
     }
-    integrated=new FrameOwnerBridge({origin,popup,channel,scope:r.body.scope,rpc,player:localPlayer,flowV2,flowAlive,
+    integrated=new FrameOwnerBridge({origin,popup,channel,scope:r.body.scope,rpc,player:localPlayer,flowV2,flowAlive,flowRemaining,
         askPreview:b=>localMixConsent?localMixConsent.ask(b,"preview",flowV2?operationMono:null):window.confirm("Autorizar esta previa local de la revisión guardada"),
         askMix:b=>localMixConsent?localMixConsent.ask(b):window.confirm("Autorizar esta revisión de mezcla local"),
         cancelMixConsent:()=>localMixConsent?.cancel(),

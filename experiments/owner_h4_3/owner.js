@@ -40,7 +40,7 @@ let deadlineTimer=null;
 const PROBE_BUDGET_MS=10000;
 let probeChallenge=null, probeUntil=0, inviteStep=null;
 const LOCAL_PHASES=new Set("idle info ready armed preparing csr confirming active registering media running result delivered stop opening handshake probing consent".split(" "));
-const LOCAL_CODES=new Set("HANDOFF_TIMEOUT WINDOW_CLOSED PROBE_WINDOW PROBE_EXPIRED PROBE_STATE PROBE_LOCK PROFILE_EXISTS INVITE_WINDOW INVITE_INVALID SCOPE_MISMATCH BEGIN_LOCK PROFILE_CREATE PROFILE_PREPARE RPC_PROTOCOL RPC_NETWORK RPC_HTTP RPC_MAC RPC_RESPONSE LOCAL_STATE OWNER_STOP POPUP_UNAVAILABLE UNEXPECTED PREVIEW_REQUEST PREVIEW_CONSENT PREVIEW_STOP PREVIEW_CLOSE PREVIEW_EXPIRED PREVIEW_MEDIA PREVIEW_RECHECK EXPORT_REQUEST EXPORT_CONSENT EXPORT_READY FLOW_PROTOCOL".split(" "));
+const LOCAL_CODES=new Set("HANDOFF_TIMEOUT WINDOW_CLOSED PROBE_WINDOW PROBE_EXPIRED PROBE_STATE PROBE_LOCK PROFILE_EXISTS INVITE_WINDOW INVITE_INVALID SCOPE_MISMATCH BEGIN_LOCK PROFILE_CREATE PROFILE_PREPARE RPC_PROTOCOL RPC_NETWORK RPC_HTTP RPC_MAC RPC_RESPONSE LOCAL_STATE OWNER_STOP POPUP_UNAVAILABLE UNEXPECTED PREVIEW_REQUEST PREVIEW_CONSENT PREVIEW_STOP PREVIEW_CLOSE PREVIEW_EXPIRED PREVIEW_MEDIA PREVIEW_RECHECK PREVIEW_OPEN_TIMEOUT EXPORT_PREPARE_TIMEOUT EXPORT_REQUEST EXPORT_CONSENT EXPORT_READY FLOW_PROTOCOL".split(" "));
 const OWNER_CODES=new Set("SESSION_PRE_PROBE PROBE_SEND PROBE_TIMEOUT PROBE_INVALID PROBE_EXPIRED SESSION_PRE_INVITE INVITE_HTTP_CONTEXT SESSION_POST_INVITE INVITE_RESPONSE INVITE_SEND CSR_TIMEOUT PEER_CLOSED LOCAL_STOP LOCAL_STOP_UNKNOWN MASTER_NOT_CURRENT UNEXPECTED RESUME_SESSION RESUME_HELLO RESUME_SESSION_POST PREVIEW_REQUEST PREVIEW_OPEN_TIMEOUT PREVIEW_READY_SESSION PREVIEW_STOP_SESSION_PRE PREVIEW_STOP_SEND PREVIEW_CLOSE_TIMEOUT PREVIEW_CLOSE_ACK PREVIEW_STOP_SESSION_POST PREVIEW_CLOSE_UNCERTAIN PREVIEW_AUTHORITY_CHANGED EXPORT_REQUEST EXPORT_PREPARE_TIMEOUT EXPORT_READY FLOW_PROTOCOL FLOW_WINDOW_CLOSED".split(" "));
 function probeFresh(){return probeChallenge!==null&&performance.now()<probeUntil;}
 function requireFresh(){if(!probeFresh()){inviteStep="PROBE_EXPIRED";need(false);}}
@@ -74,10 +74,10 @@ function render(){
     $("choose-project").disabled=busy||fault||phase!=="choose";
     $("project-select").disabled=busy||fault||phase!=="choose";
     $("link").disabled=busy||fault||phase!=="ready";
-    $("footage").hidden=!(["active","media","mix-choice","mix-preparing","mix-assigning","mix-running","mix-restoring","song-choice","editing","preview-requested","preview-active","preview-stopping","export-preparing","assigning","running","complete"].includes(phase));
-    $("mix").hidden=!(["mix-choice","mix-preparing","mix-assigning","mix-running","mix-restoring","song-choice","editing","preview-requested","preview-active","preview-stopping","export-preparing","assigning","running","complete"].includes(phase));
-    $("cameras").hidden=!(["song-choice","editing","preview-requested","preview-active","preview-stopping","export-preparing","assigning","running","complete"].includes(phase));
-    $("frames").hidden=!(["editing","preview-requested","preview-active","preview-stopping","export-preparing","assigning","running","complete"].includes(phase));
+    $("footage").hidden=!(["active","media","mix-choice","mix-preparing","mix-assigning","mix-running","mix-restoring","song-choice","editing","preview-consent","preview-requested","preview-active","preview-stopping","export-consent","export-preparing","assigning","running","complete"].includes(phase));
+    $("mix").hidden=!(["mix-choice","mix-preparing","mix-assigning","mix-running","mix-restoring","song-choice","editing","preview-consent","preview-requested","preview-active","preview-stopping","export-consent","export-preparing","assigning","running","complete"].includes(phase));
+    $("cameras").hidden=!(["song-choice","editing","preview-consent","preview-requested","preview-active","preview-stopping","export-consent","export-preparing","assigning","running","complete"].includes(phase));
+    $("frames").hidden=!(["editing","preview-consent","preview-requested","preview-active","preview-stopping","export-consent","export-preparing","assigning","running","complete"].includes(phase));
     $("mount").disabled=busy||fault||phase!=="active";
     $("useMix").disabled=busy||fault||phase!=="mix-choice";
     $("changeMix").disabled=busy||fault||phase!=="editing"||!mixRevision||!!previewIdentity;
@@ -178,7 +178,9 @@ async function operation(fn,code=null){
     busy=true;render();
     try{guard();await fn();}catch{halt(true,code);}finally{
         busy=false;render();
-        if(!fault&&queuedClose){const b=queuedClose;queuedClose=null;void operation(()=>previewStoppedV2(b),"PREVIEW_CLOSE_ACK");}
+        if(!fault&&queuedClose){const b=queuedClose;queuedClose=null;
+            if(flowRequest&&sameFlow(b,["outcome"]))void operation(()=>previewStoppedV2(b),"PREVIEW_CLOSE_ACK");
+        }
     }
 }
 async function preflight(){
@@ -646,9 +648,12 @@ async function previewStopped(body){
     text("preview-status","Previa detenida; puedes editar.");
 }
 async function flowDecision(kind,b){
-    need(flowRequest?.kind===kind&&sameFlow(b,["approved"])&&typeof b.approved==="boolean"&&
-         phase===(kind==="preview"?"preview-consent":"export-consent"));
-    if(!b.approved){
+    need(flowRequest?.kind===kind&&sameFlow(b,["decision"])&&
+        ["approved","declined","cancelled","expired"].includes(b.decision));
+    if(flowRequest.decision!==undefined){need(flowRequest.decision===b.decision);return;}
+    need(phase===(kind==="preview"?"preview-consent":"export-consent")&&flowRemaining()>0);
+    flowRequest.decision=b.decision;
+    if(b.decision!=="approved"){
         clearTimer();flowRequest=null;phase="editing";
         if(kind==="preview"){previewIdentity=null;closedPreview=null;}
         else{pendingExport=null;exportUntil=0;}
@@ -662,12 +667,15 @@ async function flowDecision(kind,b){
     }
 }
 async function previewReadyV2(b){
-    need(flowRequest?.kind==="preview"&&sameFlow(b)&&phase==="preview-requested");
+    need(flowRequest?.kind==="preview"&&sameFlow(b)&&flowRemaining()>0);
+    if(phase==="preview-active"||phase==="preview-stopping")return;
+    need(phase==="preview-requested");
     await previewReady(flowBase(b));
 }
 async function previewStoppedV2(b){
     need(flowRequest?.kind==="preview"&&sameFlow(b,["outcome"])&&
         ["preview-active","preview-stopping"].includes(phase)&&["qualified","unqualified","uncertain"].includes(b.outcome));
+    flowRequest.receivedClose=canonical(b);
     clearTimer();closedPreview=null;
     if(b.outcome==="uncertain"){halt(true,"PREVIEW_CLOSE_UNCERTAIN");return;}
     try{await checkSession();}catch{halt(true,"PREVIEW_STOP_SESSION_POST");return;}
@@ -678,6 +686,7 @@ async function previewStoppedV2(b){
             if(await refreshCurrentMaster())closedPreview=previewIdentity;
         }catch{halt(true,"PREVIEW_AUTHORITY_CHANGED");return;}
     }
+    if(flowRemaining()<=0){halt(true,"FLOW_WINDOW_CLOSED");return;}
     flowRequest=null;previewIdentity=null;phase="editing";
     text("preview-status",closedPreview?"Previa cerrada y autorizada para exportar.":b.outcome==="qualified"?
       "Previa cerrada; el máster no está vigente.":"Previa cerrada sin autorización de exportación. Puedes solicitar otra.");
@@ -687,7 +696,7 @@ async function exportReadyV2(b){
     await exportReady(flowBase(b));
 }
 
-function exportFresh(){guard();need(pendingExport&&performance.now()<exportUntil);}
+function exportFresh(){guard();need(pendingExport&&performance.now()<exportUntil&&(!flowV2||flowRemaining()>0));}
 $("renderFrames").addEventListener("click",()=>operation(async()=>{
     need(phase==="editing"&&!previewIdentity);
     if(!masterIsCurrent())return;
@@ -825,6 +834,10 @@ window.addEventListener("message",event=>{
         if(b&&Number.isSafeInteger(b.serial)&&b.serial>0&&b.serial<=flowSerial&&
            (!flowRequest||b.serial<flowRequest.choice.serial))return;
         if(m.type==="preview-stopped-v2"&&busy&&sameFlow(b,["outcome"])){
+            if(flowRequest.receivedClose!==undefined){
+                if(flowRequest.receivedClose!==canonical(b))halt(true,"PREVIEW_CLOSE_ACK");
+                return;
+            }
             if(queuedClose&&canonical(queuedClose)!==canonical(b)){halt(true,"PREVIEW_CLOSE_ACK");return;}
             queuedClose=b;return;
         }

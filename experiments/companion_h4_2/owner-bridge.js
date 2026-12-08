@@ -3,10 +3,11 @@
 // before the old ceremony's media-phase switch; no second listener/handshake.
 // No local RPC media operation is callable directly by the owner window.
 class FrameOwnerBridge{
-  constructor({origin,popup,channel,scope,rpc,send,player,askPreview,onStop,askMix=null,askExport=null,cancelMixConsent=null,flowV2=false,flowAlive=()=>true}){
+  constructor({origin,popup,channel,scope,rpc,send,player,askPreview,onStop,askMix=null,askExport=null,cancelMixConsent=null,flowV2=false,flowAlive=()=>true,flowRemaining=()=>0}){
     Object.assign(this,{origin,popup,channel,scope,rpc,send,player,askPreview,onStop,askMix,askExport,cancelMixConsent});
     this.phase="media";this.serial=0;this.choice=null;
-    this.flowV2=flowV2;this.flowAlive=flowAlive;this.flowRequest=null;this.lastFlowSerial=0;
+    this.flowV2=flowV2;this.flowAlive=flowAlive;this.flowRemaining=flowRemaining;
+    this.flowRequest=null;this.lastFlowSerial=0;this.qualifiedChoice=null;this.techTimer=null;
   }
   fields(o,keys){return o&&typeof o==="object"&&!Array.isArray(o)&&Object.keys(o).sort().join(",")===keys.slice().sort().join(",");}
   equalScope(s){return this.fields(s,["owner","project","device","origin","environment"])&&
@@ -17,13 +18,13 @@ class FrameOwnerBridge{
     b.snapshot_sha256===this.choice.snapshot_sha256;}
   async stop(reason=null){
     if(this.phase==="stop")return;
-    this.phase="stop";++this.serial;
+    this.phase="stop";++this.serial;clearTimeout(this.techTimer);this.qualifiedChoice=null;
     if(this.cancelMixConsent)this.cancelMixConsent();
-    await this.player.stop(false);
+    try{await this.player.stop(false);}catch{}
     const allowed=["MIX_REQUEST","MIX_CONSENT","MIX_PREPARE_RPC","MIX_READY",
       "MIX_ASSIGNMENT","MIX_ASSIGN_RPC","MIX_RESULT"];
     if(this.flowV2)allowed.push("PREVIEW_REQUEST","PREVIEW_CONSENT","PREVIEW_STOP","PREVIEW_CLOSE",
-      "PREVIEW_EXPIRED","PREVIEW_MEDIA","PREVIEW_RECHECK","EXPORT_REQUEST","EXPORT_CONSENT","EXPORT_READY","FLOW_PROTOCOL");
+      "PREVIEW_EXPIRED","PREVIEW_MEDIA","PREVIEW_RECHECK","PREVIEW_OPEN_TIMEOUT","EXPORT_PREPARE_TIMEOUT","EXPORT_REQUEST","EXPORT_CONSENT","EXPORT_READY","FLOW_PROTOCOL");
     this.onStop(allowed.includes(reason)?reason:null);
   }
   flowChoice(b,extra=[]){
@@ -43,28 +44,40 @@ class FrameOwnerBridge{
     const isPreview=kind==="preview";
     const q=this.flowChoice(b,isPreview?["snapshot"]:[]);
     this.flowRequest=q;this.choice=this.baseChoice(q);
+    if(isPreview)this.qualifiedChoice=null;
+    else if(!this.qualifiedChoice||!this.sameFlow({...this.choice,serial:this.qualifiedChoice.serial},this.qualifiedChoice))
+      throw Error("EXPORT_REQUEST");
     const serial=++this.serial;
     this.phase=isPreview?"preview-pending":"preparing";
-    const consent=await (isPreview?this.askPreview(this.choice):this.askExport(this.choice));
+    const decision=await (isPreview?this.askPreview(this.choice):this.askExport(this.choice));
     if(serial!==this.serial)return;
-    const approved=consent===true&&this.flowAlive();
-    if(!approved){this.phase="media";this.flowRequest=null;this.choice=null;}
-    this.send(kind+"-decision-v2",{...q,approved});
-    if(!approved)return;
-    if(isPreview){
-      this.phase="preview-opening";
-      await this.player.open({...this.baseChoice(q),snapshot:b.snapshot},true);
-      if(serial!==this.serial)return;
-      if(this.player.closed)throw Error("PREVIEW_CLOSE");
-      this.phase="preview-active";
-      this.send("preview-ready-v2",q);
-    }else{
-      const r=await this.rpc("prepare-export",{...this.baseChoice(q),local_consent:true});
-      if(serial!==this.serial)return;
-      if(r.type!=="export-ready"||!this.fields(r.body,["scope","recipe_revision_id","snapshot_sha256"])||
-         !this.same(r.body))throw Error("EXPORT_READY");
-      this.phase="ready";this.send("export-ready-v2",q);
-    }
+    if(!["approved","declined","cancelled","expired"].includes(decision)||!this.flowAlive())
+      throw Error("FLOW_PROTOCOL");
+    if(decision!=="approved"){this.phase="media";this.flowRequest=null;this.choice=null;}
+    this.send(kind+"-decision-v2",{...q,decision});
+    if(decision!=="approved")return;
+    // Technical budget begins only after the actual local decision. The
+    // authoritative administrative cutoff always wins.
+    const technical=Math.min(isPreview?20000:60000,this.flowRemaining());
+    if(technical<=0)throw Error("FLOW_PROTOCOL");
+    const deadline=performance.now()+technical;
+    this.techTimer=setTimeout(()=>{if(serial===this.serial)this.stop(isPreview?"PREVIEW_OPEN_TIMEOUT":"EXPORT_PREPARE_TIMEOUT");},technical);
+    try{
+      if(isPreview){
+        this.phase="preview-opening";
+        await this.player.open({...this.baseChoice(q),snapshot:b.snapshot},true);
+        if(serial!==this.serial)return;
+        if(this.player.closed||!this.flowAlive()||performance.now()>=deadline)throw Error("PREVIEW_CLOSE");
+        this.phase="preview-active";
+        this.send("preview-ready-v2",q);
+      }else{
+        const r=await this.rpc("prepare-export",{...this.baseChoice(q),local_consent:true});
+        if(serial!==this.serial)return;
+        if(!this.flowAlive()||performance.now()>=deadline||r.type!=="export-ready"||!this.fields(r.body,["scope","recipe_revision_id","snapshot_sha256"])||
+           !this.same(r.body))throw Error("EXPORT_READY");
+        this.phase="ready";this.send("export-ready-v2",q);
+      }
+    }finally{clearTimeout(this.techTimer);this.techTimer=null;}
   }
   async closeFlow(qualify=true,reason=null){
     if(this.phase==="preview-closing")return;
@@ -79,6 +92,7 @@ class FrameOwnerBridge{
       try{this.send("preview-stopped-v2",{...q,outcome});}finally{await this.stop(reason||"PREVIEW_CLOSE");}
       return;
     }
+    this.qualifiedChoice=outcome==="qualified"?q:null;
     this.phase="media";this.flowRequest=null;this.choice=null;
     this.send("preview-stopped-v2",{...q,outcome});
   }
@@ -150,7 +164,7 @@ class FrameOwnerBridge{
       if(m.type==="prepare-mix"&&this.phase==="media"&&this.player.closed){
         if(!this.fields(b,["scope","mix_revision_id","mix_plan_sha256"])||!this.equalScope(b.scope)||
            !/^[0-9a-f]{64}$/.test(b.mix_plan_sha256)||typeof b.mix_revision_id!=="string")throw Error("MIX_REQUEST");
-        this.mixChoice=b;this.phase="mix-preparing";
+        this.qualifiedChoice=null;this.mixChoice=b;this.phase="mix-preparing";
         if(typeof this.askMix!=="function"||await this.askMix(b)!==true||this.phase!=="mix-preparing")throw Error("MIX_CONSENT");
         let r;
         try{r=await this.rpc("prepare-mix",{...b,local_consent:true});}
@@ -216,29 +230,30 @@ class LocalMixConsent {
   }
   hide(){this.panel.hidden=true;this.approve.disabled=true;this.deny.disabled=true;this.summary.textContent="";}
   ask(choice,operation="mix",realUntil=null){
-    if(this.pending||!this.alive()||!["mix","preview","export"].includes(operation))return Promise.resolve(false);
+    if(this.pending||!this.alive()||!["mix","preview","export"].includes(operation))return Promise.resolve(realUntil===null?false:"cancelled");
     const id=operation==="mix"?choice.mix_revision_id:choice.recipe_revision_id;
     const hash=operation==="mix"?choice.mix_plan_sha256:choice.snapshot_sha256;
-    if(typeof id!=="string"||typeof hash!=="string")return Promise.resolve(false);
+    if(typeof id!=="string"||typeof hash!=="string")return Promise.resolve(realUntil===null?false:"cancelled");
     const label={mix:"mezcla",preview:"previa",export:"exportación"}[operation];
     this.summary.textContent="Autoriza "+label+" de la revisión "+id.slice(0,8)+" / "+hash.slice(0,12)+
-      ". Sólo originales consentidos. No se subirán archivos.";
+      ". Sólo originales consentidos. No se subirán archivos."+(realUntil!==null?" Decide cuando estés listo, mientras la sesión siga vigente.":"");
     this.approve.textContent="Autorizar "+label;this.deny.textContent="Cancelar "+label;
     this.panel.hidden=false;this.approve.disabled=false;this.deny.disabled=false;
     const budget=realUntil===null?(operation==="preview"?Math.min(this.budget,15000):this.budget):Math.max(0,realUntil-this.clock());
     const until=this.clock()+budget;
     return new Promise(resolve=>{
-      this.pending={resolve,until,timer:setTimeout(()=>this.finish(false),budget),watch:null};
-      if(realUntil!==null)this.pending.watch=setInterval(()=>{if(!this.alive())this.finish(false);},1000);
+      this.pending={resolve,until,typed:realUntil!==null,timer:setTimeout(()=>this.finish(false,"expired"),budget),watch:null};
+      if(realUntil!==null)this.pending.watch=setInterval(()=>{if(!this.alive())this.finish(false,"cancelled");},1000);
     });
   }
   decide(event,approved){
     if(!this.pending||!event.isTrusted||document.visibilityState!=="visible"||!document.hasFocus())return;
-    this.finish(approved===true&&this.alive()&&this.clock()<this.pending.until);
+    const live=this.alive()&&this.clock()<this.pending.until;
+    this.finish(approved===true&&live,live?"declined":"expired");
   }
-  finish(approved){
+  finish(approved,reason="cancelled"){
     const p=this.pending;if(!p)return;
-    this.pending=null;clearTimeout(p.timer);if(p.watch!==null)clearInterval(p.watch);this.hide();p.resolve(approved===true);
+    this.pending=null;clearTimeout(p.timer);if(p.watch!==null)clearInterval(p.watch);this.hide();p.resolve(p.typed?(approved===true?"approved":reason):approved===true);
   }
   cancel(){this.finish(false);}
 }
