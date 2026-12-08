@@ -2,7 +2,7 @@
 <html lang="es">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Montara · Stage V2 ensayo físico</title>
-<link rel="stylesheet" href="/h42/montara.css"></head>
+<link id="stage-style" rel="preload" as="style" href="/h42/montara.css"></head>
 <body>
 <header class="top"><span class="brand">Montara</span><nav class="steps"><span>Footage</span><span>Mix</span><span>Cameras</span><span>Frames</span></nav></header>
 <main>
@@ -11,6 +11,7 @@
 <p class="hint">Ensayo físico sintético H4.3, no beta operativa. Perfil plano CFR30, velocidad 1×. Originales y resultado locales. No se conectan endpoints V1.</p>
 <p><a class="link" href="/auth/login" target="_blank" rel="noopener noreferrer">Iniciar sesión (si hace falta)</a> <button class="btn ghost" id="session" disabled>Comprobar sesión</button></p>
 <p id="owner"></p><p id="project"></p><p id="device"></p>
+<label>Proyecto <select id="project-select" disabled></select></label>
 <div class="actions"><button class="btn ghost" id="choose-project" disabled>Elegir proyecto de ensayo físico</button><button class="btn primary" id="link" disabled>Vincular Companion</button><button class="btn ghost" id="revoke" disabled>Desvincular</button><button class="btn ghost" id="stop" disabled>Solicitar parada</button></div>
 <p class="hint" id="status" role="status">Esperando Companion.</p><p id="result"></p><p id="recovery" hidden></p>
 </section>

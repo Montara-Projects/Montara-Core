@@ -194,6 +194,51 @@ def layout_parent(state,layout,*,create=False):
     return parent
 
 
+def short_workspace_record(record,identity):
+    """Same portable identity binding for every short workspace operation."""
+    return {"layout":SHORT_LAYOUT,"identity":list(identity),"ref":record["ref"],
+            "scope":record["envelope"]["scope"],"request_id":record["request_id"],
+            "envelope_sha256":record["envelope_sha256"]}
+
+
+def resolve_short_workspace(state,record,row,*,allow_cleaned=False):
+    require(isinstance(row,dict) and isinstance(row.get("identity"),list)
+            and len(row["identity"])==2 and all(type(x) is int for x in row["identity"])
+            and row["identity"][0]==state.install.identity[0]
+            and row==short_workspace_record(record,row["identity"]),"workspace journal mismatch")
+    require(read(state.install,LAYOUT_FENCE)=={"layout":SHORT_LAYOUT},"layout fence missing")
+    path=layout_parent(state,SHORT_LAYOUT).path/record["ref"]["id"]
+    try:
+        root=private(path)
+    except FileNotFoundError:
+        require(allow_cleaned,"attempt workspace missing")
+        return path
+    require(list(root.identity)==row["identity"],"attempt workspace changed")
+    return root.path
+
+
+def admit_short_workspace(state,record):
+    """Under the installation lock, no aliases or reuse across operations."""
+    ref=record["ref"]["id"]
+    require(state.workspace_layout==SHORT_LAYOUT and uuid4_value(ref),"short workspace required")
+    # The UUID is global to this installation, including historical legacy
+    # journals. An export's own freshly written exact record is the only
+    # permissible journal at admission.
+    for scope_dir in state.install.path.iterdir():
+        if not sha_value(scope_dir.name):continue
+        association=private(scope_dir)
+        for folder in ("work","mix-attempts"):
+            require(not os.path.lexists(association.path/folder/ref),"attempt workspace already exists")
+        previous=association.path/"attempts"/(ref+".json")
+        if os.path.lexists(previous):
+            require(association.path==state.root.path and record["envelope"]["scope"]["operation"]=="export"
+                    and read(private(previous.parent),previous.name)==record,"attempt identity already exists")
+    write(state.install,LAYOUT_FENCE,{"layout":SHORT_LAYOUT})
+    parent=layout_parent(state,SHORT_LAYOUT,create=True)
+    require(not os.path.lexists(parent.path/ref),"attempt workspace already exists")
+    return parent
+
+
 def staged_record(state,ref):
     """The journal, not directory discovery, is the sole layout authority."""
     record=exact_record(state,ref)
@@ -210,16 +255,17 @@ def staged_record(state,ref):
         layout=LEGACY_LAYOUT
     else:
         layout=SHORT_LAYOUT
-        require(phase=={"attempt":ref,"layout":SHORT_LAYOUT} and row=={
-            "layout":SHORT_LAYOUT,"identity":row["identity"],"ref":record["ref"],
-            "scope":record["envelope"]["scope"],"request_id":record["request_id"],
-            "envelope_sha256":record["envelope_sha256"]},"workspace journal mismatch")
+        require(phase=={"attempt":ref,"layout":SHORT_LAYOUT} and row==short_workspace_record(record,row["identity"]),"workspace journal mismatch")
         require(read(state.install,LAYOUT_FENCE)=={"layout":SHORT_LAYOUT},"layout fence missing")
     return row,layout_parent(state,layout)
 
 
 def workspace_path(state,ref,*,allow_cleaned=False):
     row,parent=staged_record(state,ref)
+    if row.get("layout")==SHORT_LAYOUT:
+        record=exact_record(state,ref)
+        return resolve_short_workspace(state,record,row,allow_cleaned=allow_cleaned and
+               not os.path.lexists(parent.path/ref) and read(state.attempts,ref+".cleanup")==row)
     path=parent.path/ref
     try:
         workspace=private(path)
@@ -254,13 +300,7 @@ def preflight_workspace(state,record,registry,publication,location_id):
             auxiliary(publication.root.path/filename)
         for binding in registry.bindings.values():
             auxiliary(binding.root.path/binding.filename)
-    if layout==SHORT_LAYOUT:
-        # Fence is durable before first short allocation. A managed older slot
-        # must refuse this state; old binaries invoked directly cannot know it.
-        write(state.install,LAYOUT_FENCE,{"layout":SHORT_LAYOUT})
-    parent=layout_parent(state,layout,create=True)
-    if layout==SHORT_LAYOUT:
-        require(not os.path.lexists(workspace),"attempt workspace already exists")
+    parent=admit_short_workspace(state,record) if layout==SHORT_LAYOUT else layout_parent(state,layout,create=True)
     return parent,workspace
 
 
@@ -378,6 +418,49 @@ def installation_lock(root):
                 msvcrt.locking(lock.fileno(),msvcrt.LK_UNLCK,1)
             else:
                 fcntl.flock(lock.fileno(),fcntl.LOCK_UN)
+
+
+def pending_owner_intents(association):
+    """Durable correlation only, never execution authority. No fallback on
+    incomplete/ambiguous owner request creation or assignment."""
+    directory=association.path/"owner-intents"
+    if not os.path.lexists(directory):return []
+    root=private(directory);rows=[];files={p.name for p in root.path.iterdir()}
+    require(len(files)<=2048,"owner intent capacity")
+    for filename in files:
+        stem,suffix=filename.rsplit(".",1)
+        require(stem.startswith("h42-") and uuid4_value(stem[4:]) and suffix in ("json","job","ref","done")
+                and stem+".json" in files,"owner intent journal")
+    for filename in sorted(files):
+        if not filename.endswith(".json"):continue
+        row=read(root,filename);request=filename[:-5]
+        require(set(row)=={"scope","operation","request_id","revision","digest"}
+                and row["request_id"]==request and row["operation"] in ("mix","export")
+                and uuid4_value(row["revision"]) and sha_value(row["digest"])
+                and binding_id(row["scope"])==association.path.name,"owner intent identity")
+        job=read(root,request+".job") if request+".job" in files else None
+        ref=read(root,request+".ref") if request+".ref" in files else None
+        if job is not None:require(uuid4_value(job),"owner job")
+        if ref is not None:require(validated_ref(ref)==ref and ref["job_id"]==job,"owner ref")
+        if request+".done" in files:
+            require(ref is not None and read(root,request+".done")=={"ref":ref,"state":"succeeded"},"owner terminal journal")
+        else:rows.append((root,row,ref))
+    return rows
+
+def ensure_idle_reservations(install):
+    """Existing installation-wide reservation authority, under its lock."""
+    for scope_dir in install.path.iterdir():
+        if not sha_value(scope_dir.name):continue
+        association=private(scope_dir)
+        require(not pending_owner_intents(association),"previous owner intent unresolved")
+        folder=association.path/"reservations"
+        if not os.path.lexists(folder):continue
+        reservations=private(folder)
+        for file in reservations.path.glob("*.json"):
+            read(reservations,file.name)
+            released=read(reservations,file.stem+".released")
+            require(released in ({"reason":"published"},{"reason":"stopped"},{"reason":"parked"}),
+                    "previous reservation unresolved")
 
 
 def reserve(state,record,budget):
@@ -719,8 +802,7 @@ def execute_new(client,state,record,execute):
                         "unexpected staged workspace")
                 row={"identity":list(created_root.identity)}
                 if state.workspace_layout==SHORT_LAYOUT:
-                    row.update(layout=SHORT_LAYOUT,ref=record["ref"],scope=env["scope"],
-                               request_id=record["request_id"],envelope_sha256=record["envelope_sha256"])
+                    row=short_workspace_record(record,created_root.identity)
                 write(state.attempts,ref+".staged",row)
             spec,_=registry.stage(context,env["sources"],env["snapshot"],env["snapshot_sha256"],
                                   env["scope"],parent.path,on_created=created)

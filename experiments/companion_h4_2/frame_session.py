@@ -3,6 +3,7 @@ The trusted installed launcher must supply the already admitted adapter and
 active local scope. This module is NOT wired into the old physical launcher.
 """
 import hashlib
+import os
 import time
 from client import validated_ref,uuid4_value,sha_value,FRAME_CAPABILITY,check
 from local import frame_snapshot,frame_sources,validate_envelope,hash_stream,regular,verify_portable_receipt
@@ -51,7 +52,8 @@ class FrameSession:
         check(consent is True and self.preview_closed() is True,"local export consent or preview still active")
         # No frame advertisement until the actual selected adapter is admitted.
         with installation_lock(self.state.install):
-            check(not list(self.state.attempts.path.iterdir()),"new attempt context required")
+            if not getattr(self.client,"mix_enabled",False):
+                check(not list(self.state.attempts.path.iterdir()),"new attempt context required")
             if getattr(self.client,"mix_enabled",False):self.state.ensure_idle_reservations()
             check(self.admit_adapter()==FRAME_CAPABILITY,"frame adapter unavailable")
             started=self.clock()
@@ -103,11 +105,17 @@ class FrameSession:
         # Irreversible session fence before reading or mutating state.
         self.phase="stopped"
         with installation_lock(self.state.install):
-            check(self.preview_closed() is True and not list(self.state.attempts.path.iterdir()),
-                  "unexpected local work")
+            check(self.preview_closed() is True,"unexpected local work")
+            if not getattr(self.client,"mix_enabled",False):
+                check(not list(self.state.attempts.path.iterdir()),"new attempt context required")
             rows=self.client.discover()
             check(len(rows)==1,"one Core assignment required")
             row=self.validate_assignment(body,rows[0])
+            check(not os.path.lexists(self.state.attempts.path/(row["ref"]["id"]+".json")),"attempt already recorded")
+            # Previous published journals may exist, but never let run_once
+            # choose a different unresolved attempt from this association.
+            for old in self.state.attempts.path.glob("*.json"):
+                check(read(self.state.reservations,old.stem+".released")["reason"] in ("published","stopped","parked"),"previous attempt unresolved")
             self.state.attempt(row)
             result=run_once(ExactDiscovery(self.client,row),self.state,self.execute)
             check(result is not None,"no frame result")

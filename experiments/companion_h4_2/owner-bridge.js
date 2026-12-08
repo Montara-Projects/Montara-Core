@@ -27,10 +27,31 @@ class FrameOwnerBridge{
     const m=event.data;
     if(event.source!==this.popup||event.origin!==this.origin||!this.fields(m,["v","channel","type","body"])||
       m.v!==1||m.channel!==this.channel)return false;
-    if(!["preview-request","preview-stop","prepare-export","assignment","prepare-mix","mix-assignment","stop"].includes(m.type))return false;
+    if(!["preview-request","preview-stop","prepare-export","assignment","prepare-mix","mix-assignment","restore-mix","restore-master","work-record","stop"].includes(m.type))return false;
     const b=m.body;
     try{
       if(m.type==="stop"){await this.stop();return true;}
+      if(m.type==="work-record"&&["mix-ready","ready"].includes(this.phase)){
+        const before=this.phase,serial=this.serial;
+        const r=await this.rpc("work-record",b);
+        if(this.phase!==before||serial!==this.serial)return true;
+        if(r.type!=="work-recorded")throw Error("WORK_RECORD");
+        this.send("work-recorded",r.body);return true;
+      }
+      if(["restore-mix","restore-master"].includes(m.type)&&this.phase==="media"){
+        const byMaster=m.type==="restore-master";
+        if(!this.fields(b,byMaster?["scope","representation_id"]:["scope","mix_revision_id","mix_plan_sha256","binding"])||
+           !this.equalScope(b.scope))throw Error("MIX_REQUEST");
+        this.phase="mix-restoring";
+        const r=await this.rpc(m.type,b);
+        if(this.phase!=="mix-restoring")return true;
+        if(r.type!=="mix-restored"||!this.fields(r.body,["scope","mix_revision_id","mix_plan_sha256","binding"])||
+           !this.equalScope(r.body.scope)||!r.body.binding||
+           (byMaster?r.body.binding.representation_id!==b.representation_id:
+            r.body.mix_revision_id!==b.mix_revision_id||r.body.mix_plan_sha256!==b.mix_plan_sha256||
+            Object.keys(b.binding).some(k=>r.body.binding[k]!==b.binding[k])))throw Error("MIX_RESULT");
+        this.phase="media";this.send("mix-restored",r.body);return true;
+      }
       if(m.type==="preview-request"&&this.phase==="media"){
         if(!this.fields(b,["scope","recipe_revision_id","snapshot_sha256","snapshot"])||!this.correlation(b))
           throw Error("PREVIEW_REQUEST");
@@ -48,6 +69,7 @@ class FrameOwnerBridge{
         if(!this.fields(b,["scope","recipe_revision_id","snapshot_sha256"])||!this.same(b))
           throw Error("PREVIEW_STOP");
         const before=this.phase;++this.serial;this.phase="preview-closing";
+        if(before==="preview-pending"&&this.cancelMixConsent)this.cancelMixConsent();
         if(before!=="preview-pending"&&await this.player.stop()!==true)throw Error("PREVIEW_CLOSE");
         this.phase="media";this.send("preview-stopped",this.choice);this.choice=null;return true;
       }
@@ -119,14 +141,20 @@ class LocalMixConsent {
     this.hide();
   }
   hide(){this.panel.hidden=true;this.approve.disabled=true;this.deny.disabled=true;this.summary.textContent="";}
-  ask(choice){
-    if(this.pending||!this.alive())return Promise.resolve(false);
-    this.summary.textContent="Revision "+choice.mix_revision_id.slice(0,8)+" / plan "+choice.mix_plan_sha256.slice(0,12)+
-      ". Autoriza solo esta revision y los originales ya consentidos. No se subiran archivos.";
+  ask(choice,operation="mix"){
+    if(this.pending||!this.alive()||!["mix","preview","export"].includes(operation))return Promise.resolve(false);
+    const id=operation==="mix"?choice.mix_revision_id:choice.recipe_revision_id;
+    const hash=operation==="mix"?choice.mix_plan_sha256:choice.snapshot_sha256;
+    if(typeof id!=="string"||typeof hash!=="string")return Promise.resolve(false);
+    const label={mix:"mezcla",preview:"previa",export:"exportación"}[operation];
+    this.summary.textContent="Autoriza "+label+" de la revisión "+id.slice(0,8)+" / "+hash.slice(0,12)+
+      ". Sólo originales consentidos. No se subirán archivos.";
+    this.approve.textContent="Autorizar "+label;this.deny.textContent="Cancelar "+label;
     this.panel.hidden=false;this.approve.disabled=false;this.deny.disabled=false;
-    const until=this.clock()+this.budget;
+    const budget=operation==="preview"?Math.min(this.budget,15000):this.budget;
+    const until=this.clock()+budget;
     return new Promise(resolve=>{
-      this.pending={resolve,until,timer:setTimeout(()=>this.finish(false),this.budget)};
+      this.pending={resolve,until,timer:setTimeout(()=>this.finish(false),budget)};
     });
   }
   decide(event,approved){
