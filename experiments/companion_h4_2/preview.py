@@ -52,6 +52,7 @@ class PreviewSession:
 
     def open(self,request,*,consent):
         check(consent is True and self.closed,"explicit local preview consent required")
+        self.last_authorized=None
         check(type(request) is dict and set(request)==CORRELATION|{"snapshot"} and
               request["scope"]==self.state.scope and uuid4_value(request["recipe_revision_id"]) and
               sha_value(request["snapshot_sha256"]),"preview scope or identity")
@@ -153,11 +154,13 @@ class PreviewSession:
         check(type(body) is dict and set(body)=={"session"},"preview check fields")
         a=self._current(body,check_peer=True)
         return {"session":a["id"],"remaining_ms":max(0,int((a["deadline"]-self.clock())*1000))}
-    def close(self):
+    def close(self,*,preserve_authority=False):
         # Drop all local-only copies. No durable media or remote mutation.
         if self._active is not None:
             self._last_closed=self._active["id"]
         self._active=None
+        if not preserve_authority:
+            self.last_authorized=None
     def dispatch(self,kind,body):
         # Called ONLY by the existing authenticated loopback Rpc; owner page
         # never receives these return values, only correlation/status.
@@ -170,19 +173,26 @@ class PreviewSession:
             if kind=="preview-check":
                 return "preview-live",self.check_live(body)
             if kind=="preview-close":
-                check(type(body) is dict and set(body)=={"session"},"preview close fields")
+                check(type(body) is dict and (set(body)=={"session"} or
+                      set(body)=={"session","qualify"} and type(body["qualify"]) is bool),"preview close fields")
+                typed="qualify" in body
+                qualified=False
                 if self.closed:
                     check(body["session"]==self._last_closed and self._last_closed is not None,"preview close identity")
+                    if typed:
+                        self.last_authorized=None
                 else:
                     check(body["session"]==self._active["id"],"preview close identity")
                     a=self._active
-                    # A fully transferred exact authorized view can correlate
-                    # the subsequent export. No claim of browser HQ accuracy.
-                    if self.integrated and all(a["offsets"][k]==len(v) for k,v in a["blobs"].items()):
+                    # Only an explicit, live, completely transferred exact view
+                    # may authorize export. Check the deadline after authority I/O too.
+                    if body.get("qualify",True) and self.integrated and all(a["offsets"][k]==len(v) for k,v in a["blobs"].items()):
                         check(self.authority(a["request"])==a["authority"],"preview close authority")
-                        self.last_authorized=a["authority"]
-                    self.close()
-                return "preview-closed",{}
+                        if self.clock()<a["deadline"]:
+                            self.last_authorized=a["authority"]
+                            qualified=True
+                    self.close(preserve_authority=qualified)
+                return "preview-closed",({"outcome":"qualified" if qualified else "unqualified"} if typed else {})
             raise ValueError("preview operation unavailable")
         except Exception:
             self.close()

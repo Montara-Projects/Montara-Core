@@ -4,10 +4,13 @@ const HEX=/^[0-9a-f]{64}$/;
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 let key,channel,origin,popup,seq=0,phase="idle",busy=false,timer=null,pending=null,linkTimer=null;
 let integrated=null,localPlayer=null,localMixConsent=null,handoffUntil=0,linkUntilMs=0,linkMode="initial";
+const FLOW="ui-flow-v2";
+let flowV2=false,operationUntil=0,operationMono=0;
+function flowAlive(){return popup&&!popup.closed&&Date.now()<operationUntil*1000&&performance.now()<operationMono;}
 const pageProfile=document.body.dataset.profile;
 const deviceLabel=document.body.dataset.deviceLabel;
 const ownerOrigin=document.body.dataset.ownerOrigin;
-const STOP_CODES=new Set(["HANDOFF_TIMEOUT","WINDOW_CLOSED","PROBE_WINDOW","PROBE_EXPIRED","PROBE_STATE","PROBE_LOCK","PROFILE_EXISTS","INVITE_WINDOW","INVITE_INVALID","SCOPE_MISMATCH","BEGIN_LOCK","PROFILE_CREATE","PROFILE_PREPARE","RPC_PROTOCOL","RPC_NETWORK","RPC_HTTP","RPC_MAC","RPC_RESPONSE","LOCAL_STATE","OWNER_STOP","POPUP_UNAVAILABLE","UNEXPECTED"]);
+const STOP_CODES=new Set(["HANDOFF_TIMEOUT","WINDOW_CLOSED","PROBE_WINDOW","PROBE_EXPIRED","PROBE_STATE","PROBE_LOCK","PROFILE_EXISTS","INVITE_WINDOW","INVITE_INVALID","SCOPE_MISMATCH","BEGIN_LOCK","PROFILE_CREATE","PROFILE_PREPARE","RPC_PROTOCOL","RPC_NETWORK","RPC_HTTP","RPC_MAC","RPC_RESPONSE","LOCAL_STATE","OWNER_STOP","POPUP_UNAVAILABLE","UNEXPECTED","PREVIEW_REQUEST","PREVIEW_CONSENT","PREVIEW_STOP","PREVIEW_CLOSE","PREVIEW_EXPIRED","PREVIEW_MEDIA","PREVIEW_RECHECK","EXPORT_REQUEST","EXPORT_CONSENT","EXPORT_READY","FLOW_PROTOCOL"]);
 const STOP_PHASES=new Set(["idle","info","ready","armed","preparing","csr","confirming","active","registering","media","running","result","delivered","stop","opening","handshake","probing","consent"]);
 class LocalStop extends Error{constructor(code,at){super("STOP");this.code=code;this.at=at;}}
 const enc=new TextEncoder(),dec=new TextDecoder();
@@ -53,6 +56,7 @@ function stop(error=new LocalStop("LOCAL_STATE",phase),notify=true){
   if(phase==="stop"||phase==="result")return;
   const before=phase,detail=diagnostic(error,before);
   phase="stop";clearInterval(timer);clearTimeout(linkTimer);$("open").disabled=true;$("consent").disabled=true;
+  localMixConsent?.cancel();localPlayer?.stop(false);
   $("status").textContent="STOP ("+detail.phase+" / "+detail.code+"). Conserva el estado; no repitas. Consulta a Alfred.";
   try{if(notify&&popup&&!popup.closed)send(message("stop",detail));}catch{}
   // A clean handshake failure can stop the local service without effects.
@@ -72,6 +76,10 @@ async function boot(){
     const data=await rpc("info",{});
     need(data.type==="info"&&Number.isSafeInteger(data.body.link_until),"RPC_RESPONSE");
     linkUntilMs=data.body.link_until*1000;
+    if(Number.isSafeInteger(data.body.operation_until)&&data.body.operation_until===data.body.link_until+325&&
+       data.body.operation_until*1000>Date.now()){
+      operationUntil=data.body.operation_until;operationMono=performance.now()+operationUntil*1000-Date.now();
+    }
     const remaining=linkUntilMs-Date.now();
     need(remaining>0,"PROBE_WINDOW");
     // Single local deadline notification, no periodic network request.
@@ -104,6 +112,8 @@ $("open").addEventListener("click",async()=>{
     try{
       if(Date.now()>=linkUntilMs){stop(new LocalStop("PROBE_WINDOW",phase));return;}
       if(performance.now()>=handoffUntil||++tries>120||popup.closed){stop(new LocalStop("HANDOFF_TIMEOUT",phase));return;}
+      if(operationUntil&&pageProfile==="native")
+        send(message("init",{device_label:deviceLabel,mode:linkMode,capabilities:[FLOW],cutoff:operationUntil}));
       send(message("init",{device_label:deviceLabel,mode:linkMode}));
     }catch{stop();}
   };
@@ -119,12 +129,18 @@ window.addEventListener("message",async event=>{
   }
   if(m.type==="stop"){stop(new LocalStop("OWNER_STOP",phase),false);return;}
   try{
-    if(m.type==="ready"&&phase==="handshake"&&fields(m.body,[])){
+    if(m.type==="ready"&&phase==="handshake"&&(fields(m.body,[])||
+       operationUntil&&fields(m.body,["capability"])&&m.body.capability===FLOW)){
+      flowV2=m.body.capability===FLOW;
       if(Date.now()>=linkUntilMs){stop(new LocalStop("PROBE_WINDOW",phase));return;}
       if(performance.now()>=handoffUntil){stop(new LocalStop("HANDOFF_TIMEOUT",phase));return;}
       clearInterval(timer);phase="ready";$("status").textContent="Autoriza el vínculo en Montara cuando estés listo. Comprobaremos la conexión al pulsar; no hay que darse prisa.";return;
     }
-    if(m.type==="ready")return; // identical non-mutating handshake ACK
+    if(m.type==="ready"){
+      if(!(flowV2?fields(m.body,["capability"])&&m.body.capability===FLOW:fields(m.body,[])))
+        stop(new LocalStop("FLOW_PROTOCOL",phase));
+      return;
+    }
     if(m.type==="resume"&&phase==="ready"&&linkMode==="existing"){
       need(fields(m.body,["owner","project"])&&UUID.test(m.body.owner)&&UUID.test(m.body.project),"RPC_PROTOCOL");
       phase="confirming";clearTimeout(linkTimer);
@@ -187,22 +203,26 @@ $("consent").addEventListener("click",async event=>{
             $("preview-seek").value=String(body.frame);
             if(body.state==="stopped")$("preview-controls").hidden=true;
           }
-          send(message(kind,body));
+          if(!(flowV2&&kind==="preview-ready"))send(message(kind,body));
         }});
+    localPlayer.typedClose=flowV2;
+    localPlayer.onAutoClose=(reason,ok)=>{if(flowV2&&integrated?.phase==="preview-active"){
+      integrated.closeFlow(false,ok?reason:"PREVIEW_CLOSE").catch(()=>stop(new LocalStop("PREVIEW_CLOSE",phase)));
+    }};
     // Native installed path always needs the real local click. The explicit
     // Linux synthetic fixture retains its historical dialog for lab only.
     if(pageProfile==="native"){
       localMixConsent=new LocalMixConsent({panel:$("mix-local-consent"),summary:$("mix-local-summary"),
         approve:$("mix-local-approve"),deny:$("mix-local-deny"),
-        alive:()=>phase==="media"&&popup&&!popup.closed&&["mix-preparing","preview-pending","preparing"].includes(integrated?.phase)});
+        alive:()=>phase==="media"&&popup&&!popup.closed&&(!flowV2||flowAlive())&&["mix-preparing","preview-pending","preparing"].includes(integrated?.phase)});
     }
-    integrated=new FrameOwnerBridge({origin,popup,channel,scope:r.body.scope,rpc,player:localPlayer,
-        askPreview:b=>localMixConsent?localMixConsent.ask(b,"preview"):window.confirm("Autorizar esta previa local de la revisión guardada"),
+    integrated=new FrameOwnerBridge({origin,popup,channel,scope:r.body.scope,rpc,player:localPlayer,flowV2,flowAlive,
+        askPreview:b=>localMixConsent?localMixConsent.ask(b,"preview",flowV2?operationMono:null):window.confirm("Autorizar esta previa local de la revisión guardada"),
         askMix:b=>localMixConsent?localMixConsent.ask(b):window.confirm("Autorizar esta revisión de mezcla local"),
         cancelMixConsent:()=>localMixConsent?.cancel(),
-        askExport:b=>localMixConsent?localMixConsent.ask(b,"export"):window.confirm("Autorizar el montaje local de la misma revisión de previa"),
+        askExport:b=>localMixConsent?localMixConsent.ask(b,"export",flowV2?operationMono:null):window.confirm("Autorizar el montaje local de la misma revisión de previa"),
         onStop:reason=>{
-          stop(new LocalStop("LOCAL_STATE",phase));
+          stop(new LocalStop(flowV2&&STOP_CODES.has(reason)?reason:"LOCAL_STATE",phase));
           if(reason)$("status").textContent+=" Diagnostico local: "+reason+".";
         },
         send:(kind,body)=>{
@@ -213,8 +233,13 @@ $("consent").addEventListener("click",async event=>{
             rpc("delivered",{}).catch(()=>{});
           }
         }});
+    $("preview-close").hidden=!flowV2;
     send(r);$("status").textContent=linkMode==="existing"?"Originales existentes comprobados. Mezcla y montaje sólo locales.":"Cuatro originales registrados. Mezcla y montaje sólo locales.";
   }catch(error){stop(error);}
+});
+$("preview-close").addEventListener("click",event=>{
+  if(flowV2&&event.isTrusted&&document.visibilityState==="visible"&&document.hasFocus())
+    integrated?.closeFlow().catch(()=>stop(new LocalStop("PREVIEW_CLOSE",phase)));
 });
 $("preview-play").addEventListener("click",()=>{if(localPlayer?.ready)localPlayer.play().catch(()=>stop());});
 $("preview-pause").addEventListener("click",()=>{if(localPlayer?.ready)localPlayer.pause();});

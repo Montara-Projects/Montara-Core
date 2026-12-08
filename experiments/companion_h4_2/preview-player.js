@@ -13,6 +13,7 @@ class LocalPreview{
     this.rpc=rpc;this.audio=audio;this.video=video;this.report=report;this.alive=alive;this.clock=clock;
     this.urls=new Map();this.epoch=0;this.action=0;this.closed=true;this.video.muted=true;
     this.inFlight=null;this.cleanup=Promise.resolve(true);this.ready=false;
+    this.typedClose=false;this.closeOutcome=null;this.onAutoClose=null;
   }
   guard(epoch){
     if(this.closed||epoch!==this.epoch||!this.alive()||this.clock()>=this.deadline)throw Error("PREVIEW_STOP");
@@ -28,7 +29,7 @@ class LocalPreview{
   }
   async open(request,consent){
     if(consent!==true||!this.closed||!this.alive())throw Error("PREVIEW_CONSENT");
-    const epoch=++this.epoch;this.closed=false;this.session=null;
+    const epoch=++this.epoch;this.closed=false;this.session=null;this.closeOutcome=null;
     this.choice={scope:request.scope,recipe_revision_id:request.recipe_revision_id,snapshot_sha256:request.snapshot_sha256};
     this.snapshot=request.snapshot;
     this.deadline=this.clock()+90000;
@@ -40,7 +41,7 @@ class LocalPreview{
          !Number.isInteger(b.remaining_ms)||b.remaining_ms<=0||b.remaining_ms>90000||
          !Number.isInteger(b.frames)||b.frames<=0)throw Error("PREVIEW_RESPONSE");
       this.session=b.session;this.frames=b.frames;this.deadline=Math.min(this.deadline,this.clock()+b.remaining_ms);
-      this.timer=setTimeout(()=>this.stop(),Math.max(0,this.deadline-this.clock()));
+      this.timer=setTimeout(()=>this.autoStop("PREVIEW_EXPIRED"),Math.max(0,this.deadline-this.clock()));
       for(const src of b.sources){
         this.guard(epoch);
         const wanted=this.snapshot.inputs.find(x=>x.representation_id===src.representation_id);
@@ -83,7 +84,7 @@ class LocalPreview{
       this.signal("preview-state",{frame:0,state:"paused"});
       // Recheck only during an explicitly active local view, not idle Companion.
       this.liveTimer=setInterval(()=>this.recheck(epoch),5000);
-    }catch(error){this.stop();throw Error("PREVIEW_STOP");}
+    }catch(error){await this.stop(false);throw Error("PREVIEW_STOP");}
   }
   async waitMedia(element,event,action,epoch){
     this.guard(epoch);
@@ -145,7 +146,7 @@ class LocalPreview{
       await this.audio.play();this.guard(epoch);
       if(action!==this.action){this.audio.pause();this.video.pause();return;}
       this.playing=true;this.tick(epoch);
-    }catch{this.stop();}finally{this.starting=false;}
+    }catch{this.autoStop("PREVIEW_MEDIA");}finally{this.starting=false;}
   }
   async tick(epoch){
     try{
@@ -170,7 +171,7 @@ class LocalPreview{
         this.lastFrame=frame;this.lastReport=this.clock();this.signal("preview-state",{frame,state:"playing"});
       }
       this.animation=requestAnimationFrame(()=>this.tick(epoch));
-    }catch{this.stop();}
+    }catch{this.autoStop("PREVIEW_MEDIA");}
   }
   pause(){++this.action;this.playing=false;cancelAnimationFrame(this.animation);this.audio.pause();this.video.pause();}
   async recheck(epoch){
@@ -183,10 +184,16 @@ class LocalPreview{
       if(r.type!=="preview-live"||r.body.session!==this.session||
          !Number.isInteger(r.body.remaining_ms)||r.body.remaining_ms<=0)throw Error("PREVIEW_REVOKED");
       this.deadline=Math.min(this.deadline,this.clock()+r.body.remaining_ms);
-    }catch{this.stop();}finally{this.checking=false;}
+    }catch{this.autoStop("PREVIEW_RECHECK");}finally{this.checking=false;}
   }
-  stop(){
+  async autoStop(reason){
+    if(this.closed)return;
+    const ok=await this.stop(false);
+    if(this.typedClose&&this.onAutoClose)this.onAutoClose(reason,ok);
+  }
+  stop(qualify=true){
     if(this.closed)return this.cleanup;
+    qualify=qualify===true&&this.ready&&this.clock()<this.deadline;
     this.closed=true;this.ready=false;++this.epoch;this.pause();clearTimeout(this.timer);clearInterval(this.liveTimer);
     for(const element of [this.audio,this.video]){element.removeAttribute("src");element.load();}
     for(const url of this.urls.values())URL.revokeObjectURL(url);
@@ -200,8 +207,14 @@ class LocalPreview{
       try{
         if(pending)await pending;
         if(!session)return false;
-        const r=await this.call("preview-close",{session});
-        return r.type==="preview-closed";
+        const r=await this.call("preview-close",this.typedClose?{session,qualify}:{session});
+        if(r.type!=="preview-closed")return false;
+        if(this.typedClose){
+          if(!r.body||Object.keys(r.body).length!==1||!["qualified","unqualified"].includes(r.body.outcome)||
+             (!qualify&&r.body.outcome==="qualified"))return false;
+          this.closeOutcome=r.body.outcome;
+        }
+        return true;
       }catch{return false;}
     })();
     return this.cleanup;

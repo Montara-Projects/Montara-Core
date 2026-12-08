@@ -210,9 +210,15 @@ class IntegratedCeremony:
         return out
     def dispatch(self,packet):
         check(not self.cutoff(),"window closed")
+        if self.base.phase=="idle" and packet.get("type")=="info":
+            reply=self.base.dispatch(packet)
+            if getattr(self.base.p,"mode","initial")=="existing":
+                reply["body"]["mode"]="existing"
+            cutoff=getattr(self.base.p,"close_at",None)
+            if type(cutoff) is int and reply["body"].get("link_until")==cutoff-330:
+                reply["body"]["operation_until"]=cutoff-5
+            return reply
         if getattr(self.base.p,"mode","initial")=="existing":
-            if self.base.phase=="idle" and packet.get("type")=="info":
-                reply=self.base.dispatch(packet);reply["body"]["mode"]="existing";return reply
             if self.base.phase=="ready" and packet.get("type")=="resume":
                 check(packet==self.accepted.message(self.channel,"resume",packet["body"]),"existing resume packet")
                 self.base.phase="confirming"
