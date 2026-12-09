@@ -59,7 +59,11 @@ def guard_platform():
          "ordinary isolated native CPython3.12.10 ARM64")
     need(int(platform.mac_ver()[0].split(".")[0])>=14,"macOS14 required")
     translated=subprocess.run(["/usr/sbin/sysctl","-n","sysctl.proc_translated"],capture_output=True,text=True,timeout=10)
-    need(translated.returncode==0 and translated.stdout.strip()=="0","native process required")
+    # Apple's sysctl may be absent on a native process; machine ARM64 is
+    # already mandatory. Never accept a positive translation indicator.
+    need((translated.returncode==0 and translated.stdout.strip()=="0") or
+         (translated.returncode!=0 and not translated.stdout.strip() and
+          "unknown oid" in translated.stderr.lower()),"native process required")
 def apfs(root):
     private_dir(root)
     device=subprocess.check_output(["/bin/df","-P",str(root)],text=True,timeout=10).splitlines()[-1].split()[0]
@@ -79,7 +83,7 @@ def profile_shape(p):
         for rel,row in rows.items():
             # inventory is always recomputed, not traversed from caller strings.
             need(isinstance(rel,str) and not Path(rel).is_absolute() and ".." not in Path(rel).parts and
-                 type(row) is dict and (row=={"directory":True} or
+                 type(row) is dict and (set(row)=={"directory"} and row["directory"] is True or
                  set(row)=={"bytes","sha256"} and type(row["bytes"]) is int and row["bytes"]>=0 and hex64(row["sha256"])),
                  "profile inventory row")
     for rel in (RUNTIME,*TOOLS.values()):

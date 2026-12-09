@@ -37,6 +37,9 @@ def newdir(path):
 def identity(a):
     root=mac.private_dir(a.root)
     need(RECIPE==root/"updates"/a.recipe_commit/"recipe","ordinary private recipe path")
+    for p in (root/"updates",RECIPE.parent,RECIPE,root/"checkouts",root/"wheels"):
+        mac.private_dir(p)
+        need(p.stat().st_dev==root.stat().st_dev,"private stage volume")
     profile,runtime,tools=mac.admit(root,a.profile_sha256,pkg)
     git=root/mac.TOOLS["git"]
     selector=load("h43_common_selector",RECIPE/"release/companion-h3.10-wan/selector.py")
@@ -51,6 +54,10 @@ def identity(a):
     for name,row in rows.items():
         if name not in missing:mac.verify_private(root/"wheels"/row["file"])
     donors=common.donor_status(root,pkg,git,plan)
+    for name in ("renderer","engine","mix-wrapper-h43","mixer-h43"):
+        if name not in donors:
+            folder=mac.private_dir(root/"checkouts"/name)
+            need(folder.stat().st_dev==root.stat().st_dev,"private donor volume")
     return root,selector,runtime,tools,plan,rows,missing,donors
 def manifest_members(root,rows):
     # Exact shared payload allowlist from the Windows ordinary recipe. Only
@@ -90,7 +97,7 @@ def existing_lock(root):
 def first_build(a,ctx):
     root,selector,runtime,tools,plan,rows,missing,donors=ctx
     need(a.approval=="FER_JM_APPROVED_H43_PRIVATE_MAC_BUILD" and a.closure is not None and
-         mac.hex64(a.closure_sha256),"separate FER/JM build decision")
+         a.closure.parent==RECIPE.parent and mac.hex64(a.closure_sha256),"separate FER/JM build decision")
     need(sha(mac.verify_private(a.closure))==a.closure_sha256 and mac.read(a.closure)=={
         "schema":1,"scope":mac.SCOPE,"status":"GO_PRIVATE_BUILD","recipe_commit":a.recipe_commit,
         "recipe_tree":a.recipe_tree,"profile_sha256":a.profile_sha256},"Mac build decision")
@@ -168,7 +175,9 @@ def verify(a,ctx):
              manifest["mac_profile_sha256"]==a.profile_sha256 and manifest["runtime"]==runtime and
              manifest["tools"]=={k:tools[k] for k in ("ffmpeg","ffprobe")} and
              manifest["baseline_seal_sha256"] is None,"Mac manifest")
-        need(seal["files"]==pkg.inventory(slot,None),"Mac slot inventory")
+        need(seal["files"]==pkg.inventory(slot,None) and
+             manifest["wheels"]=={k:{f:v[f] for f in ("file","version","bytes","sha256")} for k,v in rows.items()},
+             "Mac slot inventory and wheel closure")
         for rel in seal["files"]:mac.verify_private(slot/rel)
         # At verify, no local bundle regeneration: compare sealed bundle to the
         # exact recipe source bytes through the common deterministic builder.
@@ -199,14 +208,14 @@ def main():
         return
     slot=verify(a,ctx)
     if a.mode=="session":
-        need(a.approval=="FER_APPROVED_H43_PHYSICAL_SESSION" and a.config is not None and
+        need(a.approval=="FER_JM_APPROVED_H43_PHYSICAL_MAC_SESSION" and a.config is not None and
              a.config.parent==root/"h43-trust" and mac.hex64(a.config_sha256) and
-             sha(mac.verify_private(a.config))==a.config_sha256,"separate authorized session")
+             sha(mac.verify_private(a.config))==a.config_sha256,"separate authorized FER/JM session")
         # No shell, no alternative launcher, no new authority.
         import subprocess
         py=slot/"venv/bin/python"
         cmd=[py,"-I","-B",slot/"app/h43/launch.py","--manifest-sha256",a.manifest_sha256,
-             "--seal-sha256",a.seal_sha256,"--config",a.config,"--config-sha256",a.config_sha256,"--approval",a.approval]
+             "--seal-sha256",a.seal_sha256,"--config",a.config,"--config-sha256",a.config_sha256,"--approval","FER_APPROVED_H43_PHYSICAL_SESSION"]
         need(subprocess.run(list(map(str,cmd)),cwd=root,check=False).returncode==0,"session stopped")
 if __name__=="__main__":
     try:main()

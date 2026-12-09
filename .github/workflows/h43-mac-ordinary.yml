@@ -20,6 +20,8 @@ jobs:
         run: |
           python -B release/companion-h4.3/test_mac_wheel_plan.py
           /bin/sh -n release/companion-h4.3/mac_probe.sh
+          python -I -B release/companion-h4.3/test_mac_profile.py
+          python -I -B -c 'import ast,pathlib; [ast.parse(pathlib.Path("release/companion-h4.3",n).read_bytes()) for n in ("mac_profile.py","mac_prepare.py","slot_runtime.py")]'
       - name: Acquire only three missing exact wheel pins, verify bytes and preserve notices
         shell: bash
         run: |
