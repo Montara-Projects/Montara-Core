@@ -1,13 +1,52 @@
 import Foundation
 import CryptoKit
+import Security
 
 // Narrow input boundary, not a new identity, CA, endpoint or admission
 // service. No live signing authority has been provisioned. The approved
 // channel must stage this descriptor and config; absent approval fails closed.
+struct Challenge: Codable, Equatable {
+    let schema: Int
+    let scope: String
+    let nonce: String
+    let recipe_commit: String
+    let recipe_tree: String
+    let profile_sha256: String
+    let manifest_sha256: String
+    let seal_sha256: String
+    static func local(root: URL, release: Release, candidate: Candidate) throws -> Challenge {
+        let folder = root.appendingPathComponent("gui-sessions", isDirectory: true)
+        if !exists(folder) { try createPrivateDirectory(folder); try syncDirectory(root) }
+        try checkDir(folder, privateMode: true)
+        let path = folder.appendingPathComponent("admission-request.json")
+        if exists(path) {
+            let existing = try JSONDecoder().decode(Challenge.self, from: readPrivate(path, limit: 8192))
+            try existing.validate(release: release, candidate: candidate)
+            guard !exists(folder.appendingPathComponent(existing.nonce)) else { throw Refusal.stopped }
+            return existing
+        }
+        var random = [UInt8](repeating: 0, count: 32)
+        guard SecRandomCopyBytes(kSecRandomDefault, random.count, &random) == errSecSuccess else { throw Refusal.custody }
+        let nonce = random.map { String(format: "%02x", $0) }.joined()
+        let c = Challenge(schema: 1, scope: release.scope, nonce: nonce, recipe_commit: release.recipe_commit,
+                          recipe_tree: release.recipe_tree, profile_sha256: release.profile_sha256,
+                          manifest_sha256: candidate.manifest_sha256, seal_sha256: candidate.seal_sha256)
+        try writeExclusive(try JSONEncoder().encode(c), to: path)
+        try syncDirectory(folder)
+        return c
+    }
+    func validate(release: Release, candidate: Candidate) throws {
+        guard schema == 1, scope == release.scope, hex(nonce, 64),
+              recipe_commit == release.recipe_commit, recipe_tree == release.recipe_tree,
+              profile_sha256 == release.profile_sha256, manifest_sha256 == candidate.manifest_sha256,
+              seal_sha256 == candidate.seal_sha256 else { throw Refusal.integrity }
+    }
+}
 struct Ticket: Codable {
     let schema: Int
     let scope: String
     let id: String
+    let nonce: String
     let recipe_commit: String
     let recipe_tree: String
     let profile_sha256: String
@@ -17,14 +56,15 @@ struct Ticket: Codable {
     let close_at: Int
     let issued_at: Int
     let expires_at: Int
-    static func authenticated(_ data: Data, signature: Data, release: Release, candidate: Candidate, now: Int) throws -> Ticket {
+    static func authenticated(_ data: Data, signature: Data, release: Release, candidate: Candidate, challenge: Challenge, now: Int) throws -> Ticket {
+        try challenge.validate(release: release, candidate: candidate)
         guard data.count <= 16384, signature.count == 64,
               let value = release.session_authority_public_key,
               let key = Data(base64Encoded: value),
               let verifier = try? Curve25519.Signing.PublicKey(rawRepresentation: key),
               verifier.isValidSignature(signature, for: data) else { throw Refusal.unavailable }
         let t = try JSONDecoder().decode(Ticket.self, from: data)
-        guard t.schema == 1, t.scope == release.scope, hex(t.id, 32),
+        guard t.schema == 1, t.scope == release.scope, hex(t.id, 32), t.nonce == challenge.nonce,
               t.recipe_commit == release.recipe_commit, t.recipe_tree == release.recipe_tree,
               t.profile_sha256 == release.profile_sha256, t.manifest_sha256 == candidate.manifest_sha256,
               t.seal_sha256 == candidate.seal_sha256, hex(t.config_sha256, 64),
@@ -47,7 +87,7 @@ struct Ticket: Codable {
         if !exists(folder) { try createPrivateDirectory(folder) }
         try checkDir(folder, privateMode: true)
         // Exclusive, persistent, before spawn. Never unlink/replay on failure.
-        try writeExclusive(Data("consumed\n".utf8), to: folder.appendingPathComponent(id))
+        try writeExclusive(Data("consumed\n".utf8), to: folder.appendingPathComponent(nonce))
         try syncDirectory(folder)
     }
 }

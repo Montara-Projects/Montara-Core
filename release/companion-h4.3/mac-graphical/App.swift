@@ -50,8 +50,11 @@ func command(_ executable: String, _ args: [String], home: URL,
 }
 func authenticatedRelease(bundle: Bundle, home: URL) throws -> (Release, URL) {
     guard let resources = bundle.resourceURL else { throw Refusal.invalidRelease }
-    let raw = try Data(contentsOf: resources.appendingPathComponent("release.json"))
-    guard raw.count <= 32 * 1024 * 1024 else { throw Refusal.invalidRelease }
+    let descriptor = resources.appendingPathComponent("release.json")
+    let st = try info(descriptor)
+    guard st.st_mode & S_IFMT == S_IFREG, st.st_size > 0, st.st_size <= 32 * 1024 * 1024 else { throw Refusal.invalidRelease }
+    let raw = try Data(contentsOf: descriptor)
+    guard raw.count == Int(st.st_size) else { throw Refusal.invalidRelease }
     let release = try JSONDecoder().decode(Release.self, from: raw)
     try release.validate()
     let bundleURL = bundle.bundleURL
@@ -201,9 +204,14 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
     func refresh() {
         setBusy(false)
-        detail.stringValue = exists(root)
-            ? "Companion está en tu Mac. Abre tu sesión para continuar."
-            : "Instala Companion en tu cuenta. Tus proyectos y Montara V1 no se modificarán."
+        if let r = release, exists(root) {
+            // A partial install is not a ready Companion.
+            let record = root.appendingPathComponent(r.update + "/candidate-h43.json")
+            guard exists(record) else { blocked("La instalación está incompleta. Contacta con el equipo."); return }
+            detail.stringValue = "Companion está en tu Mac. Abre tu sesión para continuar."
+        } else {
+            detail.stringValue = "Instala Companion en tu cuenta. Tus proyectos y Montara V1 no se modificarán."
+        }
     }
     func report(_ marker: String) {
         DispatchQueue.main.async {
@@ -253,19 +261,21 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 // No authentication/CA material is shipped with the app.
                 // Efrain's approved channel stages the bounded authorization.
                 let trust = self.root.appendingPathComponent("h43-trust", isDirectory: true)
-                guard r.session_authority_public_key != nil,
-                      exists(trust.appendingPathComponent("session-approval.json")),
+                guard r.session_authority_public_key != nil else { throw Refusal.unavailable }
+                let challenge = try Challenge.local(root: self.root, release: r, candidate: candidate)
+                guard exists(trust.appendingPathComponent("session-approval.json")),
                       exists(trust.appendingPathComponent("session-approval.sig")) else { throw Refusal.unavailable }
                 let data = try readPrivate(trust.appendingPathComponent("session-approval.json"), limit: 16384)
                 let sig = try readPrivate(trust.appendingPathComponent("session-approval.sig"), limit: 64)
-                let ticket = try Ticket.authenticated(data, signature: sig, release: r, candidate: candidate, now: Int(Date().timeIntervalSince1970))
+                let ticket = try Ticket.authenticated(data, signature: sig, release: r, candidate: candidate, challenge: challenge, now: Int(Date().timeIntervalSince1970))
                 let config = trust.appendingPathComponent(ticket.configName)
                 try ticket.checkConfig(readPrivate(config, limit: 65536))
-                guard NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.brave.Browser") != nil else { throw Refusal.unavailable }
+                let brave = DispatchQueue.main.sync { NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.brave.Browser") }
+                guard brave != nil else { throw Refusal.unavailable }
                 try verifySeed(r, root: self.root)
                 // Check fresh authority again after verification, before the
                 // one exclusive consumption. Never retry even if spawn fails.
-                _ = try Ticket.authenticated(data, signature: sig, release: r, candidate: candidate, now: Int(Date().timeIntervalSince1970))
+                _ = try Ticket.authenticated(data, signature: sig, release: r, candidate: candidate, challenge: challenge, now: Int(Date().timeIntervalSince1970))
                 try ticket.consume(root: self.root)
                 let args = r.args(root: self.root, mode: "session") + [
                     "--approval", "FER_JM_APPROVED_H43_PHYSICAL_MAC_SESSION",

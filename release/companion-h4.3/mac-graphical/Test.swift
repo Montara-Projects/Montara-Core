@@ -34,25 +34,31 @@ import Darwin
         let candidate = Candidate(format: 6, manifest_sha256: digest, seal_sha256: digest, recipe_commit: commit,
                                   recipe_tree: tree, scope: r.scope, activation: "NOT_AUTHORIZED")
         try candidate.validate(r)
-        let ticket = Ticket(schema: 1, scope: r.scope, id: id, recipe_commit: commit, recipe_tree: tree,
+        let root = URL(fileURLWithPath: NSTemporaryDirectory()).resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
+        try createPrivateDirectory(root)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let challenge = try Challenge.local(root: root, release: r, candidate: candidate)
+        guard try Challenge.local(root: root, release: r, candidate: candidate) == challenge else { fatalError("challenge changed") }
+        let ticket = Ticket(schema: 1, scope: r.scope, id: id, nonce: challenge.nonce, recipe_commit: commit, recipe_tree: tree,
                             profile_sha256: digest, manifest_sha256: digest, seal_sha256: digest,
                             config_sha256: sha(config), close_at: 2000, issued_at: 900, expires_at: 1100)
         let data = try JSONEncoder().encode(ticket)
         let sig = try key.signature(for: data)
-        let valid = try Ticket.authenticated(data, signature: sig, release: r, candidate: candidate, now: 1000)
+        let valid = try Ticket.authenticated(data, signature: sig, release: r, candidate: candidate, challenge: challenge, now: 1000)
         try valid.checkConfig(config)
-        denied { _ = try Ticket.authenticated(data, signature: sig, release: release(paths,nil), candidate: candidate, now: 1000) }
-        denied { _ = try Ticket.authenticated(data + Data(" ".utf8), signature: sig, release: r, candidate: candidate, now: 1000) }
-        denied { _ = try Ticket.authenticated(data, signature: sig, release: r, candidate: candidate, now: 1100) }
+        denied { _ = try Ticket.authenticated(data, signature: sig, release: release(paths,nil), candidate: candidate, challenge: challenge, now: 1000) }
+        denied { _ = try Ticket.authenticated(data + Data(" ".utf8), signature: sig, release: r, candidate: candidate, challenge: challenge, now: 1000) }
+        denied { _ = try Ticket.authenticated(data, signature: sig, release: r, candidate: candidate, challenge: challenge, now: 1100) }
         denied { try valid.checkConfig(config + Data(" ".utf8)) }
         let badCandidate = Candidate(format: 6, manifest_sha256: String(repeating:"0",count:64), seal_sha256:digest,
                                      recipe_commit:commit,recipe_tree:tree,scope:r.scope,activation:"NOT_AUTHORIZED")
-        denied { _ = try Ticket.authenticated(data, signature: sig, release: r, candidate: badCandidate, now: 1000) }
-        let root = URL(fileURLWithPath: NSTemporaryDirectory()).resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
-        try createPrivateDirectory(root)
-        defer { try? FileManager.default.removeItem(at: root) }
+        denied { _ = try Ticket.authenticated(data, signature: sig, release: r, candidate: badCandidate, challenge: challenge, now: 1000) }
+        let other = Challenge(schema:1,scope:r.scope,nonce:String(repeating:"0",count:64),recipe_commit:commit,recipe_tree:tree,
+                              profile_sha256:digest,manifest_sha256:digest,seal_sha256:digest)
+        denied { _ = try Ticket.authenticated(data, signature:sig, release:r,candidate:candidate,challenge:other,now:1000) }
         try valid.consume(root:root)
         denied { try valid.consume(root:root) }
+        denied { _ = try Challenge.local(root: root, release: r, candidate: candidate) }
         let file = root.appendingPathComponent("file")
         try writeExclusive(Data("abc".utf8), to:file)
         let row = Entry(bytes:3,sha256:sha(Data("abc".utf8)),executable:false)
@@ -63,6 +69,6 @@ import Darwin
         try FileManager.default.createSymbolicLink(at:alias,withDestinationURL:file)
         denied { try verifyFile(alias,row,privateMode:true) }
         denied { _ = try readPrivate(alias,limit:10) }
-        print("MAC_GUI_CONTRACT=PASS SIGNED_DESCRIPTOR_FIXTURE WRONG_SCOPE_PIN_TAMPER_EXPIRY_REPLAY_DENIED NO_OVERWRITE NO_PROVIDER_NO_INSTALL_NO_AV")
+        print("MAC_GUI_CONTRACT=PASS SIGNED_DESCRIPTOR_FIXTURE WRONG_SCOPE_PIN_NONCE_TAMPER_EXPIRY_REPLAY_DENIED NO_OVERWRITE NO_PROVIDER_NO_INSTALL_NO_AV")
     }
 }
