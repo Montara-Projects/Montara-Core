@@ -1,0 +1,62 @@
+name: H43 Mac ordinary delta
+on:
+  push:
+    branches: [compi-005/mac-ordinary]
+permissions:
+  contents: read
+jobs:
+  mac-plan:
+    runs-on: macos-15
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12.10'
+      - name: Native plan and shell syntax (no AV or package)
+        shell: bash
+        run: |
+          python -B release/companion-h4.3/test_mac_wheel_plan.py
+          /bin/sh -n release/companion-h4.3/mac_probe.sh
+      - name: Acquire only three missing exact wheel pins, verify bytes and preserve notices
+        shell: bash
+        run: |
+          python -I -B - <<'PY'
+          import hashlib,json,os,sys,urllib.request,urllib.parse,zipfile
+          from pathlib import Path
+          sys.path.insert(0,str(Path("release/companion-h4.3").resolve()))
+          from mac_wheel_plan import NATIVE_DELTA,load_closure
+          plan,known=load_closure(require_complete=False)
+          if set(NATIVE_DELTA)<=set(known):
+              print("MAC_NATIVE_DELTA_PINNED=PASS NO_REDOWNLOAD")
+              raise SystemExit(0)
+          result={}
+          for name,filename in NATIVE_DELTA.items():
+              version=plan["historical"][name]["version"]
+              url="https://pypi.org/pypi/"+name+"/"+version+"/json"
+              with urllib.request.urlopen(url,timeout=30) as f:
+                  data=json.load(f)
+              hits=[x for x in data["urls"] if x["filename"]==filename and not x["yanked"] and x["packagetype"]=="bdist_wheel"]
+              assert len(hits)==1
+              hit=hits[0];target=urllib.parse.urlsplit(hit["url"])
+              assert target.scheme=="https" and target.hostname=="files.pythonhosted.org" and 0<hit["size"]<=100*1024**2
+              with urllib.request.urlopen(hit["url"],timeout=60) as f:
+                  assert urllib.parse.urlsplit(f.geturl()).hostname=="files.pythonhosted.org"
+                  raw=f.read(hit["size"]+1)
+              assert len(raw)==hit["size"] and hashlib.sha256(raw).hexdigest()==hit["digests"]["sha256"]
+              import io
+              from email.parser import BytesParser
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  members=[x for x in z.namelist() if x.endswith(".dist-info/METADATA")]
+                  assert len(members)==1
+                  meta=BytesParser().parsebytes(z.read(members[0]))
+                  assert meta["Name"].lower().replace("_","-")==name and meta["Version"]==version
+                  notices=[n for n in z.namelist() if not n.endswith("/") and any(t in n.lower() for t in ("license","copying","notice","copyright"))]
+                  assert notices
+                  print("MAC_NATIVE_NOTICE",name,len(notices))
+              result[name]={"file":filename,"version":version,"bytes":len(raw),"sha256":hit["digests"]["sha256"]}
+          print("MAC_NATIVE_DELTA_JSON="+json.dumps(result,sort_keys=True,separators=(",",":")),flush=True)
+          print("MAC_NATIVE_DELTA=PASS EXACT_PYPI_INDEX_AND_BYTES NO_WHEEL_INSTALL NO_ARTIFACT NO_AV",flush=True)
+          PY
