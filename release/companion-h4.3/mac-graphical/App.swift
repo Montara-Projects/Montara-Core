@@ -284,6 +284,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 ]
                 let result = try command(self.root.appendingPathComponent(r.python).path, args, home: self.root, working: self.root, progress: self.report)
                 guard result.0 == 0, result.1.contains("H43_LOCAL_RESULT=PASS") else { throw Refusal.stopped }
+                try ticket.complete(root: self.root)
                 DispatchQueue.main.async {
                     self.setBusy(false); self.launch.isEnabled = false
                     self.detail.stringValue = "Tu MP4 está en el Mac. Reprodúcelo para comprobar la edición y el sonido."

@@ -59,6 +59,10 @@ import Darwin
         try valid.consume(root:root)
         denied { try valid.consume(root:root) }
         denied { _ = try Challenge.local(root: root, release: r, candidate: candidate) }
+        try valid.complete(root:root)
+        let next = try Challenge.local(root: root, release: r, candidate: candidate)
+        guard next.nonce != challenge.nonce else { fatalError("nonce reused") }
+        denied { _ = try Ticket.authenticated(data, signature:sig, release:r,candidate:candidate,challenge:next,now:1000) }
         let file = root.appendingPathComponent("file")
         try writeExclusive(Data("abc".utf8), to:file)
         let row = Entry(bytes:3,sha256:sha(Data("abc".utf8)),executable:false)
@@ -69,6 +73,6 @@ import Darwin
         try FileManager.default.createSymbolicLink(at:alias,withDestinationURL:file)
         denied { try verifyFile(alias,row,privateMode:true) }
         denied { _ = try readPrivate(alias,limit:10) }
-        print("MAC_GUI_CONTRACT=PASS SIGNED_DESCRIPTOR_FIXTURE WRONG_SCOPE_PIN_NONCE_TAMPER_EXPIRY_REPLAY_DENIED NO_OVERWRITE NO_PROVIDER_NO_INSTALL_NO_AV")
+        print("MAC_GUI_CONTRACT=PASS SIGNED_DESCRIPTOR_FIXTURE WRONG_SCOPE_PIN_NONCE_TAMPER_EXPIRY_REPLAY_DENIED NEW_NONCE_AFTER_LOCAL_RESULT NO_OVERWRITE NO_PROVIDER_NO_INSTALL_NO_AV")
     }
 }
