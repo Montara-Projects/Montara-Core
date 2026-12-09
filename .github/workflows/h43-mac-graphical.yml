@@ -26,3 +26,37 @@ jobs:
           echo MAC_GUI_SOURCE=PASS COMPILED_ARM64 NO_SIGNING_NO_APP_BUNDLE_NO_DISTRIBUTION
       - name: Exact browser selection, no UI matrix
         run: python -I -B -c 'import sys; sys.path.insert(0,"release/companion-h4.3"); import test_mac_browser; test_mac_browser.main()'
+
+  brave-focal:
+    runs-on: macos-15
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12.10'
+      - name: Real Brave stable ARM64, isolated temporary read-only disk image
+        shell: bash
+        run: |
+          set -euo pipefail
+          dmg="$RUNNER_TEMP/brave-pinned.dmg"
+          mount="$RUNNER_TEMP/brave-pinned-mount"
+          curl --fail --silent --show-error --location --retry 0 --max-time 180 \
+            -o "$dmg" 'https://github.com/brave/brave-browser/releases/download/v1.100.62/Brave-Browser-arm64.dmg'
+          test "$(stat -f %z "$dmg")" = 252713982
+          echo "b49aec1b061a386c57449b8c00271cf88c32c7f77f9fbbb508f2b642748d1316  $dmg" | shasum -a 256 -c -
+          mkdir "$mount"
+          hdiutil attach -readonly -nobrowse -mountpoint "$mount" "$dmg" >/dev/null
+          trap 'hdiutil detach "$mount" >/dev/null' EXIT
+          app="$mount/Brave Browser.app"
+          /usr/bin/codesign --verify --deep --strict "$app"
+          /usr/sbin/spctl --assess --type execute "$app"
+          test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$app/Contents/Info.plist")" = com.brave.Browser
+          test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$app/Contents/Info.plist")" = 1.100.62
+          /usr/bin/lipo -archs "$app/Contents/MacOS/Brave Browser" | grep -qw arm64
+          echo MAC_BRAVE_BINARY=PASS STABLE_1.100.62 ARM64 HASH_SIGNATURE_GATEKEEPER
+          python -m pip install . 'PyJWT[crypto]==2.15.1' playwright==1.56.0
+          python -B experiments/companion_h4_2/test_work009_flow_browser.py --brave-focal "$app/Contents/MacOS/Brave Browser"
