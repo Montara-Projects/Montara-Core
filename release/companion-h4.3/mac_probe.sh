@@ -2,6 +2,8 @@
 # One optional read-only probe, no installation, media, identifiers or paths.
 # Run only by JM or with his authorization; no network, sudo or V1 scan.
 set -eu
+# Only sanitized markers leave the probe, including failures.
+exec 2>/dev/null
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH
 LC_ALL=C
@@ -32,9 +34,9 @@ else
     [ -d "$target" ] || target="$HOME/Library"
     [ -d "$target" ] || target="$HOME"
 fi
-target=$(cd -P "$target" && pwd -P)
+target=$(cd -P "$target" && pwd -P) || stop PARENT_PATH
 [ "$(/usr/bin/stat -f %u "$target")" = "$(/usr/bin/id -u)" ] || stop PARENT_OWNER
-device=$(/bin/df -Pk "$target" | /usr/bin/awk 'NR==2 {print $1}')
+device=$(/bin/df -Pk "$target" | /usr/bin/awk 'NR==2 {print $1}') || stop LOCAL_VOLUME_REQUIRED
 case "$device" in /dev/disk*) ;; *) stop LOCAL_VOLUME_REQUIRED;; esac
 fs=$(/usr/sbin/diskutil info -plist "$device" | /usr/bin/plutil -extract FilesystemType raw -o - - 2>/dev/null) || stop FS_UNKNOWN
 [ "$fs" = apfs ] || stop APFS_REQUIRED
