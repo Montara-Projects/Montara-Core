@@ -243,7 +243,7 @@ class NativePhysical:
         self.invite=None
         return scope
 
-def run(physical,accepted,adapter,worker,h41_folder,h42_folder):
+def run(physical,accepted,adapter,worker,h41_folder,h42_folder,*,browser_open=None):
     key=secrets.token_bytes(32);channel=secrets.token_hex(32)
     base=accepted.Ceremony(physical,channel)
     ceremony=IntegratedCeremony(accepted,base,sources=physical.sources,frame_adapter=adapter,mix_worker=worker,
@@ -251,7 +251,7 @@ def run(physical,accepted,adapter,worker,h41_folder,h42_folder):
     with loopback_server(accepted,ceremony,h41_folder,h42_folder,key=key,origin=physical.origin,
                          native_platform=sys.platform,source_labels=tuple(row[0].name for row in physical.sources)) as server:
         server.timeout=1
-        check(webbrowser.open("http://127.0.0.1:"+str(server.server_port)+"/#"+key.hex()+"-"+channel,new=1),"local browser refused")
+        check((browser_open or webbrowser.open)("http://127.0.0.1:"+str(server.server_port)+"/#"+key.hex()+"-"+channel,new=1),"local browser refused")
         print("H43_LOCAL_READY; autoriza en Montara; no cierres Companion.",flush=True)
         first=time.monotonic()+180;delivery=None
         while not server.rpc.failed and ceremony.phase not in ("stop","delivered"):

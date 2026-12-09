@@ -63,7 +63,7 @@ def manifest_members(root,rows):
     # Exact shared payload allowlist from the Windows ordinary recipe. Only
     # Mac admission/lock metadata is added; no alternative client/renderer.
     members={rel:path.read_bytes() for rel,path in common.payload_paths().items()}
-    for name in ("mac_profile.py","mac_wheel_plan.py","wheel-plan.json","mac-wheel-delta.json"):
+    for name in ("mac_profile.py","mac_wheel_plan.py","mac_browser.py","wheel-plan.json","mac-wheel-delta.json"):
         members["app/h43/"+name]=(HERE/name).read_bytes()
     local=load("work009_local_page",RECIPE/"experiments/companion_h4_2/local_page.py")
     members["app/companion_h4_2/local-bundle.js"]=local.build_local_bundle(RECIPE/"experiments/companion_h4_2")
