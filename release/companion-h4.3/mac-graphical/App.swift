@@ -18,6 +18,9 @@ func command(_ executable: String, _ args: [String], home: URL,
     let pipe = Pipe()
     p.standardOutput = pipe
     try p.run()
+    // Never return to an apparently idle UI while the owned launcher is
+    // still running, even if its output pipe fails.
+    defer { try? pipe.fileHandleForReading.close(); p.waitUntilExit() }
     var buf = Data(); var markers = Set<String>(); var discard = false
     // Drain output without logging sensitive argv, paths, identifiers or raw
     // subprocess errors. Only the ordinary recipe's bounded public markers.
@@ -100,8 +103,12 @@ func seedFiles(_ folder: URL) throws -> Set<String> {
 func copySeed(_ release: Release, seed: URL, root: URL) throws {
     guard try seedFiles(seed) == Set(release.files.keys) else { throw Refusal.integrity }
     // Never merge or repair a prior installation; preserve a partial root.
+    let free = try FileManager.default.attributesOfFileSystem(forPath: root.deletingLastPathComponent().path)[.systemFreeSize] as? NSNumber
+    guard let free = free, free.uint64Value >= release.seedBytes + release.build_headroom_bytes else { throw Refusal.incompatible }
     try createPrivateDirectory(root)
     for (rel, row) in release.files.sorted(by: { $0.key < $1.key }) {
+        let remaining = try FileManager.default.attributesOfFileSystem(forPath: root.path)[.systemFreeSize] as? NSNumber
+        guard let remaining = remaining, remaining.uint64Value >= release.build_headroom_bytes + row.bytes else { throw Refusal.incompatible }
         try ensureParents(rel, under: root)
         let src = seed.appendingPathComponent(rel)
         let dst = root.appendingPathComponent(rel)

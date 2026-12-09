@@ -18,10 +18,12 @@ struct Release: Codable {
     let profile_sha256: String
     let closure_sha256: String
     let team_id: String
+    let build_headroom_bytes: UInt64
     let files: [String: Entry]
     // Absent until the already-authorized operational channel is agreed.
     // The .app never generates this key or trusts one from the ticket.
     let session_authority_public_key: String?
+    var seedBytes: UInt64 { files.values.reduce(0) { $0 + $1.bytes } }
     var recipe: String { "updates/\(recipe_commit)/recipe" }
     var update: String { "updates/\(recipe_commit)" }
     var python: String { "runtime/bin/python3.12" }
@@ -31,6 +33,7 @@ struct Release: Codable {
         guard schema == 1, scope == "private-synthetic-macos-arm64",
               hex(recipe_commit, 40), hex(recipe_tree, 40), hex(profile_sha256, 64),
               hex(closure_sha256, 64), team_id.range(of: "^[A-Z0-9]{10}$", options: .regularExpression) != nil,
+              build_headroom_bytes >= 2 * 1024 * 1024 * 1024, build_headroom_bytes <= 12 * 1024 * 1024 * 1024,
               !files.isEmpty, files.count <= 100000,
               files[python]?.executable == true, files[prepare] != nil,
               files["mac-profile.json"]?.sha256 == profile_sha256,
@@ -43,13 +46,16 @@ struct Release: Codable {
             total = n
         }
         let names = Set(files.keys)
-        guard Set(files.keys.map { $0.precomposedStringWithCanonicalMapping.lowercased() }).count == files.count else { throw Refusal.invalidRelease }
+        var folded: [String: String] = [:]
         for path in names {
             var parts = path.split(separator: "/").map(String.init)
-            parts.removeLast()
             while !parts.isEmpty {
-                guard !names.contains(parts.joined(separator: "/")) else { throw Refusal.invalidRelease }
+                let p = parts.joined(separator: "/")
+                let k = p.precomposedStringWithCanonicalMapping.lowercased()
+                if let other = folded[k], other != p { throw Refusal.invalidRelease }
+                folded[k] = p
                 parts.removeLast()
+                if !parts.isEmpty && names.contains(parts.joined(separator: "/")) { throw Refusal.invalidRelease }
             }
         }
         if let key = session_authority_public_key {

@@ -20,7 +20,7 @@ import Darwin
                      "updates/\(commit)/mac-build-decision.json": Entry(bytes: 1, sha256: digest, executable: false)]
         func release(_ rows: [String: Entry], _ signer: String?) -> Release {
             Release(schema: 1, scope: "private-synthetic-macos-arm64", recipe_commit: commit, recipe_tree: tree,
-                    profile_sha256: digest, closure_sha256: digest, team_id: "ABCDEFGHIJ", files: rows,
+                    profile_sha256: digest, closure_sha256: digest, team_id: "ABCDEFGHIJ", build_headroom_bytes: 3 * 1024 * 1024 * 1024, files: rows,
                     session_authority_public_key: signer)
         }
         let r = release(paths, key.publicKey.rawRepresentation.base64EncodedString())
@@ -31,6 +31,8 @@ import Darwin
         }
         var rows = paths; rows["runtime/BIN/python3.12"] = paths["runtime/bin/python3.12"]
         denied { try release(rows, nil).validate() }
+        var dirCollision = paths; dirCollision["runtime/BIN/other"] = Entry(bytes:1,sha256:digest,executable:false)
+        denied { try release(dirCollision,nil).validate() }
         let candidate = Candidate(format: 6, manifest_sha256: digest, seal_sha256: digest, recipe_commit: commit,
                                   recipe_tree: tree, scope: r.scope, activation: "NOT_AUTHORIZED")
         try candidate.validate(r)
