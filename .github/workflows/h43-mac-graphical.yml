@@ -2,6 +2,9 @@ name: Mac graphical delta
 on:
   push:
     branches: [compi-005/mac-graphical]
+    paths:
+      - 'experiments/companion_h4_2/test_work009_flow_browser.py'
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:

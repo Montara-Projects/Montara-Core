@@ -20,6 +20,7 @@ struct Release: Codable {
     let team_id: String
     let build_headroom_bytes: UInt64
     let files: [String: Entry]
+    let directories: [String]
     // Absent until the already-authorized operational channel is agreed.
     // The .app never generates this key or trusts one from the ticket.
     let session_authority_public_key: String?
@@ -46,8 +47,12 @@ struct Release: Codable {
             total = n
         }
         let names = Set(files.keys)
+        let dirs = Set(directories)
+        guard dirs.count == directories.count, dirs.count <= 100000,
+              names.isDisjoint(with: dirs),
+              dirs.allSatisfy({ safeRelative($0) && permittedDirectory($0) }) else { throw Refusal.invalidRelease }
         var folded: [String: String] = [:]
-        for path in names {
+        for path in names.union(dirs) {
             var parts = path.split(separator: "/").map(String.init)
             while !parts.isEmpty {
                 let p = parts.joined(separator: "/")
@@ -55,13 +60,18 @@ struct Release: Codable {
                 if let other = folded[k], other != p { throw Refusal.invalidRelease }
                 folded[k] = p
                 parts.removeLast()
-                if !parts.isEmpty && names.contains(parts.joined(separator: "/")) { throw Refusal.invalidRelease }
+                if !parts.isEmpty && !dirs.contains(parts.joined(separator: "/")) { throw Refusal.invalidRelease }
             }
         }
         if let key = session_authority_public_key {
             guard let raw = Data(base64Encoded: key), raw.count == 32,
                   (try? Curve25519.Signing.PublicKey(rawRepresentation: raw)) != nil else { throw Refusal.invalidRelease }
         }
+    }
+    func permittedDirectory(_ path: String) -> Bool {
+        let roots = ["runtime", "media", "git", "notices", "wheels", "checkouts/renderer",
+                     "checkouts/engine", "checkouts/mix-wrapper-h43", "checkouts/mixer-h43", recipe]
+        return roots.contains { $0 == path || $0.hasPrefix(path + "/") || path.hasPrefix($0 + "/") }
     }
     func permitted(_ path: String) -> Bool {
         path == "mac-profile.json" || path == decision ||
@@ -186,5 +196,44 @@ struct Candidate: Codable {
     func validate(_ release: Release) throws {
         guard format == 6, hex(manifest_sha256, 64), hex(seal_sha256, 64), recipe_commit == release.recipe_commit,
               recipe_tree == release.recipe_tree, scope == release.scope, activation == "NOT_AUTHORIZED" else { throw Refusal.integrity }
+    }
+}
+
+struct SeedInventory: Equatable {
+    let files: Set<String>
+    let directories: Set<String>
+}
+func seedInventory(_ folder: URL, privateMode: Bool) throws -> SeedInventory {
+    let base = folder.path + "/"
+    var failed = false
+    guard let e = FileManager.default.enumerator(at: folder, includingPropertiesForKeys: nil, options: [], errorHandler: { _, _ in
+        failed = true; return false
+    }) else { throw Refusal.custody }
+    var files = Set<String>(), dirs = Set<String>()
+    for case let url as URL in e {
+        let st = try info(url)
+        guard url.path.hasPrefix(base) else { throw Refusal.custody }
+        let rel = String(url.path.dropFirst(base.count))
+        guard safeRelative(rel) else { throw Refusal.integrity }
+        if st.st_mode & S_IFMT == S_IFDIR {
+            try checkDir(url, privateMode: privateMode)
+            guard dirs.insert(rel).inserted, dirs.count <= 100000 else { throw Refusal.integrity }
+        } else {
+            guard st.st_mode & S_IFMT == S_IFREG, st.st_nlink == 1,
+                  files.insert(rel).inserted, files.count <= 100000 else { throw Refusal.custody }
+        }
+    }
+    guard !failed else { throw Refusal.custody }
+    return SeedInventory(files: files, directories: dirs)
+}
+func stageDirectories(_ directories: [String], under root: URL) throws {
+    // All paths come from the already authenticated and validated inventory.
+    // Preserve empty directories (e.g. Git refs) as well as file parents.
+    for rel in directories.sorted() {
+        guard safeRelative(rel) else { throw Refusal.invalidRelease }
+        let dir = root.appendingPathComponent(rel, isDirectory: true)
+        try checkDir(dir.deletingLastPathComponent(), privateMode: true)
+        try createPrivateDirectory(dir)
+        try syncDirectory(dir.deletingLastPathComponent())
     }
 }

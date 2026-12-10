@@ -42,7 +42,7 @@ def inventory(seed,revision):
     allowed=("runtime/","media/","git/","notices/","wheels/","checkouts/renderer/","checkouts/engine/",
              "checkouts/mix-wrapper-h43/","checkouts/mixer-h43/","updates/"+revision+"/recipe/")
     exact={"mac-profile.json","updates/"+revision+"/mac-build-decision.json"}
-    rows={};folded={};total=0
+    rows={};directories=[];folded={};total=0
     for parent,dirs,files in os.walk(seed,followlinks=False):
         for name in sorted(dirs+files):
             p=Path(parent)/name;rel=p.relative_to(seed).as_posix();st=p.lstat()
@@ -53,6 +53,8 @@ def inventory(seed,revision):
             if stat.S_ISDIR(st.st_mode):
                 need(any(x.startswith(rel+"/") or (rel+"/").startswith(x) for x in allowed) or
                      any(x.startswith(rel+"/") for x in exact),"unexpected seed directory")
+                directories.append(rel)
+                need(len(directories)<=100000,"seed directory budget")
                 continue
             need(stat.S_ISREG(st.st_mode) and st.st_nlink==1 and
                  (rel in exact or rel.startswith(allowed)) and 0<=st.st_size<=2*1024**3,
@@ -60,7 +62,7 @@ def inventory(seed,revision):
             rows[rel]={"bytes":st.st_size,"sha256":sha(p),"executable":bool(st.st_mode&0o111)}
             total+=st.st_size
             need(total<=12*1024**3 and len(rows)<=100000,"seed budget")
-    return rows
+    return {"files":rows,"directories":sorted(directories)}
 def headroom(seed):
     unpacked=0;compressed=0
     paths=list((seed/"wheels").glob("*.whl"))
@@ -97,9 +99,10 @@ def main():
     need(command([git,"-C",RECIPE,"rev-parse","HEAD"])==rev and
          command([git,"-C",RECIPE,"rev-parse","HEAD^{tree}"])==tree and
          not command([git,"-C",RECIPE,"status","--porcelain","--untracked-files=all"]),"exact clean graphical recipe")
-    rows=inventory(a.seed,rev)
+    seed_inventory=inventory(a.seed,rev)
+    rows=seed_inventory["files"]
     canon=lambda x:json.dumps(x,sort_keys=True,separators=(",",":"),ensure_ascii=True).encode("ascii")
-    need(hashlib.sha256(canon(rows)).hexdigest()==d["seed_inventory_sha256"] and
+    need(hashlib.sha256(canon(seed_inventory)).hexdigest()==d["seed_inventory_sha256"] and
          rows["mac-profile.json"]["sha256"]==d["profile_sha256"] and
          rows["updates/"+rev+"/mac-build-decision.json"]["sha256"]==d["closure_sha256"],"reviewed seed pin")
     staged=a.seed/"updates"/rev/"recipe"
@@ -111,7 +114,7 @@ def main():
     # All embedded binaries must already have been reviewed/signed from
     # inside out; this tool does not rewrite, strip or re-sign donor files.
     manifest={"schema":1,"scope":SCOPE,**{k:d[k] for k in ("recipe_commit","recipe_tree","profile_sha256",
-        "closure_sha256","team_id","session_authority_public_key")},"build_headroom_bytes":headroom(a.seed),"files":rows}
+        "closure_sha256","team_id","session_authority_public_key")},"build_headroom_bytes":headroom(a.seed),**seed_inventory}
     os.umask(0o077)
     a.output.mkdir(mode=0o700)
     content=a.output/"Contents";content.mkdir()
@@ -119,7 +122,7 @@ def main():
     command(["/usr/bin/ditto",HERE/"Info.plist",content/"Info.plist"])
     command(["/bin/sh",HERE/"build-source.sh",macos/"Montara Companion"])
     command(["/usr/bin/ditto",a.seed,resources/"seed"])
-    need(inventory(resources/"seed",rev)==rows,"seed readback")
+    need(inventory(resources/"seed",rev)==seed_inventory,"seed readback")
     with (resources/"release.json").open("xb") as f:
         f.write(canon(manifest));f.flush();os.fsync(f.fileno())
     # Explicit approved Developer ID only, outer signature last. The notary

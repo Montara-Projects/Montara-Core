@@ -78,38 +78,18 @@ func authenticatedRelease(bundle: Bundle, home: URL) throws -> (Release, URL) {
     try checkDir(seed, privateMode: false)
     return (release, seed)
 }
-func seedFiles(_ folder: URL) throws -> Set<String> {
-    let fm = FileManager.default
-    let base = folder.path + "/"
-    var failed = false
-    guard let e = fm.enumerator(at: folder, includingPropertiesForKeys: nil, options: [], errorHandler: { _, _ in
-        failed = true; return false
-    }) else { throw Refusal.custody }
-    var found = Set<String>()
-    for case let url as URL in e {
-        let st = try info(url)
-        guard url.path.hasPrefix(base) else { throw Refusal.custody }
-        if st.st_mode & S_IFMT == S_IFDIR {
-            try checkDir(url, privateMode: false)
-        } else {
-            guard st.st_mode & S_IFMT == S_IFREG, st.st_nlink == 1 else { throw Refusal.custody }
-            let rel = String(url.path.dropFirst(base.count))
-            guard safeRelative(rel), found.insert(rel).inserted, found.count <= 100000 else { throw Refusal.integrity }
-        }
-    }
-    guard !failed else { throw Refusal.custody }
-    return found
-}
 func copySeed(_ release: Release, seed: URL, root: URL) throws {
-    guard try seedFiles(seed) == Set(release.files.keys) else { throw Refusal.integrity }
+    let expected = SeedInventory(files: Set(release.files.keys), directories: Set(release.directories))
+    guard try seedInventory(seed, privateMode: false) == expected else { throw Refusal.integrity }
     // Never merge or repair a prior installation; preserve a partial root.
     let free = try FileManager.default.attributesOfFileSystem(forPath: root.deletingLastPathComponent().path)[.systemFreeSize] as? NSNumber
     guard let free = free, free.uint64Value >= release.seedBytes + release.build_headroom_bytes else { throw Refusal.incompatible }
     try createPrivateDirectory(root)
+    try stageDirectories(release.directories, under: root)
     for (rel, row) in release.files.sorted(by: { $0.key < $1.key }) {
         let remaining = try FileManager.default.attributesOfFileSystem(forPath: root.path)[.systemFreeSize] as? NSNumber
         guard let remaining = remaining, remaining.uint64Value >= release.build_headroom_bytes + row.bytes else { throw Refusal.incompatible }
-        try ensureParents(rel, under: root)
+        try checkDir(root.appendingPathComponent(rel).deletingLastPathComponent(), privateMode: true)
         let src = seed.appendingPathComponent(rel)
         let dst = root.appendingPathComponent(rel)
         try verifyFile(src, row, privateMode: false)
@@ -135,10 +115,13 @@ func verifySeed(_ release: Release, root: URL) throws {
     for path in trees {
         let dir = root.appendingPathComponent(path, isDirectory: true)
         try checkDir(dir, privateMode: true)
-        let actual = try seedFiles(dir).map { path + "/" + $0 }
-        let expected = release.files.keys.filter { $0.hasPrefix(path + "/") }
-        guard Set(actual) == Set(expected) else { throw Refusal.integrity }
+        let actual = try seedInventory(dir, privateMode: true)
+        let prefix = path + "/"
+        let expectedFiles = Set(release.files.keys.filter { $0.hasPrefix(prefix) }.map { String($0.dropFirst(prefix.count)) })
+        let expectedDirs = Set(release.directories.filter { $0.hasPrefix(prefix) }.map { String($0.dropFirst(prefix.count)) })
+        guard actual == SeedInventory(files: expectedFiles, directories: expectedDirs) else { throw Refusal.integrity }
     }
+    for path in release.directories { try checkDir(root.appendingPathComponent(path), privateMode: true) }
     for (path, row) in release.files {
         try checkDir(root.appendingPathComponent(path).deletingLastPathComponent(), privateMode: true)
         try verifyFile(root.appendingPathComponent(path), row, privateMode: true)

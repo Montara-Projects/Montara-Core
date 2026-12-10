@@ -19,9 +19,16 @@ import Darwin
                      "mac-profile.json": Entry(bytes: 1, sha256: digest, executable: false),
                      "updates/\(commit)/mac-build-decision.json": Entry(bytes: 1, sha256: digest, executable: false)]
         func release(_ rows: [String: Entry], _ signer: String?) -> Release {
-            Release(schema: 1, scope: "private-synthetic-macos-arm64", recipe_commit: commit, recipe_tree: tree,
+            var dirs = Set<String>()
+            for path in rows.keys {
+                var parts = path.split(separator: "/").map(String.init)
+                parts.removeLast()
+                while !parts.isEmpty { dirs.insert(parts.joined(separator: "/")); parts.removeLast() }
+            }
+            dirs.insert("runtime/empty")
+            return Release(schema: 1, scope: "private-synthetic-macos-arm64", recipe_commit: commit, recipe_tree: tree,
                     profile_sha256: digest, closure_sha256: digest, team_id: "ABCDEFGHIJ", build_headroom_bytes: 3 * 1024 * 1024 * 1024, files: rows,
-                    session_authority_public_key: signer)
+                    directories: dirs.sorted(), session_authority_public_key: signer)
         }
         let r = release(paths, key.publicKey.rawRepresentation.base64EncodedString())
         try r.validate()
@@ -39,6 +46,12 @@ import Darwin
         let root = URL(fileURLWithPath: NSTemporaryDirectory()).resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
         try createPrivateDirectory(root)
         defer { try? FileManager.default.removeItem(at: root) }
+        let staged = root.appendingPathComponent("staged")
+        try createPrivateDirectory(staged)
+        try stageDirectories(r.directories, under: staged)
+        guard try seedInventory(staged, privateMode: true) == SeedInventory(files: [], directories: Set(r.directories)) else { fatalError("empty directories lost") }
+        denied { try stageDirectories(r.directories, under: staged) }
+        print("MAC_GUI_SEED_DIRECTORIES=PASS EMPTY_DIRECTORIES EXACT_CUSTODY NO_OVERWRITE")
         let challenge = try Challenge.local(root: root, release: r, candidate: candidate)
         guard try Challenge.local(root: root, release: r, candidate: candidate) == challenge else { fatalError("challenge changed") }
         let ticket = Ticket(schema: 1, scope: r.scope, id: id, nonce: challenge.nonce, recipe_commit: commit, recipe_tree: tree,
