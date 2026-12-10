@@ -1,0 +1,20 @@
+{
+  "cryptography": {
+    "bytes": 3914904,
+    "file": "cryptography-50.0.2-cp311-abi3-macosx_11_0_arm64.whl",
+    "sha256": "fa8f5efb344d6908a1ce62f4a24e2e5780f825d6f53f5f50ec5ffacac72936cb",
+    "version": "50.0.2"
+  },
+  "opencv-python-headless": {
+    "bytes": 37326460,
+    "file": "opencv_python_headless-4.11.0.86-cp37-abi3-macosx_13_0_arm64.whl",
+    "sha256": "48128188ade4a7e517237c8e1e11a9cdf5c282761473383e77beb875bb1e61ca",
+    "version": "4.11.0.86"
+  },
+  "pillow": {
+    "bytes": 4852329,
+    "file": "pillow-13.0.0-cp312-cp312-macosx_11_0_arm64.whl",
+    "sha256": "fc481f742ccda20e9ed760b8f978dff50f2a4e9bc253ac167fb0a05b0783ef52",
+    "version": "13.0.0"
+  }
+}

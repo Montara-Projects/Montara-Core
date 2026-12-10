@@ -64,17 +64,36 @@ def paths():
     return native_fs,git
 
 def preflight(expected_manifest,*,seal_sha=None):
-    native,git=paths()
-    from package_helper import inventory,tools,target
-    manifest=SLOT/"manifest.json";native.verify_private(manifest)
-    need(sha(manifest)==expected_manifest==SLOT.name,"candidate identity")
-    m=read(manifest)
+    macos=sys.platform=="darwin"
+    if macos:
+        import mac_profile as native
+        native.guard_platform()
+        need(ROOT.name=="MontaraV2Lab" and SLOT.parent.name=="slots" and
+             Path(sys.prefix).resolve()==SLOT/"venv" and
+             Path(sys.executable).resolve()==SLOT/"venv/bin/python","exact private Mac interpreter")
+        sys.path[:0]=[str(APP/"companion_h3_3"),str(APP/"companion_h3_2"),str(APP/"companion_h4_2"),
+                      str(APP/"av_h4_2"),str(HERE)]
+        from package_helper import inventory,tools,target
+        manifest=SLOT/"manifest.json";native.verify_private(manifest)
+        need(sha(manifest)==expected_manifest==SLOT.name,"candidate identity")
+        m=read(manifest)
+        import package_helper as pkg
+        _,runtime,mac_tools=native.admit(ROOT,m["mac_profile_sha256"],pkg)
+        git=ROOT/native.TOOLS["git"]
+        expected_tools={k:mac_tools[k] for k in ("ffmpeg","ffprobe")}
+    else:
+        native,git=paths()
+        from package_helper import inventory,tools,target
+        manifest=SLOT/"manifest.json";native.verify_private(manifest)
+        need(sha(manifest)==expected_manifest==SLOT.name,"candidate identity")
+        m=read(manifest)
+        runtime=target();expected_tools=tools()
     protected.verify_slot_manifest(m)
     protected.verify_wheel(SLOT/"wheels"/protected.WHEEL)
     protected.verify_provenance(HERE/"protected-bundle-manifest.json")
-    need(m["format"]==6 and m["scope"]=="private-synthetic-windows" and
+    need(m["format"]==6 and m["scope"]==(native.SCOPE if macos else "private-synthetic-windows") and
          m["core_commit"]==CORE and m["core_tree"]==TREE and m["layout"]=="short-v1" and
-         m["baseline_seal_sha256"]==BASE_SEAL and m["runtime"]==target() and m["tools"]==tools(),
+         m["baseline_seal_sha256"]==(None if macos else BASE_SEAL) and m["runtime"]==runtime and m["tools"]==expected_tools,
          "manifest profile")
     compatibility=m["compatibility"]
     need(set(compatibility)=={"protocol","capabilities","mix_workspace","owner_journal","owner_assets","local_bundle_sha256"} and
@@ -88,7 +107,9 @@ def preflight(expected_manifest,*,seal_sha=None):
     if seal_sha is not None:
         p=SLOT/"installed.json";native.verify_private(p);s=read(p)
         need(sha(p)==seal_sha and s["format"]==6 and s["manifest_sha256"]==expected_manifest and
-             s["files"]==inventory(SLOT,native),"sealed candidate inventory")
+             s["files"]==inventory(SLOT,None if macos else native),"sealed candidate inventory")
+        if macos:
+            for rel in s["files"]:native.verify_private(SLOT/rel)
     for rel,row in m["files"].items():
         from package_helper import filename
         filename(rel)
@@ -98,8 +119,8 @@ def preflight(expected_manifest,*,seal_sha=None):
     need(site.is_relative_to(SLOT/"venv"),"private site-packages")
     for dist,row in m["wheels"].items():
         need(importlib.metadata.version(dist)==row["version"],"wheel version mismatch")
-    for name in ("numpy","scipy","cv2","PIL","cryptography","jwt","win32api","soundfile","pyloudnorm",
-                 "future","typing_extensions","montara_core"):
+    for name in ("numpy","scipy","cv2","PIL","cryptography","jwt","soundfile","pyloudnorm",
+                 "future","typing_extensions","montara_core")+(() if macos else ("win32api",)):
         mod=importlib.import_module(name)
         need(Path(mod.__file__).resolve().is_relative_to(site),"dependency imported outside slot")
     for name,folder in (("client","companion_h3_3"),("lifecycle","companion_h3_3"),("credentials","companion_h3_3"),
@@ -107,31 +128,39 @@ def preflight(expected_manifest,*,seal_sha=None):
                         ("mix_pcm","av_h4_2")):
         mod=importlib.import_module(name)
         need(Path(mod.__file__).resolve()==APP/folder/(name+".py"),"client import outside slot")
-    # Verify the actual mapped libsndfile DLL, not just a filename on disk.
-    import ctypes,soundfile
-    dll=site/"_soundfile_data/libsndfile_x64.dll"
-    k=ctypes.WinDLL("kernel32",use_last_error=True)
-    k.GetModuleHandleW.argtypes=[ctypes.c_wchar_p];k.GetModuleHandleW.restype=ctypes.c_void_p
-    k.GetModuleFileNameW.argtypes=[ctypes.c_void_p,ctypes.c_wchar_p,ctypes.c_uint32]
-    k.GetModuleFileNameW.restype=ctypes.c_uint32
-    handle=k.GetModuleHandleW(dll.name);buf=ctypes.create_unicode_buffer(32768)
-    length=k.GetModuleFileNameW(handle,buf,len(buf)) if handle else 0
-    need(0<length<len(buf) and Path(buf.value).resolve()==dll and
-         soundfile.__libsndfile_version__=="1.2.2" and
-         sha(dll)=="22518c16f9d13eda5ae5adf999c4740d7d16cc2d6b178b36dd4ac2f759a38559",
-         "MIX native DLL identity")
+    if macos:
+        from mac_wheel_plan import load_closure
+        plan,rows=load_closure()
+        need(m["wheels"]=={k:{f:v[f] for f in ("file","version","bytes","sha256")} for k,v in rows.items()},
+             "Mac wheel closure")
+        native.mapped_images(ROOT,SLOT,site/"_soundfile_data/libsndfile_arm64.dylib")
+    else:
+        # Verify the actual mapped libsndfile DLL, not just a filename on disk.
+        import ctypes,soundfile
+        dll=site/"_soundfile_data/libsndfile_x64.dll"
+        k=ctypes.WinDLL("kernel32",use_last_error=True)
+        k.GetModuleHandleW.argtypes=[ctypes.c_wchar_p];k.GetModuleHandleW.restype=ctypes.c_void_p
+        k.GetModuleFileNameW.argtypes=[ctypes.c_void_p,ctypes.c_wchar_p,ctypes.c_uint32]
+        k.GetModuleFileNameW.restype=ctypes.c_uint32
+        handle=k.GetModuleHandleW(dll.name);buf=ctypes.create_unicode_buffer(32768)
+        length=k.GetModuleFileNameW(handle,buf,len(buf)) if handle else 0
+        need(0<length<len(buf) and Path(buf.value).resolve()==dll and
+             soundfile.__libsndfile_version__=="1.2.2" and
+             sha(dll)=="22518c16f9d13eda5ae5adf999c4740d7d16cc2d6b178b36dd4ac2f759a38559",
+             "MIX native DLL identity")
     from physical import MODULE_BLOBS
     from composition import FrameAdapter
     from mix_session import MixWorker
     renderer=ROOT/"checkouts/renderer";engine=ROOT/"checkouts/engine"
-    ffmpeg=ROOT/"media/ffmpeg.exe";ffprobe=ROOT/"media/ffprobe.exe"
+    ffmpeg=ROOT/("media/ffmpeg" if macos else "media/ffmpeg.exe")
+    ffprobe=ROOT/("media/ffprobe" if macos else "media/ffprobe.exe")
     hashes={n:v["sha256"] for n,v in m["tools"].items()}
     adapter=FrameAdapter(renderer,engine,ffmpeg,ffprobe,module_blobs=MODULE_BLOBS,
-                         tool_sha256=hashes,native_platform="win32")
+                         tool_sha256=hashes,native_platform=sys.platform)
     worker=MixWorker(worker=APP/"av_h4_2/mix_pcm.py",v1=ROOT/"checkouts/mix-wrapper-h43",
         mixer=ROOT/"checkouts/mixer-h43",ffmpeg=ffmpeg,ffprobe=ffprobe,git=git,
         worker_sha256=m["files"]["app/av_h4_2/mix_pcm.py"]["sha256"],
-        tool_sha256={**hashes,"git":GIT},native_platform="win32")
+        tool_sha256={**hashes,"git":mac_tools["git"]["sha256"] if macos else GIT},native_platform=sys.platform)
     adapter.admit();worker.admit()
     print("H43_NATIVE_PREFLIGHT=PASS; MIX_ABI=PASS; AV=0",flush=True)
     return adapter,worker
