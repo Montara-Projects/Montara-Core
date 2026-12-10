@@ -1,31 +1,13 @@
-name: Mac private provider delta
+name: Mac private Git delta
 on:
   push:
     branches: [compi-005/mac-graphical]
     paths:
-      - '.github/workflows/h43-mac-providers.yml'
-      - 'release/companion-h4.3/mac-graphical/normalize_python.py'
-      - 'release/companion-h4.3/mac_venv.py'
+      - 'release/companion-h4.3/mac-graphical/build-git.sh'
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
-  python-delta:
-    runs-on: macos-15
-    timeout-minutes: 8
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12.10'
-      - name: Pinned runtime aliases and Mach-O closure
-        shell: bash
-        run: |
-          set -euo pipefail
-          curl --fail --silent --show-error --location --retry 0 --max-time 120 -o "$RUNNER_TEMP/python.tar.gz" 'https://github.com/astral-sh/python-build-standalone/releases/download/20250409/cpython-3.12.10%2B20250409-aarch64-apple-darwin-install_only.tar.gz'
-          python -I -B release/companion-h4.3/mac-graphical/normalize_python.py "$RUNNER_TEMP/python.tar.gz" "$RUNNER_TEMP/runtime"
   git-delta:
     runs-on: macos-15
     timeout-minutes: 12
