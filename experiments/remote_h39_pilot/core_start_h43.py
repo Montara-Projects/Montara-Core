@@ -58,6 +58,25 @@ def unique(pairs):
     return result
 
 
+BETA_MODE = "private-beta-v1"
+
+
+def authority_subjects(profile):
+    """Exact legacy profile or explicit two-subject beta; no implicit upgrade."""
+    require(type(profile) is dict)
+    beta = set(profile) == KEYS | {"authority_mode"} and profile["authority_mode"] == BETA_MODE
+    require(beta or set(profile) == KEYS)
+    subjects = profile["allowed_subjects"]
+    require(type(subjects) is list and len(subjects) == (2 if beta else 1)
+            and all(type(s) is str and 1 <= len(s) <= 255
+                    and all(33 <= ord(c) <= 126 for c in s) for s in subjects)
+            and len(set(subjects)) == len(subjects))
+    # Promotion is an explicit reopen of the protected authority. Never
+    # create a second database or infer a new pin in beta mode.
+    require(not beta or profile["db_identity"] is not None)
+    return beta, tuple(subjects)
+
+
 def settings(config_path, profile_path):
     require(os.name == "posix" and os.geteuid() != 0)
     config = load_config(private_file(config_path))
@@ -67,14 +86,9 @@ def settings(config_path, profile_path):
     parent = path.parent.stat()
     require(parent.st_uid == os.geteuid() and stat.S_IMODE(parent.st_mode) == 0o700)
     profile = json.loads(private_file(profile_path).read_text(), object_pairs_hook=unique)
-    require(type(profile) is dict and set(profile) == KEYS)
+    authority_subjects(profile)
     require(profile["environment"] == "h43-physical")
     validate_origin_environment(config.oidc.public_origin, profile["environment"])
-    subjects = profile["allowed_subjects"]
-    require(type(subjects) is list and len(subjects) == 1
-            and all(type(s) is str and 1 <= len(s) <= 255
-                    and all(33 <= ord(c) <= 126 for c in s) for s in subjects)
-            and len(set(subjects)) == len(subjects))
     require(all(type(profile[k]) is int and 1 <= profile[k] <= 65535
                 for k in ("service_port", "remote_port")))
     require(1 <= config.port <= 65535 and config.port != profile["remote_port"])
@@ -86,6 +100,9 @@ def settings(config_path, profile_path):
 
 
 def compose(config, profile, *, initialize=False, for_cancel=False):
+    beta, subjects = authority_subjects(profile)
+    require(not beta or not initialize)
+    admitted = frozenset((config.oidc.issuer, s) for s in subjects)
     now = int(time.time())
     close = profile["close_at"]
     # Closing is attended; permit cancellation after the session deadline while
@@ -104,7 +121,8 @@ def compose(config, profile, *, initialize=False, for_cancel=False):
         cert = x509.load_pem_x509_certificate(certfile.read_bytes())
         require(cert.not_valid_before_utc <= datetime.fromtimestamp(now, timezone.utc)
                 and cert.not_valid_after_utc >= datetime.fromtimestamp(close + 300, timezone.utc))
-    provider = OIDCProvider(config.oidc, read_client_secret(config.oidc.client_secret_file))
+    provider = OIDCProvider(config.oidc, read_client_secret(config.oidc.client_secret_file),
+                            force_account_selection=not beta)
     options = dict(enable_companion=True, enable_channel=True, enable_lifecycle=True,
                    pairing_environment=profile["environment"], certificate_issuer=issuer,
                    enable_frame_recipes=True, enable_mix=True)
@@ -126,8 +144,11 @@ def compose(config, profile, *, initialize=False, for_cancel=False):
             os.close(fd)
     require(profile["db_identity"] is not None)
     core = build_core(config, reopen_identity=tuple(profile["db_identity"]), **options)
-    auth = AuthenticationService(core.identity, provider,
-        admitted={(config.oidc.issuer, s) for s in profile["allowed_subjects"]})
+    # The protected store has already validated schema, scope and inode.
+    # Check persisted identities for BOTH modes, before constructing listeners.
+    # In particular, never silently downgrade a populated two-owner DB.
+    core.identity.validate_identity_cohort(admitted)
+    auth = AuthenticationService(core.identity, provider, admitted=admitted)
     return core, auth, certfile, keyfile, cafile
 
 
