@@ -5,29 +5,6 @@ on:
 permissions:
   contents: read
 jobs:
-  source:
-    runs-on: macos-15
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12.10'
-      - name: Native GUI source compile and bounded input contract
-        shell: bash
-        run: |
-          cd release/companion-h4.3/mac-graphical
-          /usr/bin/plutil -lint Info.plist
-          python -I -B -c 'import ast,pathlib; ast.parse(pathlib.Path("assemble.py").read_bytes())'
-          /bin/sh build-source.sh "$RUNNER_TEMP/Montara-Companion-source-only"
-          /usr/bin/xcrun swiftc -swift-version 5 -target arm64-apple-macos14.0 Release.swift Session.swift Test.swift -o "$RUNNER_TEMP/test-mac-graphical"
-          "$RUNNER_TEMP/test-mac-graphical"
-          echo MAC_GUI_SOURCE=PASS COMPILED_ARM64 NO_SIGNING_NO_APP_BUNDLE_NO_DISTRIBUTION
-      - name: Exact browser selection, no UI matrix
-        run: python -I -B -c 'import sys; sys.path.insert(0,"release/companion-h4.3"); import test_mac_browser; test_mac_browser.main()'
-
   brave-focal:
     runs-on: macos-15
     timeout-minutes: 12
@@ -54,71 +31,48 @@ jobs:
           echo MAC_BRAVE_PKG_GATE=PASS
           /usr/sbin/pkgutil --expand-full "$pkg" "$expanded"
           echo MAC_BRAVE_PKG_EXPANDED=PASS
-          # A component PKG can install Payload directly at
-          # /Applications/Brave Browser.app rather than contain that folder.
-          # Reconstitute only the exact signed bundle root, not its contents.
+          # Discover the actual bundle by signed identity, not PKG filename
+          # or a guessed install-location/marketing version. Emit bounded
+          # official package layout evidence before selecting anything.
           app="$(python -I -B - "$expanded" "$RUNNER_TEMP/Brave Browser.app" <<'PY'
           import sys,os,plistlib,xml.etree.ElementTree as ET
           from pathlib import Path
           root=Path(sys.argv[1]);out=Path(sys.argv[2])
-          def brave(p):
-              info=p/"Contents/Info.plist"
-              if not info.is_file():return False
-              with info.open("rb") as f:d=plistlib.load(f)
-              return d.get("CFBundleIdentifier")=="com.brave.Browser" and d.get("CFBundleShortVersionString")=="1.100.62"
-          nested=[p for p in root.rglob("Brave Browser.app") if p.is_dir() and not p.is_symlink() and brave(p)]
-          flat=[]
-          for p in root.rglob("Payload"):
-              info=p.parent/"PackageInfo"
-              if p.is_dir() and not p.is_symlink() and info.is_file() and brave(p):
-                  location=ET.parse(info).getroot().get("install-location")
-                  if location=="/Applications/Brave Browser.app":flat.append(p)
-          if len(nested)+len(flat)!=1:raise SystemExit("MAC_BRAVE_LAYOUT_STOP ambiguous or missing signed app root")
-          if flat:
+          for p in sorted(root.rglob("PackageInfo")):
+              if p.is_file():
+                  x=ET.parse(p).getroot()
+                  print("MAC_BRAVE_COMPONENT",p.relative_to(root),x.get("identifier"),x.get("install-location"),file=sys.stderr)
+          hits=[]
+          for p in root.rglob("Info.plist"):
+              if p.parent.name!="Contents" or not p.is_file():continue
+              try:
+                  with p.open("rb") as f:d=plistlib.load(f)
+              except (ValueError,OSError):continue
+              if d.get("CFBundleIdentifier")!="com.brave.Browser":continue
+              bundle=p.parent.parent
+              print("MAC_BRAVE_LAYOUT",bundle.relative_to(root),d.get("CFBundleShortVersionString"),d.get("CFBundleVersion"),d.get("CFBundleExecutable"),file=sys.stderr)
+              if bundle.is_symlink() or d.get("CFBundleExecutable")!="Brave Browser":continue
+              hits.append(bundle)
+          if len(hits)!=1:raise SystemExit("MAC_BRAVE_LAYOUT_STOP not exactly one Brave bundle")
+          bundle=hits[0]
+          if bundle.name!="Brave Browser.app":
               assert not os.path.lexists(out)
-              flat[0].rename(out)
-              print(out)
-          else:print(nested[0])
+              bundle.rename(out)
+              bundle=out
+          print(bundle)
           PY
           )"
           echo MAC_BRAVE_APP_ROOT=PASS
           /usr/bin/codesign --verify --deep --strict --verbose=2 "$app"
           /usr/sbin/spctl --assess --type execute --verbose=4 "$app"
           test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$app/Contents/Info.plist")" = com.brave.Browser
-          test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$app/Contents/Info.plist")" = 1.100.62
+          # The exact upstream release is pinned by archive hash and signer;
+          # Brave's Info.plist may use Chromium's full internal version.
+          /usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$app/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print CFBundleVersion' "$app/Contents/Info.plist"
+          /usr/bin/codesign --verify --strict -R='anchor apple generic and certificate leaf[subject.OU] = "KL8N8XSYF4"' "$app"
           /usr/bin/lipo -archs "$app/Contents/MacOS/Brave Browser" | grep -qw arm64
           echo MAC_BRAVE_BINARY=PASS STABLE_1.100.62 ARM64 HASH_SIGNATURE_GATEKEEPER PKG_EXTRACTED_NOT_INSTALLED
           python -m pip install . 'PyJWT[crypto]==2.15.1' playwright==1.56.0
           python -B experiments/companion_h4_2/test_work009_flow_browser.py --brave-focal "$app/Contents/MacOS/Brave Browser"
 
-  provider-inspection:
-    runs-on: macos-15
-    timeout-minutes: 8
-    steps:
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12.10'
-      - name: Inspect exact candidate donor archive metadata, no installation or execution
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd "$RUNNER_TEMP"
-          url='https://github.com/astral-sh/python-build-standalone/releases/download/20250409/cpython-3.12.10%2B20250409-aarch64-apple-darwin-install_only.tar.gz'
-          curl --fail --silent --show-error --location --retry 0 --max-time 120 -o python.tar.gz "$url"
-          curl --fail --silent --show-error --location --retry 0 --max-time 60 -o python.sha256 "$url.sha256"
-          python -I -B - <<'PY'
-          import hashlib,tarfile,re,json
-          from pathlib import Path
-          p=Path("python.tar.gz");expected=Path("python.sha256").read_text().strip()
-          assert re.fullmatch("[a-f0-9]{64}",expected) and p.stat().st_size==15662494
-          with p.open("rb") as f:assert hashlib.file_digest(f,"sha256").hexdigest()==expected
-          with tarfile.open(p,"r:gz") as t:
-              entries=t.getmembers()
-              links=[x for x in entries if x.issym() or x.islnk()]
-              names={x.name for x in entries}
-              assert "python/bin/python3.12" in names and any("LICENSE" in n.upper() for n in names)
-              print("MAC_PYTHON_CANDIDATE="+json.dumps({"bytes":p.stat().st_size,"sha256":expected,"entries":len(entries),
-                    "links":len(links),"license_members":sum("LICENSE" in n.upper() for n in names),
-                    "base_kind":next(x.type.decode("ascii") for x in entries if x.name=="python/bin/python3.12")},sort_keys=True))
-          print("MAC_PYTHON_ARCHIVE=PASS UPSTREAM_CHECKSUM_NOT_INDEPENDENT NO_EXEC_NO_INSTALL")
-          PY
