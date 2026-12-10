@@ -11,6 +11,48 @@ from montara_core.domain.projects import InvalidValue
 
 
 class SQLiteInvitationStore(SQLiteDatabase):
+    def read_admission_credential(self, actor, project, device, context, mode):
+        """Read only: exact issued leaf or current confirmed registry binding.
+
+        No caller certificate, owner, expiry or IP can establish authority.
+        Only the protected admission adapter calls this port.
+        """
+        with self._connection() as db:
+            db.execute("BEGIN")
+            now = self._check_lifecycle_clock(db)
+            if (not self._invitations_enabled or
+                    not db.execute("SELECT 1 FROM oidc_identities WHERE account_id=?", (actor,)).fetchone() or
+                    not db.execute("SELECT 1 FROM projects WHERE id=? AND owner_id=?", (project, actor)).fetchone()):
+                raise ChannelDenied("admission authority denied")
+            if mode == "initial":
+                rows = db.execute(
+                    "SELECT i.certificate_sha256,i.certificate,k.expires,i.expires "
+                    "FROM remote_invitations i JOIN remote_issued_keys k ON k.fingerprint=i.certificate_sha256 "
+                    "JOIN pairing_requests p ON p.code_hash=i.code_hash AND p.fingerprint=k.fingerprint "
+                    "WHERE i.owner_id=? AND i.project_id=? AND i.device_id=? AND i.session_hash=? "
+                    "AND i.previous_fingerprint IS NULL AND i.confirmed=0 AND i.expires>? AND k.expires>? "
+                    "AND p.owner_id=i.owner_id AND p.project_id=i.project_id AND p.device_id=i.device_id "
+                    "AND p.session_hash=i.session_hash AND p.previous_fingerprint IS NULL "
+                    "AND p.expires=i.expires AND p.confirmation_hash=i.confirmation_hash "
+                    "AND p.confirmation_hash IS NOT NULL AND p.confirm_nonce IS NULL",
+                    (actor,project,device,context,now,now)).fetchall()
+                self._invitation_authority(db,actor,project,device,None)
+            elif mode == "existing":
+                rows = db.execute(
+                    "SELECT c.fingerprint,i.certificate,k.expires,c.expires "
+                    "FROM channel_devices d JOIN channel_credentials c ON c.device_id=d.id "
+                    "JOIN remote_issued_keys k ON k.fingerprint=c.fingerprint "
+                    "JOIN remote_invitations i ON i.certificate_sha256=c.fingerprint "
+                    "WHERE d.owner_id=? AND d.project_id=? AND d.id=? AND d.revoked=0 AND c.revoked=0 "
+                    "AND d.origin=? AND d.environment=? AND c.expires>? AND c.expires=k.expires "
+                    "AND i.owner_id=d.owner_id AND i.project_id=d.project_id AND i.device_id=d.id AND i.confirmed=1",
+                    (actor,project,device,*self._pairing_scope,now)).fetchall()
+            else:
+                raise ChannelDenied("admission mode denied")
+            if len(rows) != 1:
+                raise ChannelDenied("admission credential denied")
+            return rows[0]
+
     def _invitation_authority(self,db,actor,project,device,previous):
         if not db.execute("SELECT 1 FROM oidc_identities WHERE account_id=?",(actor,)).fetchone():
             raise ChannelDenied("OIDC identity required")

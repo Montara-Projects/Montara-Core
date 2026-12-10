@@ -46,9 +46,11 @@ def _unique(pairs):
     return result
 
 
-def create_authenticated_server(port, origin, core, auth, *, pilot=False):
+def create_authenticated_server(port, origin, core, auth, *, pilot=False, network_admission=None):
     host = urlsplit(origin).netloc
     pairing = core.pairing
+    if network_admission is not None and (pilot or pairing is None):
+        raise StorageError("admission requires protected pairing")
     if pairing is not None and (pilot or origin != pairing.origin):
         raise StorageError("pairing requires isolated browser origin")
 
@@ -188,6 +190,19 @@ def create_authenticated_server(port, origin, core, auth, *, pilot=False):
                         raise SessionChanged()
                     auth.allow_mutation(actor)
                     operation = path.removeprefix("/api/companion/")
+                    if network_admission is not None:
+                        # The optional protected ingress is enabled only with the
+                        # externally verified exclusive Edge/VPC path. Never
+                        # accept an IP in JSON or generic forwarding headers.
+                        observed = self.headers.get_all("X-Montara-Admission-IPv4", [])
+                        if operation == "admission-context" and not observed:
+                            return self._json(200,network_admission.context(session,self._mutation_body))
+                        if operation == "admission" and len(observed) == 1:
+                            return self._json(200,network_admission.admit(session,self._mutation_body,observed[0]))
+                        if observed or operation in ("admission","admission-context"):
+                            raise ChannelDenied("admission ingress denied")
+                        if operation == "revoke":
+                            return self._json(200,network_admission.revoke(session,self._mutation_body))
                     return self._json(200,pairing.browser_request(session,operation,self._mutation_body))
                 # Owner-only, read-only recipe metadata on the isolated H3
                 # surface. Do not expose H2 artifact, locator or job routes.

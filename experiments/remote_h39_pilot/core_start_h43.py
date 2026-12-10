@@ -1,6 +1,7 @@
 """Private attended H4.3a physical synthetic composition; no public bind or automatic initialization."""
 import argparse
 from contextlib import ExitStack
+from dataclasses import replace
 from datetime import datetime, timezone
 import json
 import os
@@ -17,6 +18,8 @@ sys.path[:0] = [str(HERE), str(HERE.parent / "remote_h39_credentials")]
 from persistent_issuer import PersistentIssuer
 from cryptography import x509
 from montara_core.adapters.oidc import OIDCProvider, read_client_secret
+from montara_core.adapters.admission_ipc import SupervisorIPC
+from montara_core.application.network_admission import NetworkAdmission, parse_profile
 from montara_core.api.authenticated import create_authenticated_server
 from montara_core.application.identity import AuthenticationService
 from montara_core.application.ports import StorageError
@@ -64,8 +67,12 @@ BETA_MODE = "private-beta-v1"
 def authority_subjects(profile):
     """Exact legacy profile or explicit two-subject beta; no implicit upgrade."""
     require(type(profile) is dict)
-    beta = set(profile) == KEYS | {"authority_mode"} and profile["authority_mode"] == BETA_MODE
+    beta_keys = KEYS | {"authority_mode"}
+    beta = set(profile) in (beta_keys, beta_keys | {"admission"}) and profile["authority_mode"] == BETA_MODE
     require(beta or set(profile) == KEYS)
+    if "admission" in profile:
+        require(beta)
+        parse_profile(profile["admission"])
     subjects = profile["allowed_subjects"]
     require(type(subjects) is list and len(subjects) == (2 if beta else 1)
             and all(type(s) is str and 1 <= len(s) <= 255
@@ -154,15 +161,26 @@ def compose(config, profile, *, initialize=False, for_cancel=False):
 
 def serve(config, profile):
     core, auth, cert, key, ca = compose(config, profile)
+    admission = None
+    remote_core = core
+    if "admission" in profile:
+        # The root window supervisor owns the socket and the matching plan.
+        # The launcher is selected only after the external ingress isolation
+        # gate; loopback alone is NOT proof of exclusive Edge provenance.
+        transport = SupervisorIPC()
+        ca_until = int(x509.load_pem_x509_certificate(ca.read_bytes()).not_valid_after_utc.timestamp())
+        admission = NetworkAdmission(core, profile["admission"], close_at=profile["close_at"],
+                                     ca_until=ca_until, transport=transport)
+        remote_core = replace(core, channel=admission)
     with ExitStack() as stack:
         # Both factories bind loopback only. No listener is constructed before
         # DB/schema/scope/CA checks. If second bind fails, close first.
-        remote = stack.enter_context(create_remote_channel_server(core, cert, key, ca,
+        remote = stack.enter_context(create_remote_channel_server(remote_core, cert, key, ca,
             service_name=profile["service_name"], service_port=profile["service_port"],
             bind_host="127.0.0.1", port=profile["remote_port"],
             limits=RemoteLimits(dispatch_wait=1)))
         browser = stack.enter_context(create_authenticated_server(config.port,
-            config.oidc.public_origin, core, auth))
+            config.oidc.public_origin, core, auth, network_admission=admission))
         stop = threading.Event()
         previous = {sig: signal.signal(sig, lambda *_: stop.set())
                     for sig in (signal.SIGINT, signal.SIGTERM)}
@@ -173,6 +191,8 @@ def serve(config, profile):
         try:
             print("H43_CORE_READY", flush=True)
             while not stop.wait(.2) and time.time() < profile["close_at"]:
+                if admission is not None and admission.stopped:
+                    raise StorageError("admission stopped; preserve window")
                 if not all(t.is_alive() for t in threads):
                     raise StorageError("pilot listener stopped")
         finally:
