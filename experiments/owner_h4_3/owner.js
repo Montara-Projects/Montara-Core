@@ -255,7 +255,7 @@ $("choose-project").addEventListener("click",()=>operation(async()=>{
     need(matches.length===1&&canonical(matches[0])===canonical(chosen));
     project=matches[0];
     frameParent=await latestFrame();
-    await prepareAdmission();
+    try{await prepareAdmission();}catch{halt(true,"ADMISSION_CONTEXT");return;}
     phase="ready";
     text("project","Proyecto: "+project.name);
     text("link",linkMode==="existing"?"Reabrir vínculo existente":"Vincular Companion");
