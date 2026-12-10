@@ -4,8 +4,9 @@ const HEX=/^[0-9a-f]{64}$/;
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 let key,channel,origin,popup,seq=0,phase="idle",busy=false,timer=null,pending=null,linkTimer=null;
 let integrated=null,localPlayer=null,localMixConsent=null,handoffUntil=0,linkUntilMs=0,linkMode="initial";
-const FLOW="ui-flow-v2";
+const FLOW="ui-flow-v2", ADMISSION="admission-context-v1";
 let flowV2=false,flowOffered=false,operationUntil=0,operationMono=0;
+let admissionContext=null,admissionSelected=false,admissionReported=false;
 function flowRemaining(){return Math.min(operationUntil*1000-Date.now(),operationMono-performance.now());}
 function flowAlive(){return phase==="media"&&popup&&!popup.closed&&flowRemaining()>0;}
 const pageProfile=document.body.dataset.profile;
@@ -88,6 +89,14 @@ async function boot(){
       if(["idle","info","opening","handshake","ready"].includes(phase))stop(new LocalStop("PROBE_WINDOW",phase));
     },remaining);
     need(["initial","existing"].includes(data.body.mode),"RPC_RESPONSE");linkMode=data.body.mode;
+    if(Object.hasOwn(data.body,"admission_context")){
+      const a=data.body.admission_context;
+      need(pageProfile==="native"&&deviceLabel==="Companion Mac"&&operationUntil&&
+           fields(a,["window_id","owner","project","association_id","mode","device_id"])&&
+           ["window_id","owner","project","association_id"].every(k=>UUID.test(a[k]))&&a.mode===linkMode&&
+           (a.mode==="initial"?a.device_id===null:UUID.test(a.device_id)),"RPC_RESPONSE");
+      admissionContext=Object.freeze({...a});
+    }
     origin=data.body.origin;
     const url=new URL(origin);
     need(url.protocol==="https:"&&url.origin===origin&&origin===ownerOrigin);
@@ -115,9 +124,10 @@ $("open").addEventListener("click",async()=>{
       if(performance.now()>=handoffUntil||++tries>120||popup.closed){stop(new LocalStop("HANDOFF_TIMEOUT",phase));return;}
       if(operationUntil&&pageProfile==="native"){
         flowOffered=true;
-        send(message("init",{device_label:deviceLabel,mode:linkMode,capabilities:[FLOW],cutoff:operationUntil}));
+        send(message("init",{device_label:deviceLabel,mode:linkMode,capabilities:admissionContext?[FLOW,ADMISSION]:[FLOW],cutoff:operationUntil}));
       }
-      send(message("init",{device_label:deviceLabel,mode:linkMode}));
+      // A signed B descriptor is never downgraded to a legacy owner.
+      if(!admissionContext)send(message("init",{device_label:deviceLabel,mode:linkMode}));
     }catch{stop();}
   };
   timer=setInterval(handshake,1000);handshake();
@@ -132,19 +142,27 @@ window.addEventListener("message",async event=>{
   }
   if(m.type==="stop"){stop(new LocalStop("OWNER_STOP",phase),false);return;}
   try{
-    if(m.type==="ready"&&phase==="handshake"&&(fields(m.body,[])||
-       flowOffered&&fields(m.body,["capability"])&&m.body.capability===FLOW)){
-      flowV2=m.body.capability===FLOW;
+    const readyAdmission=admissionContext&&flowOffered&&fields(m.body,["capability","admission"])&&
+      m.body.capability===FLOW&&m.body.admission===ADMISSION;
+    if(m.type==="ready"&&phase==="handshake"){
+      need(admissionContext?readyAdmission:(fields(m.body,[])||
+           flowOffered&&fields(m.body,["capability"])&&m.body.capability===FLOW),"FLOW_PROTOCOL");
+      admissionSelected=!!readyAdmission;flowV2=m.body.capability===FLOW;
       if(Date.now()>=linkUntilMs){stop(new LocalStop("PROBE_WINDOW",phase));return;}
       if(performance.now()>=handoffUntil){stop(new LocalStop("HANDOFF_TIMEOUT",phase));return;}
       clearInterval(timer);phase="ready";$("status").textContent="Autoriza el vínculo en Montara cuando estés listo. Comprobaremos la conexión al pulsar; no hay que darse prisa.";return;
     }
     if(m.type==="ready"){
-      if(!(flowV2?fields(m.body,["capability"])&&m.body.capability===FLOW:fields(m.body,[])))
+      if(!(admissionContext?readyAdmission:flowV2?fields(m.body,["capability"])&&m.body.capability===FLOW:fields(m.body,[])))
         stop(new LocalStop("FLOW_PROTOCOL",phase));
       return;
     }
+    if(m.type==="admission-context-request"){
+      need(phase==="ready"&&admissionSelected&&admissionContext&&!admissionReported&&fields(m.body,[]),"FLOW_PROTOCOL");
+      admissionReported=true;send(message("admission-context",admissionContext));return;
+    }
     if(m.type==="resume"&&phase==="ready"&&linkMode==="existing"){
+      need(!admissionContext||admissionSelected&&admissionReported,"FLOW_PROTOCOL");
       need(fields(m.body,["owner","project"])&&UUID.test(m.body.owner)&&UUID.test(m.body.project),"RPC_PROTOCOL");
       phase="confirming";clearTimeout(linkTimer);
       const r=await rpc("resume",m.body);
@@ -154,6 +172,7 @@ window.addEventListener("message",async event=>{
       phase="active";send(r);$("status").textContent="Vínculo existente autenticado por mTLS.";return;
     }
     if(m.type==="probe"&&phase==="ready"&&linkMode==="initial"){
+      need(!admissionContext||admissionSelected&&admissionReported,"FLOW_PROTOCOL");
       need(fields(m.body,["challenge","owner","project"])&&HEX.test(m.body.challenge)&&UUID.test(m.body.owner)&&UUID.test(m.body.project),"RPC_PROTOCOL");
       phase="probing";$("status").textContent="Comprobando que Companion sigue disponible...";
       const r=await rpc("probe",m.body);

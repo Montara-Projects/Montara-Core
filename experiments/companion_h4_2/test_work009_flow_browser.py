@@ -8,7 +8,7 @@ from preview import PreviewSession
 BASE="d31c955df128c49a5afff6dbb280eddd3030a536"
 def historical(path):
     return subprocess.check_output(["git","-C",str(REPO),"cat-file","blob",BASE+":"+path])
-def main():
+def main(brave_path=None):
     owner_id,project_id,device_id,mix_id,recipe_id=map(lambda _:uid(),range(5))
     ctx="x"*43;project={"id":project_id,"owner_id":owner_id,"name":"Proyecto existente"}
     raw=[bytes([i+1])*(10+i) for i in range(4)]
@@ -104,7 +104,7 @@ def main():
                 def reply(t,v):return accepted.message(self.channel,t,v)
                 if kind=="info":
                     self.phase="info";until=int(time.time())+240
-                    return reply("info",{"origin":origin,"destination":"synthetic","device_label":"Companion Windows","mode":"existing","link_until":until,"operation_until":until+325})
+                    return reply("info",{"origin":origin,"destination":"synthetic","device_label":"Companion Mac" if sys.platform=="darwin" else "Companion Windows","mode":"existing","link_until":until,"operation_until":until+325})
                 if kind=="ready" and self.phase=="info":self.phase="ready";return reply("ready",{})
                 if kind=="resume" and self.phase=="ready":
                     assert b=={"owner":owner_id,"project":project_id};self.phase="active";return reply("active",scope)
@@ -198,6 +198,23 @@ def main():
             assert local.evaluate("localPlayer.closed&&!localPlayer.ready&&localPlayer.urls.size===0")
         try:
             with sync_playwright() as pw:
+                if brave_path is not None:
+                    # Focal Brave-only compatibility, no rerun of historical
+                    # negotiation matrix or AV. Use the genuine current assets.
+                    assert sys.platform=="darwin" and Path(brave_path).is_file()
+                    browser=pw.chromium.launch(headless=True,executable_path=brave_path,
+                        ignore_default_args=["--disable-popup-blocking"])
+                    try:
+                        with session(browser) as (local,stage,ceremony):
+                            ask(local,stage,"preview");approve(local,stage);close_local(local,stage)
+                            assert stage.locator("#renderFrames:enabled").is_visible()
+                            assert ceremony.preview.last_authorized is not None
+                            assert calls.count("preview-close")==1 and not mutations and not records
+                            # No export execution: the already accredited guard
+                            # is enough to confirm the qualified close reached Stage.
+                            print("MAC_BRAVE_FLOW=PASS REAL_BRAVE CURRENT_INIT_READY USER_POPUP HMAC LOCAL_CONSENT QUALIFIED_CLOSE EXPORT_ENABLED NO_INTENT NO_AV",flush=True)
+                    finally:browser.close()
+                    return
                 browser=pw.chromium.launch(headless=True)
                 for ol,oo in [(True,True),(True,False),(False,True),(False,False)]:
                     calls.clear()
@@ -325,4 +342,7 @@ def main():
                 print("WORK009_FLOW_NEGATIVE=PASS SESSION_POST_CLOSE ACK_LOST CLOSE_TIMEOUT PEER_LOST CUTOFF WRONG_SCOPE HISTORIC_RACE NO_REPLAY NO_INTENT",flush=True)
                 browser.close()
         finally:owner.shutdown();owner.server_close();ot.join(5)
-if __name__=="__main__":main()
+if __name__=="__main__":
+    if len(sys.argv)==3 and sys.argv[1]=="--brave-focal":main(sys.argv[2])
+    elif len(sys.argv)==1:main()
+    else:raise SystemExit("unsupported test invocation")

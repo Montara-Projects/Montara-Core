@@ -1,0 +1,81 @@
+name: Mac graphical delta
+on:
+  push:
+    branches: [compi-005/mac-graphical]
+    paths:
+      - 'experiments/companion_h4_2/test_work009_flow_browser.py'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  brave-focal:
+    runs-on: macos-15
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12.10'
+      - name: Real Brave stable ARM64, official signed PKG extracted without installing
+        shell: bash
+        run: |
+          set -euo pipefail
+          pkg="$RUNNER_TEMP/brave-pinned.pkg"
+          expanded="$RUNNER_TEMP/brave-pinned-expanded"
+          curl --fail --silent --show-error --location --retry 0 --max-time 180 \
+            -o "$pkg" 'https://github.com/brave/brave-browser/releases/download/v1.100.62/Brave-Browser-arm64.pkg'
+          test "$(stat -f %z "$pkg")" = 243397787
+          echo "1ad402120569fc2a12ff9ace47f91510eb26e1119ae775e771511c561fb2b2f9  $pkg" | shasum -a 256 -c -
+          /usr/sbin/pkgutil --check-signature "$pkg"
+          /usr/sbin/spctl --assess --type install --verbose=4 "$pkg"
+          echo MAC_BRAVE_PKG_GATE=PASS
+          /usr/sbin/pkgutil --expand-full "$pkg" "$expanded"
+          echo MAC_BRAVE_PKG_EXPANDED=PASS
+          # Discover the actual bundle by signed identity, not PKG filename
+          # or a guessed install-location/marketing version. Emit bounded
+          # official package layout evidence before selecting anything.
+          app="$(python -I -B - "$expanded" "$RUNNER_TEMP/Brave Browser.app" <<'PY'
+          import sys,os,plistlib,xml.etree.ElementTree as ET
+          from pathlib import Path
+          root=Path(sys.argv[1]);out=Path(sys.argv[2])
+          for p in sorted(root.rglob("PackageInfo")):
+              if p.is_file():
+                  x=ET.parse(p).getroot()
+                  print("MAC_BRAVE_COMPONENT",p.relative_to(root),x.get("identifier"),x.get("install-location"),file=sys.stderr)
+          hits=[]
+          for p in root.rglob("Info.plist"):
+              if p.parent.name!="Contents" or not p.is_file():continue
+              try:
+                  with p.open("rb") as f:d=plistlib.load(f)
+              except (ValueError,OSError):continue
+              if d.get("CFBundleIdentifier")!="com.brave.Browser":continue
+              bundle=p.parent.parent
+              print("MAC_BRAVE_LAYOUT",bundle.relative_to(root),d.get("CFBundleShortVersionString"),d.get("CFBundleVersion"),d.get("CFBundleExecutable"),file=sys.stderr)
+              if bundle.is_symlink() or d.get("CFBundleExecutable")!="Brave Browser":continue
+              hits.append(bundle)
+          if len(hits)!=1:raise SystemExit("MAC_BRAVE_LAYOUT_STOP not exactly one Brave bundle")
+          bundle=hits[0]
+          if bundle.name!="Brave Browser.app":
+              assert not os.path.lexists(out)
+              bundle.rename(out)
+              bundle=out
+          print(bundle)
+          PY
+          )"
+          echo MAC_BRAVE_APP_ROOT=PASS
+          /usr/bin/codesign --verify --deep --strict --verbose=2 "$app"
+          /usr/sbin/spctl --assess --type execute --verbose=4 "$app"
+          test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$app/Contents/Info.plist")" = com.brave.Browser
+          # The exact upstream release is pinned by archive hash and signer;
+          # Brave's Info.plist may use Chromium's full internal version.
+          /usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$app/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print CFBundleVersion' "$app/Contents/Info.plist"
+          /usr/bin/codesign --verify --strict -R='anchor apple generic and certificate leaf[subject.OU] = "KL8N8XSYF4"' "$app"
+          /usr/bin/lipo -archs "$app/Contents/MacOS/Brave Browser" | grep -qw arm64
+          echo MAC_BRAVE_BINARY=PASS STABLE_1.100.62 ARM64 HASH_SIGNATURE_GATEKEEPER PKG_EXTRACTED_NOT_INSTALLED
+          python -m pip install . 'PyJWT[crypto]==2.15.1' playwright==1.56.0
+          python -B experiments/companion_h4_2/test_work009_flow_browser.py --brave-focal "$app/Contents/MacOS/Brave Browser"
+

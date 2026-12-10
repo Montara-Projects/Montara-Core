@@ -1,0 +1,33 @@
+name: H44 admission browser delta
+on:
+  push:
+    branches: [compi-005/mac-graphical]
+    paths:
+      - '.github/workflows/h44-admission-browser.yml'
+      - 'experiments/companion_h4_2/test_admission_browser.py'
+      - 'experiments/companion_h4_2/local-app.js'
+      - 'experiments/owner_h4_3/owner.js'
+      - 'experiments/companion_h4_2/composition.py'
+      - 'release/companion-h4.3/physical.py'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  browser:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12.10'
+      - name: Prepare only browser fixture dependencies
+        run: |
+          python -m pip install . 'PyJWT[crypto]==2.15.1' playwright==1.56.0
+          python -m playwright install --with-deps chromium
+      - name: Exact browser admission boundary, no AV
+        run: |
+          python -B experiments/companion_h4_2/test_admission_browser.py

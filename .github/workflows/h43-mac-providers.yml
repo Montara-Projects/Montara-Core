@@ -1,0 +1,20 @@
+name: Mac private Git delta
+on:
+  push:
+    branches: [compi-005/mac-graphical]
+    paths:
+      - 'release/companion-h4.3/mac-graphical/build-git.sh'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  git-delta:
+    runs-on: macos-15
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Exact private Git source build and command closure
+        shell: bash
+        run: /bin/bash release/companion-h4.3/mac-graphical/build-git.sh

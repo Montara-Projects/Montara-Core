@@ -217,6 +217,11 @@ class IntegratedCeremony:
             cutoff=getattr(self.base.p,"close_at",None)
             if type(cutoff) is int and reply["body"].get("link_until")==cutoff-330:
                 reply["body"]["operation_until"]=cutoff-5
+            context=getattr(self.base.p,"admission_context",None)
+            if context is not None:
+                check(self.environment=="h43-physical" and sys.platform=="darwin" and
+                      "operation_until" in reply["body"],"signed Mac admission context")
+                reply["body"]["admission_context"]=dict(context)
             return reply
         if getattr(self.base.p,"mode","initial")=="existing":
             if self.base.phase=="ready" and packet.get("type")=="resume":

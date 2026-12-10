@@ -22,7 +22,11 @@ def main():
               slot.sha(config)==a.config_sha256,"private approved configuration")
     accepted=accepted_bridge(slot.APP/"h41")
     p=NativePhysical(accepted,root=slot.ROOT,config=slot.read(config))
-    run(p,accepted,adapter,worker,slot.APP/"h41",slot.APP/"companion_h4_2")
+    if sys.platform=="darwin":
+        from mac_browser import open_local
+        run(p,accepted,adapter,worker,slot.APP/"h41",slot.APP/"companion_h4_2",browser_open=open_local)
+    else:
+        run(p,accepted,adapter,worker,slot.APP/"h41",slot.APP/"companion_h4_2")
 
 if __name__=="__main__":
     try:main()

@@ -107,6 +107,7 @@ def clean_environment(root):
         XDG_CONFIG_HOME=str(home/".config"),XDG_CACHE_HOME=str(home/".cache"),
         GIT_CONFIG_NOSYSTEM="1",GIT_CONFIG_GLOBAL=os.devnull,GIT_OPTIONAL_LOCKS="0",
         GIT_CONFIG_COUNT="1",GIT_CONFIG_KEY_0="core.autocrlf",GIT_CONFIG_VALUE_0="false",
+        GIT_EXEC_PATH=str(root/"git/bin"),
         GIT_TERMINAL_PROMPT="0",PIP_CONFIG_FILE=os.devnull,PIP_NO_INDEX="1",PIP_DISABLE_PIP_VERSION_CHECK="1",
         PYTHONDONTWRITEBYTECODE="1")
 def checked_inventory(folder,pkg):
@@ -116,6 +117,19 @@ def checked_inventory(folder,pkg):
     for rel in rows:
         verify_private(folder/rel)
     return rows
+def private_base(root):
+    # CPython venv may report the base via the normalized python/python3
+    # aliases rather than python3.12. All three are independently pinned
+    # regular files in the exact private runtime; never trust a name alone.
+    base=verify_private(root/RUNTIME)
+    actual=verify_private(Path(sys._base_executable))
+    allowed={root/"runtime/bin"/n for n in ("python","python3","python3.12")}
+    need(actual in allowed and sha(actual)==sha(base) and
+         Path(sys.base_prefix).resolve()==root/"runtime" and
+         Path(sys.base_exec_prefix).resolve()==root/"runtime" and os.access(base,os.X_OK),
+         "exact private base interpreter")
+    return base
+
 def admit(root,expected,pkg):
     guard_platform();apfs(root)
     need(root.name=="MontaraV2Lab" and hex64(expected),"private root/profile pin")
@@ -126,8 +140,7 @@ def admit(root,expected,pkg):
         folder=root/name
         need(folder.stat().st_dev==root.stat().st_dev and checked_inventory(folder,pkg)==profile["trees"][name],
              "private profile inventory changed")
-    base=root/RUNTIME
-    need(Path(sys._base_executable).resolve()==base and os.access(base,os.X_OK),"private base interpreter")
+    base=private_base(root)
     clean_environment(root)
     tools={}
     for name,rel in TOOLS.items():

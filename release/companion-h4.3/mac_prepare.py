@@ -63,7 +63,7 @@ def manifest_members(root,rows):
     # Exact shared payload allowlist from the Windows ordinary recipe. Only
     # Mac admission/lock metadata is added; no alternative client/renderer.
     members={rel:path.read_bytes() for rel,path in common.payload_paths().items()}
-    for name in ("mac_profile.py","mac_wheel_plan.py","wheel-plan.json","mac-wheel-delta.json"):
+    for name in ("mac_profile.py","mac_wheel_plan.py","mac_browser.py","wheel-plan.json","mac-wheel-delta.json"):
         members["app/h43/"+name]=(HERE/name).read_bytes()
     local=load("work009_local_page",RECIPE/"experiments/companion_h4_2/local_page.py")
     members["app/companion_h4_2/local-bundle.js"]=local.build_local_bundle(RECIPE/"experiments/companion_h4_2")
@@ -137,7 +137,8 @@ def first_build(a,ctx):
         durable(slot/"manifest.json",raw)
         # Final venv path from the outset; no relocating venv or global pip.
         base=root/mac.RUNTIME;py=slot/"venv/bin/python"
-        pkg.command([base,"-I","-B","-m","venv","--copies",slot/"venv"],cwd=root/"tmp")
+        from mac_venv import create
+        py=create(base,slot/"venv",lambda args:pkg.command(args,cwd=root/"tmp"))
         pkg.command([py,"-I","-B","-m","pip","--isolated","install","--no-index","--no-deps","--no-compile","--no-cache-dir",
             *[root/"wheels"/v["file"] for v in rows.values()]],cwd=root/"tmp")
         pkg.command([py,"-I","-B","-m","pip","check"],cwd=root/"tmp")
