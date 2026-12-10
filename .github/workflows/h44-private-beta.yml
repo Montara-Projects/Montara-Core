@@ -1,0 +1,34 @@
+name: H4.4 private beta authority focal
+on:
+  push:
+    branches: [archi-003/h44-private-beta]
+  pull_request:
+    branches: [main]
+    paths:
+      - 'src/montara_core/adapters/oidc.py'
+      - 'src/montara_core/adapters/sqlite_identity.py'
+      - 'experiments/remote_h39_pilot/core_start_h43.py'
+      - 'experiments/remote_h39_pilot/test_h44_private_beta.py'
+      - '.github/workflows/h44-private-beta.yml'
+permissions:
+  contents: read
+jobs:
+  protected-cohort:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12.12"
+      - name: Install exact candidate wheel
+        run: |
+          python -m pip wheel --no-deps --wheel-dir "$RUNNER_TEMP/wheels" .
+          python -m venv "$RUNNER_TEMP/core"
+          "$RUNNER_TEMP/core/bin/python" -m pip install --no-index --no-deps "$RUNNER_TEMP"/wheels/*.whl
+          "$RUNNER_TEMP/core/bin/python" -m pip install 'PyJWT[crypto]==2.15.1'
+          "$RUNNER_TEMP/core/bin/python" -m pip check
+      - name: Protected authority two real OIDC and mTLS clients, no AV
+        run: |
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/core/bin/python" -I -B "$GITHUB_WORKSPACE/experiments/remote_h39_pilot/test_h44_private_beta.py"

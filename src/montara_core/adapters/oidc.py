@@ -50,7 +50,10 @@ def _unique(pairs):
 
 
 class OIDCProvider:
-    def __init__(self, settings: OIDCSettings, client_secret: str, *, ssl_context=None):
+    def __init__(self, settings: OIDCSettings, client_secret: str, *, ssl_context=None, force_account_selection=True):
+        if type(force_account_selection) is not bool:
+            raise AuthError("invalid account selection policy")
+        self._force_account_selection = force_account_selection
         # Keep health-only wheel usable without optional extra.
         try:
             import jwt
@@ -68,12 +71,15 @@ class OIDCProvider:
                                     HTTPSHandler(context=ssl_context or ssl.create_default_context()))
 
     def authorization_url(self, state, nonce, challenge):
-        return self.settings.authorization_endpoint + "?" + urlencode({
+        parameters = {
             "client_id": self.settings.client_id, "response_type": "code",
             "scope": "openid", "redirect_uri": self.settings.redirect_uri,
             "state": state, "nonce": nonce, "code_challenge": challenge,
-            "code_challenge_method": "S256", "prompt": "select_account",
-        })
+            "code_challenge_method": "S256",
+        }
+        if self._force_account_selection:
+            parameters["prompt"] = "select_account"
+        return self.settings.authorization_endpoint + "?" + urlencode(parameters)
 
     def _json(self, url, data=None):
         try:
