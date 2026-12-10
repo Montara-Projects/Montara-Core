@@ -43,6 +43,11 @@ def config_shape(value,now,*,target):
     schema=value.get("schema")
     mode=value.get("mode","initial")
     expected=CONFIG_FIELDS|({"association_id","mode"} if schema==2 else set())|({"device_id"} if mode=="existing" else set())
+    if "admission" in value:
+        admission=value["admission"]
+        check(target=="darwin" and schema==2 and fields(admission,{"window_id","nonce"}) and
+              uuid4_value(admission["window_id"]) and sha_value(admission["nonce"]),"Mac signed admission context")
+        expected.add("admission")
     check((fields(value,expected) or fields(value,expected|{"pilot_endpoint"})) and
           type(schema) is int and schema in (1,2) and
           (schema==1 and mode=="initial" or schema==2 and uuid4_value(value["association_id"]) and mode in ("initial","existing")
@@ -160,6 +165,11 @@ class NativePhysical:
         self.environment=config["environment"];self.origin=config["origin"]
         self.host,self.port,self.close_at=config["host"],config["port"],config["close_at"]
         self.owner,self.project=config["owner"],config["project"]
+        self.admission_context=None
+        if "admission" in config:
+            self.admission_context={"window_id":config["admission"]["window_id"],"owner":self.owner,
+                "project":self.project,"association_id":config["association_id"],"mode":self.mode,
+                "device_id":config.get("device_id")}
         self.sources=checked_sources(config["sources"])
         # Stable state/lock, same local volume, no fallback on publication.
         private_file(self.state/"companion.lock")

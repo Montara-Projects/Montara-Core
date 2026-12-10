@@ -9,7 +9,10 @@ const CODE=/^[A-Za-z0-9_-]{43}$/;
 const ENV="h43-physical";
 const LABELS=new Set(["Companion Windows","Companion Mac","Companion laboratorio Linux"]);
 let deviceLabel=null,linkMode=null;
-const FLOW="ui-flow-v2";
+const FLOW="ui-flow-v2", ADMISSION="admission-context-v1";
+const admissionProfile=document.body.dataset.admission;
+const admissionEnabled=admissionProfile==="admission-v1";
+let admissionNegotiated=false,admissionPlan=null,admissionWait=null,admissionAttempted=false,admissionChallenge=null;
 let flowV2=false,flowCutoff=0,flowMono=0,flowSerial=0,flowRequest=null,queuedClose=null;
 const SCOPE=["owner","project","device","origin","environment"];
 const REF=["job_id","id","generation","task_id"];
@@ -41,7 +44,7 @@ const PROBE_BUDGET_MS=10000;
 let probeChallenge=null, probeUntil=0, inviteStep=null;
 const LOCAL_PHASES=new Set("idle info ready armed preparing csr confirming active registering media running result delivered stop opening handshake probing consent".split(" "));
 const LOCAL_CODES=new Set("HANDOFF_TIMEOUT WINDOW_CLOSED PROBE_WINDOW PROBE_EXPIRED PROBE_STATE PROBE_LOCK PROFILE_EXISTS INVITE_WINDOW INVITE_INVALID SCOPE_MISMATCH BEGIN_LOCK PROFILE_CREATE PROFILE_PREPARE RPC_PROTOCOL RPC_NETWORK RPC_HTTP RPC_MAC RPC_RESPONSE LOCAL_STATE OWNER_STOP POPUP_UNAVAILABLE UNEXPECTED PREVIEW_REQUEST PREVIEW_CONSENT PREVIEW_STOP PREVIEW_CLOSE PREVIEW_EXPIRED PREVIEW_MEDIA PREVIEW_RECHECK PREVIEW_OPEN_TIMEOUT EXPORT_PREPARE_TIMEOUT EXPORT_REQUEST EXPORT_CONSENT EXPORT_READY FLOW_PROTOCOL".split(" "));
-const OWNER_CODES=new Set("SESSION_PRE_PROBE PROBE_SEND PROBE_TIMEOUT PROBE_INVALID PROBE_EXPIRED SESSION_PRE_INVITE INVITE_HTTP_CONTEXT SESSION_POST_INVITE INVITE_RESPONSE INVITE_SEND CSR_TIMEOUT PEER_CLOSED LOCAL_STOP LOCAL_STOP_UNKNOWN MASTER_NOT_CURRENT UNEXPECTED RESUME_SESSION RESUME_HELLO RESUME_SESSION_POST PREVIEW_REQUEST PREVIEW_OPEN_TIMEOUT PREVIEW_READY_SESSION PREVIEW_STOP_SESSION_PRE PREVIEW_STOP_SEND PREVIEW_CLOSE_TIMEOUT PREVIEW_CLOSE_ACK PREVIEW_STOP_SESSION_POST PREVIEW_CLOSE_UNCERTAIN PREVIEW_AUTHORITY_CHANGED EXPORT_REQUEST EXPORT_PREPARE_TIMEOUT EXPORT_READY FLOW_PROTOCOL FLOW_WINDOW_CLOSED".split(" "));
+const OWNER_CODES=new Set("SESSION_PRE_PROBE PROBE_SEND PROBE_TIMEOUT PROBE_INVALID PROBE_EXPIRED SESSION_PRE_INVITE INVITE_HTTP_CONTEXT SESSION_POST_INVITE INVITE_RESPONSE INVITE_SEND CSR_TIMEOUT PEER_CLOSED LOCAL_STOP LOCAL_STOP_UNKNOWN MASTER_NOT_CURRENT UNEXPECTED RESUME_SESSION RESUME_HELLO RESUME_SESSION_POST PREVIEW_REQUEST PREVIEW_OPEN_TIMEOUT PREVIEW_READY_SESSION PREVIEW_STOP_SESSION_PRE PREVIEW_STOP_SEND PREVIEW_CLOSE_TIMEOUT PREVIEW_CLOSE_ACK PREVIEW_STOP_SESSION_POST PREVIEW_CLOSE_UNCERTAIN PREVIEW_AUTHORITY_CHANGED EXPORT_REQUEST EXPORT_PREPARE_TIMEOUT EXPORT_READY FLOW_PROTOCOL FLOW_WINDOW_CLOSED ADMISSION_CONTEXT ADMISSION_PENDING".split(" "));
 function probeFresh(){return probeChallenge!==null&&performance.now()<probeUntil;}
 function requireFresh(){if(!probeFresh()){inviteStep="PROBE_EXPIRED";need(false);}}
 function localStop(b){
@@ -122,6 +125,7 @@ function waitFor(next,ms,code=null){
 function halt(notify=true,code=null){
     if(fault)return;
     if(localRecordWait){const p=localRecordWait;localRecordWait=null;clearTimeout(p.timer);p.reject(new Error("LOCAL_RECORD_STOP"));}
+    if(admissionWait){const p=admissionWait;admissionWait=null;clearTimeout(p.timer);p.reject(new Error("ADMISSION_CONTEXT"));}
     const diagnostic=code||(["ready","probing","inviting","csr","approving","hello"].includes(phase)?inviteStep:null)||"UNEXPECTED";
     const safe=OWNER_CODES.has(diagnostic)||[...LOCAL_PHASES].some(p=>[...LOCAL_CODES].some(c=>diagnostic==="LOCAL_"+p.toUpperCase()+"_"+c));
     fault=true;clearTimer();phase="stop";probeChallenge=null;probeUntil=0;inviteStep=null;
@@ -173,6 +177,41 @@ async function api(path,body){
     await checkSession();
     return value;
 }
+async function prepareAdmission(){
+    if(!admissionEnabled)return;
+    inviteStep="ADMISSION_CONTEXT";
+    const p=await api("/api/companion/admission-context",{project_id:project.id});
+    need(fields(p,["schema","window_id","project_id","association_id","mode","device_id"])&&p.schema===1&&
+        uuid(p.window_id)&&p.project_id===project.id&&uuid(p.association_id)&&p.mode===linkMode&&
+        (p.mode==="initial"?p.device_id===null:uuid(p.device_id)));
+    if(admissionNegotiated){
+        const local=await new Promise((resolve,reject)=>{
+            need(!admissionWait);
+            const timer=setTimeout(()=>{admissionWait=null;reject(new Error("ADMISSION_CONTEXT"));},10000);
+            admissionWait={resolve,reject,timer};
+            try{send("admission-context-request",{});}catch(e){clearTimeout(timer);admissionWait=null;reject(e);}
+        });
+        need(fields(local,["window_id","owner","project","association_id","mode","device_id"])&&
+            local.owner===session.account_id&&local.project===project.id&&
+            ["window_id","association_id","mode","device_id"].every(k=>local[k]===p[k]));
+    }else{
+        // Only the already installed Windows existing path has no local
+        // descriptor negotiation. Label is UX, never Core authority.
+        need(linkMode==="existing"&&deviceLabel==="Companion Windows");
+    }
+    await checkSession();guard();admissionPlan=Object.freeze({...p});inviteStep=null;
+}
+async function admitDevice(device){
+    if(!admissionEnabled)return;
+    inviteStep="ADMISSION_PENDING";
+    need(admissionPlan&&!admissionAttempted&&hex(admissionChallenge)&&uuid(device)&&
+         admissionPlan.project_id===project.id&&admissionPlan.mode===linkMode&&
+         (linkMode==="initial"||admissionPlan.device_id===device));
+    admissionAttempted=true;
+    const r=await api("/api/companion/admission",{...admissionPlan,device_id:device,challenge:admissionChallenge,consent:true});
+    need(same(r,{schema:1,status:"pending"},["schema","status"]));guard();
+    if(flowV2)need(flowRemaining()>0);
+}
 async function operation(fn,code=null){
     if(busy||fault)return;
     busy=true;render();
@@ -216,16 +255,22 @@ $("choose-project").addEventListener("click",()=>operation(async()=>{
     need(matches.length===1&&canonical(matches[0])===canonical(chosen));
     project=matches[0];
     frameParent=await latestFrame();
+    await prepareAdmission();
     phase="ready";
     text("project","Proyecto: "+project.name);
     text("link",linkMode==="existing"?"Reabrir vínculo existente":"Vincular Companion");
     text("status","Proyecto elegido. Autoriza el vínculo; el histórico se conserva.");
 }));
-$("link").addEventListener("click",()=>operation(async()=>{
+$("link").addEventListener("click",event=>operation(async()=>{
     need(phase==="ready"&&session&&project);
+    if(admissionEnabled){
+        need(event.isTrusted&&document.visibilityState==="visible"&&document.hasFocus()&&admissionPlan&&!admissionChallenge);
+        admissionChallenge=Array.from(crypto.getRandomValues(new Uint8Array(32)),x=>x.toString(16).padStart(2,"0")).join("");
+    }
     inviteStep=linkMode==="existing"?"RESUME_SESSION":"SESSION_PRE_PROBE";
     await checkSession();
     if(linkMode==="existing"){
+        if(admissionEnabled)await admitDevice(admissionPlan.device_id);
         inviteStep="RESUME_HELLO";
         waitFor("hello",20000,"RESUME_HELLO");send("resume",{owner:session.account_id,project:project.id});
         text("status","Verificando vínculo existente sin invitar ni renovar.");return;
@@ -282,6 +327,10 @@ async function approve(p){
         bundle.certificate.startsWith("-----BEGIN CERTIFICATE-----\n")&&hex(bundle.certificate_sha256)&&
         Number.isSafeInteger(bundle.expires_at)&&bundle.expires_at>unix()&&bundle.expires_at<=unix()+86460&&
         sameScope(bundle.scope)&&invitation.expires_at>unix());
+    if(admissionEnabled){
+        await admitDevice(bundle.scope.device);
+        need(invitation&&invitation.expires_at>unix());
+    }
     approved=true;
     waitFor("hello",Math.max(1,(invitation.expires_at-unix())*1000));
     send("certificate",bundle);invitation=null;
@@ -784,15 +833,21 @@ window.addEventListener("message",event=>{
         const b=m.body;
         if(!b||!LABELS.has(b.device_label)||!["initial","existing"].includes(b.mode))return;
         const legacy=fields(b,["device_label","mode"]);
-        const extended=fields(b,["device_label","mode","capabilities","cutoff"])&&
-          Array.isArray(b.capabilities)&&b.capabilities.length===1&&b.capabilities[0]===FLOW&&
+        const flowShape=fields(b,["device_label","mode","capabilities","cutoff"])&&
+          Array.isArray(b.capabilities)&&b.capabilities[0]===FLOW&&
           Number.isSafeInteger(b.cutoff)&&b.cutoff>unix()&&b.cutoff<=unix()+3600;
-        if(!legacy&&!extended){halt(false,"FLOW_PROTOCOL");return;}
+        const extended=flowShape&&b.capabilities.length===1;
+        const beta=flowShape&&b.capabilities.length===2&&b.capabilities[1]===ADMISSION;
+        if((admissionProfile!==undefined&&!admissionEnabled)||(!legacy&&!extended&&!beta)||
+           (beta&&(!admissionEnabled||b.device_label!=="Companion Mac"))||
+           (admissionEnabled&&!beta&&(b.device_label!=="Companion Windows"||b.mode!=="existing"))){
+            halt(false,"ADMISSION_CONTEXT");return;
+        }
         peer=event.source;peerOrigin=event.origin;channel=m.channel;deviceLabel=b.device_label;linkMode=b.mode;
-        flowV2=extended;
+        admissionNegotiated=beta;flowV2=extended||beta;
         if(flowV2){flowCutoff=b.cutoff;flowMono=performance.now()+flowCutoff*1000-Date.now();}
         phase="linked";text("device","Dispositivo: "+deviceLabel+" · sesión "+channel.slice(0,8));
-        try{send("ready",flowV2?{capability:FLOW}:{});}catch{halt(false);return;}
+        try{send("ready",admissionNegotiated?{capability:FLOW,admission:ADMISSION}:flowV2?{capability:FLOW}:{});}catch{halt(false);return;}
         void operation(preflight);return;
     }
     if(m.channel!==channel||fault||revoking||phase==="revoked")return;
@@ -802,13 +857,19 @@ window.addEventListener("message",event=>{
         const legacy=same(m.body,{device_label:deviceLabel,mode:linkMode},["device_label","mode"]);
         const extended=flowV2&&fields(m.body,["device_label","mode","capabilities","cutoff"])&&
           m.body.device_label===deviceLabel&&m.body.mode===linkMode&&m.body.cutoff===flowCutoff&&
-          Array.isArray(m.body.capabilities)&&m.body.capabilities.length===1&&m.body.capabilities[0]===FLOW;
-        if(!legacy&&!extended){halt(true,"FLOW_PROTOCOL");return;}
+          Array.isArray(m.body.capabilities)&&m.body.capabilities[0]===FLOW&&
+          (admissionNegotiated?m.body.capabilities.length===2&&m.body.capabilities[1]===ADMISSION:m.body.capabilities.length===1);
+        if((admissionNegotiated&&!extended)||(!admissionNegotiated&&!legacy&&!extended)){halt(true,"FLOW_PROTOCOL");return;}
         if(["linked","choose","ready"].includes(phase))
-          try{send("ready",flowV2?{capability:FLOW}:{});}catch{halt(false);}
+          try{send("ready",admissionNegotiated?{capability:FLOW,admission:ADMISSION}:flowV2?{capability:FLOW}:{});}catch{halt(false);}
         return;
     }
     if(m.type==="stop"){const code=localStop(m.body);if(!revoking&&phase!=="revoked")halt(false,code||"LOCAL_STOP_UNKNOWN");return;}
+    if(m.type==="admission-context"){
+        const p=admissionWait;
+        if(!admissionNegotiated||!p){halt(true,"ADMISSION_CONTEXT");return;}
+        admissionWait=null;clearTimeout(p.timer);p.resolve(m.body);return;
+    }
     if(m.type==="preview-state"){
         // Metadata only; a delayed or unrelated state never changes the
         // saved revision, unlocks editing, creates a job or authorizes bytes.
