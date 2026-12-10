@@ -107,6 +107,7 @@ def clean_environment(root):
         XDG_CONFIG_HOME=str(home/".config"),XDG_CACHE_HOME=str(home/".cache"),
         GIT_CONFIG_NOSYSTEM="1",GIT_CONFIG_GLOBAL=os.devnull,GIT_OPTIONAL_LOCKS="0",
         GIT_CONFIG_COUNT="1",GIT_CONFIG_KEY_0="core.autocrlf",GIT_CONFIG_VALUE_0="false",
+        GIT_EXEC_PATH=str(root/"git/bin"),
         GIT_TERMINAL_PROMPT="0",PIP_CONFIG_FILE=os.devnull,PIP_NO_INDEX="1",PIP_DISABLE_PIP_VERSION_CHECK="1",
         PYTHONDONTWRITEBYTECODE="1")
 def checked_inventory(folder,pkg):
