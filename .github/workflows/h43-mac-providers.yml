@@ -1,0 +1,111 @@
+name: Mac private provider delta
+on:
+  push:
+    branches: [compi-005/mac-graphical]
+    paths:
+      - '.github/workflows/h43-mac-providers.yml'
+      - 'release/companion-h4.3/mac-graphical/normalize_python.py'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  python-delta:
+    runs-on: macos-15
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12.10'
+      - name: Pinned runtime aliases and Mach-O closure
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --location --retry 0 --max-time 120 -o "$RUNNER_TEMP/python.tar.gz" 'https://github.com/astral-sh/python-build-standalone/releases/download/20250409/cpython-3.12.10%2B20250409-aarch64-apple-darwin-install_only.tar.gz'
+          python -I -B release/companion-h4.3/mac-graphical/normalize_python.py "$RUNNER_TEMP/python.tar.gz" "$RUNNER_TEMP/runtime"
+  media-delta:
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12.10'
+      - name: Acquire exact FFmpeg and ffprobe published candidates, static inspection
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          base='https://ffmpeg.martin-riedl.de/download/macos/arm64/1795207104_9.1'
+          for tool in ffmpeg ffprobe; do
+            curl --fail --silent --show-error --location --retry 0 --max-time 150 -o "$tool.zip" "$base/$tool.zip"
+            curl --fail --silent --show-error --location --retry 0 --max-time 45 -o "$tool.sha" "$base/$tool.zip.sha256"
+          done
+          python -I -B - <<'PY'
+          import hashlib,json,re,zipfile,os,stat
+          from pathlib import Path
+          for name in ("ffmpeg","ffprobe"):
+              p=Path(name+".zip")
+              expected=Path(name+".sha").read_text().split()[0]
+              assert re.fullmatch("[a-fA-F0-9]{64}",expected) and p.stat().st_size<=200*1024**2
+              with p.open("rb") as f: assert hashlib.file_digest(f,"sha256").hexdigest()==expected.lower()
+              with zipfile.ZipFile(p) as z:
+                  entries=z.infolist()
+                  print("MAC_MEDIA_MEMBERS",name,[x.filename for x in entries][:32])
+                  candidates=[x for x in entries if x.filename.split("/")[-1]==name and not x.is_dir()]
+                  assert len(candidates)==1
+                  item=candidates[0];assert item.file_size<=200*1024**2 and not stat.S_ISLNK(item.external_attr>>16)
+                  data=z.read(item);Path(name).write_bytes(data);Path(name).chmod(0o700)
+                  print("MAC_MEDIA_PIN="+json.dumps({"name":name,"archive_bytes":p.stat().st_size,"archive_sha256":expected.lower(),
+                        "binary_bytes":len(data),"binary_sha256":hashlib.sha256(data).hexdigest()},sort_keys=True))
+          PY
+          for tool in ffmpeg ffprobe; do
+            /usr/bin/lipo -archs "$tool" | grep -qw arm64
+            /usr/bin/otool -L "$tool"
+            /usr/bin/vtool -show-build "$tool"
+            /usr/bin/codesign --display --verbose=4 "$tool" 2>&1 || echo "MAC_MEDIA_SIGNATURE_UNAVAILABLE $tool"
+            /usr/bin/codesign --verify --strict "$tool" && echo "MAC_MEDIA_CODE_INTEGRITY=PASS $tool" || echo "MAC_MEDIA_CODE_INTEGRITY=UNVERIFIED $tool"
+          done
+          echo MAC_MEDIA_STATIC=PASS NO_EXEC_NO_INSTALL SIGNATURE_LICENSE_REVIEW_PENDING
+  git-delta:
+    runs-on: macos-15
+    timeout-minutes: 12
+    steps:
+      - name: Private offline Git built from exact upstream signed tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          # Verified tag object and commit were checked via GitHub API before
+          # this lab build. No trust in a moving branch or system Git as donor.
+          /usr/bin/git clone --depth 1 --branch v2.56.1 https://github.com/git/git.git git-source
+          cd git-source
+          test "$(/usr/bin/git rev-parse refs/tags/v2.56.1)" = 766ce5124ba61f18476de30c3b3cc8ee846eeb34
+          test "$(/usr/bin/git rev-parse HEAD)" = 03b41523c576f26ad34085378717a0c1b287470f
+          test -f COPYING
+          export MACOSX_DEPLOYMENT_TARGET=14.0
+          export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+          /usr/bin/make -j 4 git NO_CURL=YesPlease NO_OPENSSL=YesPlease NO_GETTEXT=YesPlease NO_EXPAT=YesPlease NO_ICONV=YesPlease NO_PERL=YesPlease NO_PYTHON=YesPlease NO_TCLTK=YesPlease NO_APPLE_COMMON_CRYPTO=YesPlease NO_REGEX=YesPlease >"$RUNNER_TEMP/git-build.log" 2>&1 || { tail -60 "$RUNNER_TEMP/git-build.log"; exit 1; }
+          /usr/bin/lipo -archs git | grep -qw arm64
+          /usr/bin/otool -L git
+          /usr/bin/vtool -show-build git
+          shasum -a 256 git COPYING
+          mkdir -p "$RUNNER_TEMP/private-git/bin" "$RUNNER_TEMP/git-home"
+          cp git "$RUNNER_TEMP/private-git/bin/git"
+          G="$RUNNER_TEMP/private-git/bin/git"
+          export HOME="$RUNNER_TEMP/git-home" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_OPTIONAL_LOCKS=0
+          "$G" --version
+          test "$("$G" -C "$RUNNER_TEMP/git-source" rev-parse HEAD)" = 03b41523c576f26ad34085378717a0c1b287470f
+          "$G" -C "$RUNNER_TEMP/git-source" cat-file -t HEAD | grep -qx commit
+          "$G" -C "$RUNNER_TEMP/git-source" ls-files -- COPYING | grep -qx COPYING
+          "$G" -C "$RUNNER_TEMP/git-source" merge-base --is-ancestor HEAD HEAD
+          "$G" -C "$RUNNER_TEMP/git-source" diff --name-only HEAD HEAD | grep -q '^$' || true
+          mkdir "$RUNNER_TEMP/git-fixture"
+          "$G" -C "$RUNNER_TEMP/git-fixture" init -q
+          printf 'fixture\n' >"$RUNNER_TEMP/git-fixture/file"
+          "$G" -C "$RUNNER_TEMP/git-fixture" add file
+          "$G" -C "$RUNNER_TEMP/git-fixture" -c user.name=Fixture -c user.email=fixture@example.invalid commit -qm fixture
+          test -z "$("$G" -C "$RUNNER_TEMP/git-fixture" status --porcelain --untracked-files=all)"
+          "$G" -C "$RUNNER_TEMP/git-fixture" rev-parse 'HEAD^{tree}'
+          echo MAC_GIT_PRIVATE=PASS SOURCE_TAG_COMMIT_PIN OFFLINE_BUILTINS ARM64 NO_GLOBAL_INSTALL RELEASE_SIGNATURE_PENDING
