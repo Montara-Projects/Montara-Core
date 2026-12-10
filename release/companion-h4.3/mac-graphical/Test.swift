@@ -49,6 +49,7 @@ import Darwin
         let staged = root.appendingPathComponent("staged")
         try createPrivateDirectory(staged)
         try stageDirectories(r.directories, under: staged)
+        print("MAC_GUI_SEED_STAGE=PASS")
         guard try seedInventory(staged, privateMode: true) == SeedInventory(files: [], directories: Set(r.directories)) else { fatalError("empty directories lost") }
         denied { try stageDirectories(r.directories, under: staged) }
         print("MAC_GUI_SEED_DIRECTORIES=PASS EMPTY_DIRECTORIES EXACT_CUSTODY NO_OVERWRITE")

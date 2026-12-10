@@ -204,26 +204,28 @@ struct SeedInventory: Equatable {
     let directories: Set<String>
 }
 func seedInventory(_ folder: URL, privateMode: Bool) throws -> SeedInventory {
-    let base = folder.path + "/"
-    var failed = false
-    guard let e = FileManager.default.enumerator(at: folder, includingPropertiesForKeys: nil, options: [], errorHandler: { _, _ in
-        failed = true; return false
-    }) else { throw Refusal.custody }
+    // Foundation directory enumerators may return a differently spelled
+    // absolute path (/var vs /private/var). Walk relative names under the
+    // already validated directory instead of accepting an absolute alias.
+    try checkDir(folder, privateMode: privateMode)
+    var stack: [(URL, String)] = [(folder, "")]
     var files = Set<String>(), dirs = Set<String>()
-    for case let url as URL in e {
-        let st = try info(url)
-        guard url.path.hasPrefix(base) else { throw Refusal.custody }
-        let rel = String(url.path.dropFirst(base.count))
-        guard safeRelative(rel) else { throw Refusal.integrity }
-        if st.st_mode & S_IFMT == S_IFDIR {
-            try checkDir(url, privateMode: privateMode)
-            guard dirs.insert(rel).inserted, dirs.count <= 100000 else { throw Refusal.integrity }
-        } else {
-            guard st.st_mode & S_IFMT == S_IFREG, st.st_nlink == 1,
-                  files.insert(rel).inserted, files.count <= 100000 else { throw Refusal.custody }
+    while let (parent, prefix) = stack.popLast() {
+        for name in try FileManager.default.contentsOfDirectory(atPath: parent.path) {
+            let rel = prefix.isEmpty ? name : prefix + "/" + name
+            guard safeRelative(rel), !name.contains("/") else { throw Refusal.integrity }
+            let url = parent.appendingPathComponent(name)
+            let st = try info(url)
+            if st.st_mode & S_IFMT == S_IFDIR {
+                try checkDir(url, privateMode: privateMode)
+                guard dirs.insert(rel).inserted, dirs.count <= 100000 else { throw Refusal.integrity }
+                stack.append((url, rel))
+            } else {
+                guard st.st_mode & S_IFMT == S_IFREG, st.st_nlink == 1,
+                      files.insert(rel).inserted, files.count <= 100000 else { throw Refusal.custody }
+            }
         }
     }
-    guard !failed else { throw Refusal.custody }
     return SeedInventory(files: files, directories: dirs)
 }
 func stageDirectories(_ directories: [String], under root: URL) throws {
