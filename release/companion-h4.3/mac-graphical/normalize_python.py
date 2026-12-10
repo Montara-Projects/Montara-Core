@@ -117,8 +117,14 @@ if __name__=="__main__":
     code='import sys,platform,ssl,sqlite3,ctypes,zlib,hashlib,venv; from pathlib import Path; assert sys.version_info[:3]==(3,12,10) and platform.machine()=="arm64"; assert Path(sys._base_executable).resolve()==Path(sys.argv[1]); print("MAC_PYTHON_IMPORTS=PASS",ssl.OPENSSL_VERSION,sqlite3.sqlite_version)'
     print(run([binary,"-I","-B","-c",code,binary]).strip(),flush=True)
     target=root.parent/"slot-fixture"/"venv";target.parent.mkdir(mode=0o700)
-    run([binary,"-I","-B","-m","venv","--copies",target])
-    py=target/"bin/python"
+    sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+    from mac_venv import create
+    py=create(binary,target,run)
+    need(sha(target/"lib/libpython3.12.dylib")==sha(root/"lib/libpython3.12.dylib"),"exact copied dependency")
+    subprocess.check_call(["/usr/bin/codesign","--verify","--strict",target/"lib/libpython3.12.dylib"])
+    # Actual dyld mapping in the copied interpreter, no DYLD_* overrides.
+    mapped='import ctypes,sys; from pathlib import Path; d=ctypes.CDLL(None); d._dyld_image_count.restype=ctypes.c_uint32; d._dyld_get_image_name.argtypes=[ctypes.c_uint32]; d._dyld_get_image_name.restype=ctypes.c_char_p; p=[Path(d._dyld_get_image_name(i).decode()).resolve() for i in range(d._dyld_image_count()) if b"libpython3.12.dylib" in d._dyld_get_image_name(i)]; assert p==[Path(sys.argv[1])],p; print("MAC_PYTHON_VENV_DYLD=PASS")'
+    print(run([py,"-I","-B","-c",mapped,target/"lib/libpython3.12.dylib"]).strip(),flush=True)
     print(run([py,"-I","-B","-c",code,binary]).strip(),flush=True)
     print(run([py,"-I","-B","-m","pip","--version"]).strip(),flush=True)
     need(not any(p.is_symlink() for p in target.rglob("*")),"venv link escaped private layout")

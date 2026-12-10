@@ -5,6 +5,7 @@ on:
     paths:
       - '.github/workflows/h43-mac-providers.yml'
       - 'release/companion-h4.3/mac-graphical/normalize_python.py'
+      - 'release/companion-h4.3/mac_venv.py'
   workflow_dispatch:
 permissions:
   contents: read
@@ -43,7 +44,7 @@ jobs:
           test -f COPYING
           export MACOSX_DEPLOYMENT_TARGET=14.0
           export PATH=/usr/bin:/bin:/usr/sbin:/sbin
-          /usr/bin/make -j 4 git NO_CURL=YesPlease NO_OPENSSL=YesPlease NO_GETTEXT=YesPlease NO_EXPAT=YesPlease ICONVDIR=/usr NO_PERL=YesPlease NO_PYTHON=YesPlease NO_TCLTK=YesPlease NO_APPLE_COMMON_CRYPTO=YesPlease NO_REGEX=YesPlease >"$RUNNER_TEMP/git-build.log" 2>&1 || { tail -60 "$RUNNER_TEMP/git-build.log"; exit 1; }
+          /usr/bin/make -j 4 git NO_CURL=YesPlease NO_OPENSSL=YesPlease NO_GETTEXT=YesPlease NO_EXPAT=YesPlease ICONVDIR=/usr NO_PERL=YesPlease NO_PYTHON=YesPlease NO_TCLTK=YesPlease NO_RUST=YesPlease NO_APPLE_COMMON_CRYPTO=YesPlease NO_REGEX=YesPlease >"$RUNNER_TEMP/git-build.log" 2>&1 || { tail -60 "$RUNNER_TEMP/git-build.log"; exit 1; }
           /usr/bin/lipo -archs git | grep -qw arm64
           /usr/bin/otool -L git
           /usr/bin/vtool -show-build git
