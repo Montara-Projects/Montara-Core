@@ -73,16 +73,33 @@ def images(root):
         if header not in macho:continue
         arch=subprocess.check_output(["/usr/bin/lipo","-archs",p],text=True).split()
         need("arm64" in arch,"non ARM64 Mach-O")
-        deps=subprocess.check_output(["/usr/bin/otool","-L",p],text=True).splitlines()[1:]
+        # Parse actual load commands: LC_ID_DYLIB is a library's install
+        # name, not a dependency (otool -L prints both).
+        commands=subprocess.check_output(["/usr/bin/otool","-l",p],text=True).splitlines()
+        deps=[];kind=None;minimum=[]
+        for line in commands:
+            line=line.strip()
+            if line.startswith("cmd "):kind=line.split()[1]
+            elif line.startswith("name ") and kind in ("LC_LOAD_DYLIB","LC_LOAD_WEAK_DYLIB","LC_REEXPORT_DYLIB","LC_LOAD_UPWARD_DYLIB","LC_LAZY_LOAD_DYLIB"):
+                deps.append(line[5:].split(" (offset",1)[0])
+            elif line.startswith("minos ") and kind=="LC_BUILD_VERSION":
+                minimum.append(tuple(map(int,line.split()[1].split("."))))
+            elif line.startswith("version ") and kind=="LC_VERSION_MIN_MACOSX":
+                minimum.append(tuple(map(int,line.split()[1].split("."))))
+            elif line.startswith("name ") and kind=="LC_ID_DYLIB":
+                print("MAC_PYTHON_INSTALL_ID",p.relative_to(root),line[5:].split(" (offset",1)[0])
+        need(minimum and all(v<=(14,0,0) for v in minimum),"deployment target")
         unexpected=[]
-        for line in deps:
-            dep=line.strip().split(" (compatibility",1)[0]
+        for dep in deps:
             if dep.startswith(("/usr/lib/","/System/Library/")):continue
             if dep.startswith("@loader_path/"):
                 real=(p.parent/dep.removeprefix("@loader_path/")).resolve()
                 if real.is_relative_to(root) and real.is_file():continue
-            # Keep @rpath unresolved in report, don't assert closure blindly.
+            if dep.startswith("@executable_path/") and p.parent==root/"bin":
+                real=(p.parent/dep.removeprefix("@executable_path/")).resolve()
+                if real.is_relative_to(root) and real.is_file():continue
             unexpected.append(dep)
+        subprocess.check_call(["/usr/bin/codesign","--verify","--strict",p])
         rows.append((p.relative_to(root).as_posix(),unexpected))
     pending=[(p,d) for p,d in rows if d]
     print("MAC_PYTHON_MACHO="+json.dumps({"count":len(rows),"unresolved":pending},sort_keys=True),flush=True)
@@ -91,4 +108,18 @@ if __name__=="__main__":
     root=Path(sys.argv[2]);binary=normalize(Path(sys.argv[1]),root)
     pending=images(root)
     print("MAC_PYTHON_NORMALIZED=PASS REGULAR_ALIASES9 NO_LINKS; MACHO_UNRESOLVED="+str(len(pending)),flush=True)
-    # This gate does not run an unreviewed archive interpreter.
+    need(not pending,"unresolved Mach-O load command")
+    # Execute only the exact pinned, statically reviewed archive in the
+    # disposable runner. Ad-hoc integrity is not Developer ID distribution.
+    home=root.parent/"private-python-home";home.mkdir(mode=0o700)
+    env={"PATH":"/usr/bin:/bin:/usr/sbin:/sbin","HOME":str(home),"LANG":"C","PIP_NO_INDEX":"1","PIP_CONFIG_FILE":"/dev/null"}
+    def run(args):return subprocess.check_output(list(map(str,args)),env=env,cwd=home,text=True,timeout=120)
+    code='import sys,platform,ssl,sqlite3,ctypes,zlib,hashlib,venv; from pathlib import Path; assert sys.version_info[:3]==(3,12,10) and platform.machine()=="arm64"; assert Path(sys._base_executable).resolve()==Path(sys.argv[1]); print("MAC_PYTHON_IMPORTS=PASS",ssl.OPENSSL_VERSION,sqlite3.sqlite_version)'
+    print(run([binary,"-I","-B","-c",code,binary]).strip(),flush=True)
+    target=root.parent/"slot-fixture"/"venv";target.parent.mkdir(mode=0o700)
+    run([binary,"-I","-B","-m","venv","--copies",target])
+    py=target/"bin/python"
+    print(run([py,"-I","-B","-c",code,binary]).strip(),flush=True)
+    print(run([py,"-I","-B","-m","pip","--version"]).strip(),flush=True)
+    need(not any(p.is_symlink() for p in target.rglob("*")),"venv link escaped private layout")
+    print("MAC_PYTHON_PRIVATE=PASS IMPORTS VENV_COPIES PIP NO_GLOBAL_INSTALL NO_AV RELEASE_SIGNING_PENDING",flush=True)
