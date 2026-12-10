@@ -101,6 +101,10 @@ def main():
          not command([git,"-C",RECIPE,"status","--porcelain","--untracked-files=all"]),"exact clean graphical recipe")
     seed_inventory=inventory(a.seed,rev)
     rows=seed_inventory["files"]
+    # The approved local synthetic fixture manifest is sealed with the seed,
+    # never provided by the remote session signer or synthesized by this tool.
+    need("notices/fixture-manifest.json" in rows and not rows["notices/fixture-manifest.json"]["executable"],
+         "approved synthetic fixture manifest required")
     canon=lambda x:json.dumps(x,sort_keys=True,separators=(",",":"),ensure_ascii=True).encode("ascii")
     need(hashlib.sha256(canon(seed_inventory)).hexdigest()==d["seed_inventory_sha256"] and
          rows["mac-profile.json"]["sha256"]==d["profile_sha256"] and

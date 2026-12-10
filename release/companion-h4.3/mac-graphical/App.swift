@@ -258,19 +258,29 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 let data = try readPrivate(trust.appendingPathComponent("session-approval.json"), limit: 16384)
                 let sig = try readPrivate(trust.appendingPathComponent("session-approval.sig"), limit: 64)
                 let ticket = try Ticket.authenticated(data, signature: sig, release: r, candidate: candidate, challenge: challenge, now: Int(Date().timeIntervalSince1970))
-                let config = trust.appendingPathComponent(ticket.configName)
-                try ticket.checkConfig(readPrivate(config, limit: 65536))
+                let fixture = try FixtureManifest.admitted(root:self.root,release:r)
+                let chosen: URL?
+                if ticket.authority.mode == "initial" {
+                    chosen = DispatchQueue.main.sync {
+                        let panel=NSOpenPanel()
+                        panel.title="Selecciona la carpeta de medios de ensayo de Montara"
+                        panel.message="Se prepararán únicamente las cuatro fuentes sintéticas autorizadas, en tu Mac."
+                        panel.canChooseDirectories=true;panel.canChooseFiles=false;panel.allowsMultipleSelection=false
+                        return panel.runModal() == .OK ? panel.url : nil
+                    }
+                    guard chosen != nil else { throw Refusal.unavailable }
+                } else { chosen=nil }
                 let brave = DispatchQueue.main.sync { NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.brave.Browser") }
                 guard brave != nil else { throw Refusal.unavailable }
                 try verifySeed(r, root: self.root)
                 // Check fresh authority again after verification, before the
                 // one exclusive consumption. Never retry even if spawn fails.
                 _ = try Ticket.authenticated(data, signature: sig, release: r, candidate: candidate, challenge: challenge, now: Int(Date().timeIntervalSince1970))
-                try ticket.consume(root: self.root)
+                let (config,configDigest)=try ticket.seal(root:self.root,fixture:fixture,chosen:chosen)
                 let args = r.args(root: self.root, mode: "session") + [
                     "--approval", "FER_JM_APPROVED_H43_PHYSICAL_MAC_SESSION",
                     "--manifest-sha256", candidate.manifest_sha256, "--seal-sha256", candidate.seal_sha256,
-                    "--config", config.path, "--config-sha256", ticket.config_sha256
+                    "--config", config.path, "--config-sha256", configDigest
                 ]
                 let result = try command(self.root.appendingPathComponent(r.python).path, args, home: self.root, working: self.root, progress: self.report)
                 guard result.0 == 0, result.1.contains("H43_LOCAL_RESULT=PASS") else { throw Refusal.stopped }

@@ -12,8 +12,16 @@ import Darwin
         let commit = String(repeating: "b", count: 40)
         let tree = String(repeating: "c", count: 40)
         let key = Curve25519.Signing.PrivateKey()
-        let id = String(repeating: "d", count: 32)
-        let config = Data("{\"schema\":2,\"platform\":\"darwin\",\"close_at\":2000}".utf8)
+        let id="11111111-1111-4111-8111-111111111111"
+        let owner="22222222-2222-4222-8222-222222222222"
+        let project="33333333-3333-4333-8333-333333333333"
+        let assoc="44444444-4444-4444-8444-444444444444"
+        let pem1=Data("fixture-server".utf8),pem2=Data("fixture-client".utf8)
+        let anchors=["server-ca.pem":AnchorPin(pem_sha256:sha(pem1),der_sha256:digest),
+                     "client-ca.pem":AnchorPin(pem_sha256:sha(pem2),der_sha256:String(repeating:"e",count:64))]
+        let authority=Authority(environment:"h43-physical",owner:owner,project:project,association_id:assoc,
+                                mode:"initial",device_id:nil,origin:"https://montara.test",host:"127.0.0.1",
+                                port:28444,service_name:"montara-wan-pilot.invalid",service_port:28444,pilot_endpoint:nil,anchors:anchors)
         let paths = ["runtime/bin/python3.12": Entry(bytes: 1, sha256: digest, executable: true),
                      "updates/\(commit)/recipe/release/companion-h4.3/mac_prepare.py": Entry(bytes: 1, sha256: digest, executable: false),
                      "mac-profile.json": Entry(bytes: 1, sha256: digest, executable: false),
@@ -55,25 +63,54 @@ import Darwin
         print("MAC_GUI_SEED_DIRECTORIES=PASS EMPTY_DIRECTORIES EXACT_CUSTODY NO_OVERWRITE")
         let challenge = try Challenge.local(root: root, release: r, candidate: candidate)
         guard try Challenge.local(root: root, release: r, candidate: candidate) == challenge else { fatalError("challenge changed") }
-        let ticket = Ticket(schema: 1, scope: r.scope, id: id, nonce: challenge.nonce, recipe_commit: commit, recipe_tree: tree,
+        let ticket = Ticket(schema: 2, scope: r.scope, window_id: id, nonce: challenge.nonce, recipe_commit: commit, recipe_tree: tree,
                             profile_sha256: digest, manifest_sha256: digest, seal_sha256: digest,
-                            config_sha256: sha(config), close_at: 2000, issued_at: 900, expires_at: 1100)
+                            close_at: 2000, issued_at: 900, expires_at: 1100,authority:authority)
         let data = try JSONEncoder().encode(ticket)
         let sig = try key.signature(for: data)
         let valid = try Ticket.authenticated(data, signature: sig, release: r, candidate: candidate, challenge: challenge, now: 1000)
-        try valid.checkConfig(config)
+        var injected=try JSONSerialization.jsonObject(with:data) as! [String:Any]
+        injected["config_sha256"]=digest
+        let bad=try JSONSerialization.data(withJSONObject:injected)
+        denied { _ = try Ticket.authenticated(bad,signature:key.signature(for:bad),release:r,candidate:candidate,challenge:challenge,now:1000) }
+        injected.removeValue(forKey:"config_sha256")
+        var remote=injected["authority"] as! [String:Any];remote["sources"]=[["path":"/foreign/file"]]
+        injected["authority"]=remote
+        let foreign=try JSONSerialization.data(withJSONObject:injected)
+        denied { _ = try Ticket.authenticated(foreign,signature:key.signature(for:foreign),release:r,candidate:candidate,challenge:challenge,now:1000) }
+        let bank=root.appendingPathComponent("bank"),trust=root.appendingPathComponent("h43-trust"),state=root.appendingPathComponent("state")
+        for p in [bank,trust,state] { try createPrivateDirectory(p) }
+        try writeExclusive(pem1,to:trust.appendingPathComponent("server-ca.pem"))
+        try writeExclusive(pem2,to:trust.appendingPathComponent("client-ca.pem"))
+        try writeExclusive(Data("0".utf8),to:state.appendingPathComponent("companion.lock"))
+        var rows2=[[String:Any]]()
+        for (i,name) in ["a.mp4","b.mp4","c.wav","d.wav"].enumerated() {
+            let bytes=Data("fixture-\(i)".utf8)
+            try writeExclusive(bytes,to:bank.appendingPathComponent(name))
+            rows2.append(["name":name,"kind":i<2 ? "video":"audio","sha256":sha(bytes),"size_bytes":bytes.count])
+        }
+        let fixture=try FixtureManifest.decode(JSONSerialization.data(withJSONObject:["schema":1,"sources":rows2]))
         denied { _ = try Ticket.authenticated(data, signature: sig, release: release(paths,nil), candidate: candidate, challenge: challenge, now: 1000) }
         denied { _ = try Ticket.authenticated(data + Data(" ".utf8), signature: sig, release: r, candidate: candidate, challenge: challenge, now: 1000) }
         denied { _ = try Ticket.authenticated(data, signature: sig, release: r, candidate: candidate, challenge: challenge, now: 1100) }
-        denied { try valid.checkConfig(config + Data(" ".utf8)) }
+        denied { _ = try FixtureManifest.decode(JSONSerialization.data(withJSONObject:["schema":1,"sources":[]])) }
         let badCandidate = Candidate(format: 6, manifest_sha256: String(repeating:"0",count:64), seal_sha256:digest,
                                      recipe_commit:commit,recipe_tree:tree,scope:r.scope,activation:"NOT_AUTHORIZED")
         denied { _ = try Ticket.authenticated(data, signature: sig, release: r, candidate: badCandidate, challenge: challenge, now: 1000) }
         let other = Challenge(schema:1,scope:r.scope,nonce:String(repeating:"0",count:64),recipe_commit:commit,recipe_tree:tree,
                               profile_sha256:digest,manifest_sha256:digest,seal_sha256:digest)
         denied { _ = try Ticket.authenticated(data, signature:sig, release:r,candidate:candidate,challenge:other,now:1000) }
-        try valid.consume(root:root)
+        let (config,digest2)=try valid.seal(root:root,fixture:fixture,chosen:bank)
+        let configBytes=try readPrivate(config,limit:65536)
+        let obj=try JSONSerialization.jsonObject(with:configBytes) as! [String:Any]
+        guard sha(configBytes)==digest2,obj["owner"] as? String==owner,obj["project"] as? String==project,
+              (obj["admission"] as? [String:String])==["window_id":id,"nonce":challenge.nonce],
+              let sources=obj["sources"] as? [[String:Any]],sources.count==4,
+              sources.allSatisfy({($0["path"] as? String)?.hasPrefix(root.path+"/fixture-"+assoc+"/")==true})
+              else { fatalError("projection/local config mismatch") }
         denied { try valid.consume(root:root) }
+        denied { _ = try valid.seal(root:root,fixture:fixture,chosen:bank) }
+        print("MAC_GUI_PROJECTION=PASS SIGNED_AUTHORITY_ONLY LOCAL_FIXTURE_PINS LOCAL_CONFIG_DIGEST NO_REMOTE_PATHS NO_SIGNED_CLIENT_DIGEST")
         denied { _ = try Challenge.local(root: root, release: r, candidate: candidate) }
         try valid.complete(root:root)
         let next = try Challenge.local(root: root, release: r, candidate: candidate)
