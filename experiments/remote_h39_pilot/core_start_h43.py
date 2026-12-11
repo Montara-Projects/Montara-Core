@@ -17,6 +17,7 @@ HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parent / "remote_h39_credentials")]
 from persistent_issuer import PersistentIssuer
 from cryptography import x509
+from cryptography.hazmat.primitives import hashes
 from montara_core.adapters.oidc import OIDCProvider, read_client_secret
 from montara_core.adapters.admission_ipc import SupervisorIPC
 from montara_core.application.network_admission import NetworkAdmission, parse_profile
@@ -159,6 +160,18 @@ def compose(config, profile, *, initialize=False, for_cancel=False):
     return core, auth, certfile, keyfile, cafile
 
 
+def inspect_admission_leaf(pem: str) -> tuple[str, float, int]:
+    """Trusted local X.509 parser; only DER SHA256 and UTC bounds cross the port.
+
+    TLS still verifies the actual peer; application checks ledger, fingerprint,
+    validity, registry and CA bounds exactly as before.
+    """
+    leaf = x509.load_pem_x509_certificate(pem.encode("ascii"))
+    return (leaf.fingerprint(hashes.SHA256()).hex(),
+            leaf.not_valid_before_utc.timestamp(),
+            int(leaf.not_valid_after_utc.timestamp()))
+
+
 def serve(config, profile):
     core, auth, cert, key, ca = compose(config, profile)
     admission = None
@@ -170,7 +183,8 @@ def serve(config, profile):
         transport = SupervisorIPC()
         ca_until = int(x509.load_pem_x509_certificate(ca.read_bytes()).not_valid_after_utc.timestamp())
         admission = NetworkAdmission(core, profile["admission"], close_at=profile["close_at"],
-                                     ca_until=ca_until, transport=transport)
+                                     ca_until=ca_until, transport=transport,
+                                     inspect_leaf=inspect_admission_leaf)
         remote_core = replace(core, channel=admission)
     with ExitStack() as stack:
         # Both factories bind loopback only. No listener is constructed before
