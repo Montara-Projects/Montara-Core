@@ -10,6 +10,7 @@ on:
       - 'src/montara_core/adapters/sqlite_invitations.py'
       - 'src/montara_core/api/authenticated.py'
       - 'experiments/remote_h39_pilot/test_h44_admission.py'
+      - 'experiments/remote_h39_pilot/test_h44_leaf_boundary.py'
       - 'experiments/remote_h39_pilot/h44_admission_root_fixture.py'
       - '.github/workflows/h44-admission-seam.yml'
 permissions:
@@ -36,8 +37,13 @@ jobs:
           python -m pip wheel --no-deps --wheel-dir "$RUNNER_TEMP/wheels" .
           python -m venv "$RUNNER_TEMP/core"
           "$RUNNER_TEMP/core/bin/python" -m pip install --no-index --no-deps "$RUNNER_TEMP"/wheels/*.whl
+          "$RUNNER_TEMP/core/bin/python" -I -c 'import importlib.util; assert importlib.util.find_spec("cryptography") is None; import montara_core.application.network_admission; print("H44_BASE_WHEEL_NO_CRYPTO=PASS")'
           "$RUNNER_TEMP/core/bin/python" -m pip install 'PyJWT[crypto]==2.15.1'
           "$RUNNER_TEMP/core/bin/python" -m pip check
+      - name: Admission certificate boundary (no media)
+        run: |
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/core/bin/python" -I -B "$GITHUB_WORKSPACE/experiments/remote_h39_pilot/test_h44_leaf_boundary.py"
       - name: Real protected Core and pinned Efrain IPC server
         run: |
           test "$(git -C brain-admission-fixture rev-parse HEAD)" = 49d859c201676974ecc47f622b8027705b0b3e6b
