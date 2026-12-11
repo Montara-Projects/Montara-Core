@@ -11,9 +11,8 @@ import re
 import threading
 import time
 from uuid import UUID, uuid4
+from typing import Callable
 
-from cryptography import x509
-from cryptography.hazmat.primitives import hashes
 from montara_core.application.identity import Session
 from montara_core.application.pairing import secret_hash
 from montara_core.application.ports import StorageError
@@ -72,7 +71,8 @@ class Lease:
 
 
 class NetworkAdmission:
-    def __init__(self, core, profile, *, close_at, ca_until, transport):
+    def __init__(self, core, profile, *, close_at, ca_until, transport,
+                 inspect_leaf: Callable[[str], tuple[str, float, int]]):
         self._core=core
         self._plans=parse_profile(profile)
         self._window=profile["window_id"]
@@ -83,6 +83,8 @@ class NetworkAdmission:
         self._mono_close=time.monotonic()+close_at-now
         self._ca=ca_until
         self._transport=transport
+        # Trusted composition supplies certificate metadata, never browser input.
+        self._inspect_leaf=inspect_leaf
         self._events=threading.Lock()
         self._state=threading.Lock()
         self._leases={}
@@ -131,11 +133,10 @@ class NetworkAdmission:
             actor,project,device,context,mode)
         try:
             require(digest(fp) and type(pem) is str and type(issued_until) is int and type(bound) is int)
-            leaf=x509.load_pem_x509_certificate(pem.encode("ascii"))
+            leaf_fp,not_before,leaf_until=self._inspect_leaf(pem)
             now=time.time()
-            leaf_until=int(leaf.not_valid_after_utc.timestamp())
-            require(leaf.fingerprint(hashes.SHA256()).hex()==fp and
-                    leaf.not_valid_before_utc.timestamp()<=now and
+            require(leaf_fp==fp and
+                    not_before<=now and
                     leaf_until==issued_until and now+8<min(leaf_until,bound,self._ca))
             return fp,leaf_until,bound
         except (ValueError,TypeError,OverflowError):
