@@ -182,6 +182,12 @@ def create_authenticated_server(port, origin, core, auth, *, pilot=False, networ
                 return self._redirect("/" if pilot else "/auth/login", ((SESSION, "", 0), (LOGIN, "", 0)))
             if method == "GET" and path == "/api/me":
                 return self._json(200, {"account_id": actor, "session_context": session.context})
+            if network_admission is not None and network_admission.renewal:
+                # A separate, closed maintenance window; no project creation,
+                # jobs, media, normal pairing or revoke even with valid N1.
+                if method!="POST" or path not in {"/api/companion/"+op for op in
+                        ("admission-context","invite","invite-approve","admission","renewal-status")}:
+                    raise ChannelDenied("maintenance operation denied")
             if pairing is not None:
                 if method == "POST" and path.startswith("/api/companion/"):
                     # Recheck after reading the body, including session expiry.
@@ -201,6 +207,8 @@ def create_authenticated_server(port, origin, core, auth, *, pilot=False, networ
                             return self._json(200,network_admission.admit(session,self._mutation_body,observed[0]))
                         if observed or operation in ("admission","admission-context"):
                             raise ChannelDenied("admission ingress denied")
+                        if network_admission.renewal:
+                            return self._json(200,network_admission.renewal_browser(session,operation,self._mutation_body))
                         if operation == "revoke":
                             return self._json(200,network_admission.revoke(session,self._mutation_body))
                     return self._json(200,pairing.browser_request(session,operation,self._mutation_body))

@@ -16,7 +16,9 @@ from typing import Callable
 from montara_core.application.identity import Session
 from montara_core.application.pairing import secret_hash
 from montara_core.application.ports import StorageError
-from montara_core.domain.channel import ChannelDenied
+from montara_core.domain.channel import ChannelDenied, CAPABILITIES, LIFECYCLE
+from montara_core.domain.companion import FRAME_CAPABILITY
+from montara_core.domain.mix import MIX_CAPABILITY
 
 
 def uuid4_value(value):
@@ -52,10 +54,15 @@ def parse_profile(value):
             type(value["plans"]) is list and 1<=len(value["plans"])<=2)
     plans = value["plans"]
     for p in plans:
-        require(type(p) is dict and set(p)=={"owner","project","association_id","mode","device_id"} and
-                all(uuid4_value(p[k]) for k in ("owner","project","association_id")) and
-                ((p["mode"]=="initial" and p["device_id"] is None) or
-                 (p["mode"]=="existing" and uuid4_value(p["device_id"]))))
+        require(type(p) is dict)
+        keys={"owner","project","association_id","mode","device_id"}
+        if p.get("mode")=="renewal":
+            require(len(plans)==1 and set(p)==keys|{"predecessor","epoch_id"} and
+                    digest(p["predecessor"]) and uuid4_value(p["epoch_id"]) and uuid4_value(p["device_id"]))
+        else:
+            require(set(p)==keys and ((p["mode"]=="initial" and p["device_id"] is None) or
+                                      (p["mode"]=="existing" and uuid4_value(p["device_id"]))))
+        require(all(uuid4_value(p[k]) for k in ("owner","project","association_id")))
     for field in ("owner","project","association_id","device_id"):
         items=[p[field] for p in plans if p[field] is not None]
         require(len(items)==len(set(items)))
@@ -89,6 +96,11 @@ class NetworkAdmission:
         self._state=threading.Lock()
         self._leases={}
         self._stopped=threading.Event()
+        self.renewal=any(p['mode']=='renewal' for p in self._plans.values())
+        self._renewal_invite=None
+        self._renewal_fp=None
+        self._renewal_hello=False
+        self._renewal_admitted=False
 
     @property
     def lifecycle_enabled(self):
@@ -125,12 +137,55 @@ class NetworkAdmission:
     def context(self,session,body):
         require(type(body) is dict and set(body)=={"project_id"})
         p=self._plan(session,body["project_id"])
-        return {"schema":1,"window_id":self._window,"project_id":p["project"],
+        result={"schema":1,"window_id":self._window,"project_id":p["project"],
                 "association_id":p["association_id"],"mode":p["mode"],"device_id":p["device_id"]}
+        if self.renewal:
+            result.update(predecessor=p["predecessor"],epoch_id=p["epoch_id"])
+        return result
+
+    def renewal_browser(self,session,operation,body):
+        require(self.renewal)
+        p=self._plans.get(session.account)
+        require(p is not None)
+        with self._serialized(5.0):
+            self._plan(session,p["project"])
+            context=secret_hash(session.context)
+            if operation=="invite":
+                require(body=={"project_id":p["project"],"rotate_device_id":p["device_id"],"consent":True}
+                        and body["consent"] is True and self._renewal_invite is None)
+                self._core.identity.renewal_identity(p["owner"],p["project"],p["device_id"],p["predecessor"])
+                result=self._core.pairing.browser_request(session,operation,body)
+                self._renewal_invite=(secret_hash(result["invitation"]),context)
+                return result
+            if operation=="invite-approve":
+                require(self._renewal_fp is None and self._renewal_invite is not None and
+                        self._renewal_invite==(secret_hash(body.get("invitation")),context))
+                result=self._core.pairing.browser_request(session,operation,body)
+                fp=result["certificate_sha256"]
+                self._renewal_fp=fp
+                self._renewal_credential(p,context,confirmed=False)
+                return result
+            if operation=="renewal-status":
+                require(body=={"project_id":p["project"]} and self._renewal_hello)
+                fp,expires,_=self._renewal_credential(p,context,confirmed=True)
+                return {"schema":1,"window_id":self._window,"epoch_id":p["epoch_id"],
+                        "scope":self._scope({"owner":p["owner"],"project":p["project"],"device_id":p["device_id"]}),
+                        "association_id":p["association_id"],"previous_fingerprint":p["predecessor"],
+                        "certificate_sha256":fp,"expires_at":expires,"state":"confirmed","hello_verified":True}
+            raise ChannelDenied("maintenance operation denied")
+
+    def _renewal_credential(self,p,context,*,confirmed):
+        require(self._renewal_invite is not None and self._renewal_invite[1]==context and digest(self._renewal_fp))
+        row=self._core.identity.read_renewal_credential(p["owner"],p["project"],p["device_id"],context,
+                    p["predecessor"],self._renewal_invite[0],self._renewal_fp,confirmed=confirmed)
+        return self._validate_leaf(row)
 
     def _credential(self,actor,project,device,context,mode):
-        fp,pem,issued_until,bound=self._core.identity.read_admission_credential(
-            actor,project,device,context,mode)
+        return self._validate_leaf(self._core.identity.read_admission_credential(
+            actor,project,device,context,mode))
+
+    def _validate_leaf(self,row):
+        fp,pem,issued_until,bound=row
         try:
             require(digest(fp) and type(pem) is str and type(issued_until) is int and type(bound) is int)
             leaf_fp,not_before,leaf_until=self._inspect_leaf(pem)
@@ -158,8 +213,10 @@ class NetworkAdmission:
         raise StorageError("admission outcome uncertain; preserve") from None
 
     def admit(self,session,body,observed):
-        require(type(body) is dict and set(body)=={"schema","window_id","challenge","project_id",
-                "association_id","mode","device_id","consent"} and type(body["schema"]) is int and
+        fields={"schema","window_id","challenge","project_id","association_id","mode","device_id","consent"}
+        if self.renewal:
+            fields|={"predecessor","epoch_id"}
+        require(type(body) is dict and set(body)==fields and type(body["schema"]) is int and
                 body["schema"]==1 and body["window_id"]==self._window and digest(body["challenge"]) and
                 uuid4_value(body["device_id"]) and body["consent"] is True)
         observed=public_ipv4(observed)
@@ -171,7 +228,11 @@ class NetworkAdmission:
                 require(not any(l.event["owner"]==session.account or l.event["device_id"]==body["device_id"] or
                                 l.phase=="pending" for l in self._leases.values() if self._valid(l)))
             context=secret_hash(session.context)
-            fp,credential_until,bound=self._credential(session.account,p["project"],body["device_id"],context,p["mode"])
+            if self.renewal:
+                require(not self._renewal_admitted and body["predecessor"]==p["predecessor"] and body["epoch_id"]==p["epoch_id"])
+                fp,credential_until,bound=self._renewal_credential(p,context,confirmed=False)
+            else:
+                fp,credential_until,bound=self._credential(session.account,p["project"],body["device_id"],context,p["mode"])
             now=int(time.time())
             expires=min(now+300,self._close,self._ca,credential_until,bound)
             require(expires>time.time()+8)
@@ -180,6 +241,8 @@ class NetworkAdmission:
                    "mode":p["mode"],"device_id":body["device_id"],"certificate_sha256":fp,
                    "session_hash":context,"observed_ipv4":observed,"issued_at":now,"expires_at":expires}
             mono_until=min(self._mono_close,time.monotonic()+expires-time.time())
+            if self.renewal:
+                self._renewal_admitted=True
             self._call("admit",event,deadline)
             lease=Lease(event,"pending",expires,mono_until)
             if not self._valid(lease):
@@ -204,9 +267,19 @@ class NetworkAdmission:
             lease=self._leases.get(certificate_sha256)
         require(lease is not None and self._valid(lease))
         if lease.phase=="active":
+            if self.renewal:
+                require(operation=="hello")
+                with self._serialized(3.0):
+                    p=self._plans[lease.event["owner"]]
+                    self._renewal_credential(p,lease.event["session_hash"],confirmed=True)
+                    result=self._core.channel.dispatch(certificate_sha256,operation,body)
+                    require(result.get("scope")==self._scope(lease.event) and
+                            (CAPABILITIES|{LIFECYCLE,FRAME_CAPABILITY,MIX_CAPABILITY})<=set(result["capabilities"]))
+                    self._renewal_hello=True
+                    return result
             return self._core.channel.dispatch(certificate_sha256,operation,body)
         event=lease.event
-        require(operation==("pair-confirm" if event["mode"]=="initial" else "hello"))
+        require(operation==("pair-confirm" if event["mode"] in ("initial","renewal") else "hello"))
         with self._serialized(3.0) as deadline:
             with self._state:
                 require(self._leases.get(certificate_sha256)==lease and self._valid(lease))
@@ -216,8 +289,12 @@ class NetworkAdmission:
             result=self._core.channel.dispatch(certificate_sha256,operation,body)
             try:
                 require(type(result) is dict and result.get("scope")==self._scope(event))
-                fp,credential_until,registry_until=self._credential(
-                    event["owner"],event["project"],event["device_id"],event["session_hash"],"existing")
+                if self.renewal:
+                    fp,credential_until,registry_until=self._renewal_credential(
+                        self._plans[event["owner"]],event["session_hash"],confirmed=True)
+                else:
+                    fp,credential_until,registry_until=self._credential(
+                        event["owner"],event["project"],event["device_id"],event["session_hash"],"existing")
                 require(fp==certificate_sha256)
                 confirmation={k:event[k] for k in ("window_id","challenge","owner","project","association_id",
                                                    "mode","device_id","certificate_sha256","session_hash")}
@@ -235,6 +312,7 @@ class NetworkAdmission:
                 raise StorageError("confirmation outcome uncertain; preserve") from None
 
     def revoke(self,session,body):
+        require(not self.renewal)
         with self._serialized(5.0) as deadline:
             result=self._core.pairing.browser_request(session,"revoke",body)
             # Revocation remains a domain operation; never infer a network
