@@ -17,8 +17,6 @@ from montara_core.application.identity import Session
 from montara_core.application.pairing import secret_hash
 from montara_core.application.ports import StorageError
 from montara_core.domain.channel import ChannelDenied, CAPABILITIES, LIFECYCLE
-from montara_core.domain.companion import FRAME_CAPABILITY
-from montara_core.domain.mix import MIX_CAPABILITY
 
 
 def uuid4_value(value):
@@ -97,6 +95,8 @@ class NetworkAdmission:
         self._leases={}
         self._stopped=threading.Event()
         self.renewal=any(p['mode']=='renewal' for p in self._plans.values())
+        self._renewal_invite_started=False
+        self._renewal_approval_started=False
         self._renewal_invite=None
         self._renewal_fp=None
         self._renewal_hello=False
@@ -152,21 +152,33 @@ class NetworkAdmission:
             context=secret_hash(session.context)
             if operation=="invite":
                 require(body=={"project_id":p["project"],"rotate_device_id":p["device_id"],"consent":True}
-                        and body["consent"] is True and self._renewal_invite is None)
+                        and body["consent"] is True and not self._renewal_invite_started)
                 self._core.identity.renewal_identity(p["owner"],p["project"],p["device_id"],p["predecessor"])
-                result=self._core.pairing.browser_request(session,operation,body)
+                self._renewal_invite_started=True
+                try:
+                    result=self._core.pairing.browser_request(session,operation,body)
+                except Exception:
+                    self._stopped.set()
+                    raise
                 self._renewal_invite=(secret_hash(result["invitation"]),context)
                 return result
             if operation=="invite-approve":
-                require(self._renewal_fp is None and self._renewal_invite is not None and
+                require(not self._renewal_approval_started and self._renewal_invite is not None and
                         self._renewal_invite==(secret_hash(body.get("invitation")),context))
-                result=self._core.pairing.browser_request(session,operation,body)
-                fp=result["certificate_sha256"]
-                self._renewal_fp=fp
-                self._renewal_credential(p,context,confirmed=False)
-                return result
+                self._renewal_approval_started=True
+                try:
+                    result=self._core.pairing.browser_request(session,operation,body)
+                    self._renewal_fp=result["certificate_sha256"]
+                    self._renewal_credential(p,context,confirmed=False)
+                    return result
+                except Exception:
+                    self._stopped.set()
+                    raise
             if operation=="renewal-status":
                 require(body=={"project_id":p["project"]} and self._renewal_hello)
+                with self._state:
+                    lease=self._leases.get(self._renewal_fp)
+                require(lease is not None and lease.phase=="active" and self._valid(lease))
                 fp,expires,_=self._renewal_credential(p,context,confirmed=True)
                 return {"schema":1,"window_id":self._window,"epoch_id":p["epoch_id"],
                         "scope":self._scope({"owner":p["owner"],"project":p["project"],"device_id":p["device_id"]}),
@@ -270,11 +282,12 @@ class NetworkAdmission:
             if self.renewal:
                 require(operation=="hello")
                 with self._serialized(3.0):
+                    require(self._valid(lease))
                     p=self._plans[lease.event["owner"]]
                     self._renewal_credential(p,lease.event["session_hash"],confirmed=True)
                     result=self._core.channel.dispatch(certificate_sha256,operation,body)
                     require(result.get("scope")==self._scope(lease.event) and
-                            (CAPABILITIES|{LIFECYCLE,FRAME_CAPABILITY,MIX_CAPABILITY})<=set(result["capabilities"]))
+                            (CAPABILITIES|{LIFECYCLE})<=set(result["capabilities"]))
                     self._renewal_hello=True
                     return result
             return self._core.channel.dispatch(certificate_sha256,operation,body)
