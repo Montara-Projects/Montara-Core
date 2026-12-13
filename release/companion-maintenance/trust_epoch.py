@@ -129,8 +129,10 @@ def bootstrap(root):
     import montara_core,cryptography
     for mod in (montara_core,cryptography,win32api):
         need(Path(mod.__file__).resolve().is_relative_to(slot/"venv"),"DEPENDENCY_ORIGIN")
-    for p in (root,slot,seal,*(slot/k for k in sorted(found))):
+    for i,p in enumerate((root,slot,seal,*(slot/k for k in sorted(found))),1):
         native_fs.verify_private(p)
+        if i%500==0:
+            print("TRUST_EPOCH_SLOT_ACL="+str(i),flush=True)
     need(ctypes.windll.kernel32.GetDriveTypeW(str(root.anchor))==3
          and win32api.GetVolumeInformation(str(root.anchor))[4].upper()=="NTFS","LOCAL_NTFS")
     print("TRUST_EPOCH_SLOT=PASS NO_BUILD NO_AV",flush=True)
@@ -256,6 +258,7 @@ class Epoch:
              and type(plan["cutoff"]) is int,"PLAN_SHAPE")
         self.root=private(root).path
         self.folder=private(folder).path
+        private(root/"maintenance")
         self.plan=plan;self.plan_sha=plan_sha;self.clock=clock
         need(folder==root/"maintenance"/plan["epoch_id"] and
              private(folder).identity[0]==private(root).identity[0],"EPOCH_PATH")
@@ -323,9 +326,10 @@ class Epoch:
              and req["scope"]==self.scope and load_scope(folder.path,folder.path/"device.crt")==self.scope,"OLD_PREDECESSOR")
     def stage(self):
         self.window()
-        mkdir(self.journal);mkdir(self.archive);mkdir(self.stage_profile)
+        mkdir(self.journal)
         if self.has("prepared"):
             self.prepared();return
+        mkdir(self.archive);mkdir(self.stage_profile)
         need(not list(self.archive.iterdir()) and not list(self.stage_profile.iterdir()),"STAGING_NOT_EMPTY")
         self.old_history()
         old_keys=ca_rows(self.trust,self.old_config["anchors"])
@@ -363,11 +367,13 @@ class Epoch:
         from lifecycle import read
         g=private(folder)
         issued=read(g,"issued.json");req=read(g,"request.json")
-        need(issued["certificate_sha256"]!=self.plan["predecessor"]
+        approved=self.get("approval")
+        need(issued["certificate_sha256"]==approved["certificate_sha256"]!=self.plan["predecessor"]
+             and issued["expires_at"]==approved["expires_at"]
              and req["invitation_sha256"]==self.get("invitation")["invitation_sha256"]
              and req["previous"] is None and g.path.name=="g00000001","NEW_CREDENTIAL")
         return {"certificate_sha256":issued["certificate_sha256"],"expires_at":issued["expires_at"]}
-    def complete(self,envelope):
+    def complete(self,envelope,input_sha):
         self.window();self.prepared()
         self.check_envelope(envelope,("invitation_sha256","bundle"))
         bind=self.get("invitation")
@@ -380,10 +386,16 @@ class Epoch:
         need(type(bundle) is dict and bundle.get("scope")==self.scope
              and hex64(bundle.get("certificate_sha256")) and bundle["certificate_sha256"]!=self.plan["predecessor"],"APPROVAL_SCOPE")
         p.install(bundle)
+        self.record("approval",{"input_sha256":input_sha,"certificate_sha256":bundle["certificate_sha256"],
+                                "expires_at":bundle["expires_at"]})
         p.confirm(invitation,self.old_config["host"],self.old_config["port"],consent=True)
         self.record("local-confirmed",self.selected(self.stage_profile,self.new_ca))
-    def recover(self):
+    def recover(self,proof):
         self.window();self.prepared()
+        self.check_envelope(proof,("invitation_sha256","certificate_sha256","state","allow_hello"))
+        need(proof["invitation_sha256"]==self.get("invitation")["invitation_sha256"]
+             and proof["certificate_sha256"]==self.get("approval")["certificate_sha256"]
+             and proof["state"]=="confirmed" and proof["allow_hello"] is True,"RECOVERY_READBACK")
         p=self.profile(self.stage_profile,self.new_ca)
         p.recover(self.old_config["host"],self.old_config["port"])
         self.record("local-confirmed",self.selected(self.stage_profile,self.new_ca))
@@ -403,6 +415,7 @@ class Epoch:
         need(r["plan_sha256"]==self.plan_sha,"PLAN_CHANGED")
         local=self.get("local-confirmed")
         self.status(proof,local)
+        need(local["expires_at"]>self.now()+300,"PROMOTION_LEAF_MARGIN")
         if not self.has("promotion"):
             self.prepared()
             need(self.selected(self.stage_profile,self.new_ca)==local,"LOCAL_READBACK")
@@ -429,6 +442,11 @@ class Epoch:
     def session_config(self,close_at):
         need(self.has("complete") and type(close_at) is int
              and self.now()+360<close_at<=self.now()+3600,"ORDINARY_WINDOW")
+        r=self.get("prepared");move=self.get("promotion")
+        need(r["plan_sha256"]==self.plan_sha and same(self.active,move["new_profile"])
+             and same(self.archive/"old-profile",r["old_profile"])
+             and all(same(self.archive/n,r["old_ca"][n]) and same(self.trust/n,r["new_ca"][n]) for n in NAMES),
+             "COMPLETED_TRANSITION_DRIFT")
         current=self.selected(self.active,self.trust)
         done=self.get("complete")
         need(all(done[k]==v for k,v in current.items()) and current["expires_at"]>close_at+300,"ORDINARY_LEAF_MARGIN")
@@ -473,9 +491,9 @@ def main():
         elif a.action=="prepare":
             e.prepare(pinned(folder/"invitation.json",a.input_sha256),a.input_sha256)
         elif a.action=="complete":
-            e.complete(pinned(folder/"approval.json",a.input_sha256))
+            e.complete(pinned(folder/"approval.json",a.input_sha256),a.input_sha256)
         elif a.action=="recover":
-            e.recover()
+            e.recover(pinned(folder/"recovery.json",a.input_sha256))
         elif a.action=="finalize":
             e.finalize(pinned(folder/"readback.json",a.input_sha256),a.input_sha256)
         else:

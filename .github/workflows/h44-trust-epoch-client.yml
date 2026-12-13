@@ -1,0 +1,32 @@
+name: H44 trust epoch cliente
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'release/companion-maintenance/**'
+      - '.github/workflows/h44-trust-epoch-client.yml'
+permissions:
+  contents: read
+jobs:
+  ntfs:
+    runs-on: windows-2022
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          ref: 18c462d711ea9d9a8c2a870affbd4c4bf66ef76c
+          path: donor
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12.10'
+      - run: python -m pip install cryptography==50.0.2 pywin32==311
+      - name: Gate diferencial NTFS y TLS
+        shell: pwsh
+        run: |
+          $env:TRUST_EPOCH_DONOR = (Resolve-Path donor).Path
+          python -B release/companion-maintenance/test_trust_epoch.py
