@@ -226,6 +226,17 @@ class Transition(unittest.TestCase):
         self.assertEqual(epoch.snapshot(src),before)
         self.assertEqual(epoch.read_bytes(dst/"file"),b"other")
         print("TRUST_EPOCH_NO_OVERWRITE=PASS",flush=True)
+    def test_attended_vocabulary(self):
+        pin="a"*64
+        self.assertEqual(epoch.parse_attended("stage"),("stage",None,None))
+        self.assertEqual(epoch.parse_attended("prepare "+pin),("prepare",pin,None))
+        self.assertEqual(epoch.parse_attended("recover "+pin),("recover",pin,None))
+        self.assertEqual(epoch.parse_attended("session-config 1234567890"),("session-config",None,1234567890))
+        self.assertEqual(epoch.parse_attended("exit"),("exit",None,None))
+        for bad in ("","prepare","stage x","finalize "+pin+" x","shell","recover ../a","session-config -1","session-config 01","exit x"):
+            with self.assertRaises(epoch.Stop):
+                epoch.parse_attended(bad)
+        print("TRUST_EPOCH_ATTENDED_VOCABULARY=PASS",flush=True)
     def test_plan_and_anchor_negative(self):
         self.setup_plan(443)
         with installation_lock(private(self.state)):

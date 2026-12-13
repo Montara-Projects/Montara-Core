@@ -121,6 +121,10 @@ def bootstrap(root):
                       TEMP=str(root/"tmp"),TMP=str(root/"tmp"))
     import native_fs
     import win32api
+    for i,p in enumerate((root,slot,seal,*(slot/k for k in sorted(found))),1):
+        native_fs.verify_private(p)
+        if i%500==0:
+            print("TRUST_EPOCH_SLOT_ACL="+str(i),flush=True)
     import client,credentials,lifecycle,local,pairing
     for mod,folder in ((native_fs,"companion_h3_2"),(local,"companion_h3_2"),
                        (client,"companion_h3_3"),(credentials,"companion_h3_3"),
@@ -129,10 +133,6 @@ def bootstrap(root):
     import montara_core,cryptography
     for mod in (montara_core,cryptography,win32api):
         need(Path(mod.__file__).resolve().is_relative_to(slot/"venv"),"DEPENDENCY_ORIGIN")
-    for i,p in enumerate((root,slot,seal,*(slot/k for k in sorted(found))),1):
-        native_fs.verify_private(p)
-        if i%500==0:
-            print("TRUST_EPOCH_SLOT_ACL="+str(i),flush=True)
     need(ctypes.windll.kernel32.GetDriveTypeW(str(root.anchor))==3
          and win32api.GetVolumeInformation(str(root.anchor))[4].upper()=="NTFS","LOCAL_NTFS")
     print("TRUST_EPOCH_SLOT=PASS NO_BUILD NO_AV",flush=True)
@@ -458,6 +458,39 @@ class Epoch:
         put(self.trust/name,enc(value))
         return sha(enc(value))
 
+def parse_attended(line):
+    """Fixed local console vocabulary; never shell, arbitrary path or token."""
+    parts=line.split()
+    need(1<=len(parts)<=2,"ATTENDED_COMMAND")
+    action=parts[0]
+    if action in ("stage","exit"):
+        need(len(parts)==1,"ATTENDED_COMMAND")
+        return action,None,None
+    if action in ("prepare","complete","recover","finalize"):
+        need(len(parts)==2 and hex64(parts[1]),"ATTENDED_PIN")
+        return action,parts[1],None
+    if action=="session-config":
+        need(len(parts)==2 and re.fullmatch(r"[1-9][0-9]{0,11}",parts[1]),"ATTENDED_CUTOFF")
+        return action,None,int(parts[1])
+    raise Stop("ATTENDED_COMMAND")
+
+def execute(e,folder,action,input_sha,close_at):
+    if action=="stage":
+        e.stage()
+    elif action=="prepare":
+        e.prepare(pinned(folder/"invitation.json",input_sha),input_sha)
+    elif action=="complete":
+        e.complete(pinned(folder/"approval.json",input_sha),input_sha)
+    elif action=="recover":
+        e.recover(pinned(folder/"recovery.json",input_sha))
+    elif action=="finalize":
+        e.finalize(pinned(folder/"readback.json",input_sha),input_sha)
+    elif action=="session-config":
+        print("TRUST_EPOCH_CONFIG_SHA256="+e.session_config(close_at),flush=True)
+    else:
+        raise Stop("ACTION")
+    print("TRUST_EPOCH_"+action.upper().replace("-","_")+"=PASS NO_BUILD NO_AV NO_SESSION",flush=True)
+
 def main():
     a=argparse.ArgumentParser(allow_abbrev=False)
     a.add_argument("--root",type=Path,required=True)
@@ -466,7 +499,7 @@ def main():
     a.add_argument("--approval",required=True)
     a.add_argument("--input-sha256")
     a.add_argument("--session-close-at",type=int)
-    a.add_argument("action",choices=("stage","prepare","complete","recover","finalize","session-config"))
+    a.add_argument("action",choices=("stage","prepare","complete","recover","finalize","session-config","attended"))
     a=a.parse_args()
     need(a.approval==APPROVAL,"EXPLICIT_APPROVAL")
     bootstrap(a.root)
@@ -485,20 +518,26 @@ def main():
     need(lock.stat().st_size==1 and lock.stat().st_nlink==1,"STABLE_LOCK")
     with installation_lock(state):
         ensure_idle_reservations(state)
-        e=Epoch(a.root,folder,plan,a.plan_sha256)
-        if a.action=="stage":
-            e.stage()
-        elif a.action=="prepare":
-            e.prepare(pinned(folder/"invitation.json",a.input_sha256),a.input_sha256)
-        elif a.action=="complete":
-            e.complete(pinned(folder/"approval.json",a.input_sha256),a.input_sha256)
-        elif a.action=="recover":
-            e.recover(pinned(folder/"recovery.json",a.input_sha256))
-        elif a.action=="finalize":
-            e.finalize(pinned(folder/"readback.json",a.input_sha256),a.input_sha256)
-        else:
-            print("TRUST_EPOCH_CONFIG_SHA256="+e.session_config(a.session_close_at),flush=True)
-    print("TRUST_EPOCH_"+a.action.upper().replace("-","_")+"=PASS NO_BUILD NO_AV NO_SESSION",flush=True)
+        if a.action!="attended":
+            execute(Epoch(a.root,folder,plan,a.plan_sha256),folder,a.action,a.input_sha256,a.session_close_at)
+            return
+        need(sys.stdin.isatty() and sys.stdout.isatty()
+             and a.input_sha256 is None and a.session_close_at is None,"ATTENDED_TERMINAL")
+        print("TRUST_EPOCH_ATTENDED_READY=1 SLOT_CHECKED LOCK_HELD",flush=True)
+        # One attended process, no extra listener, daemon or automatic retry.
+        # Operator stages each pinned input by the authorized private channel.
+        # All failures, Ctrl+C and EOF leave the journal and release the lock.
+        # Each phase still checks plan, identity and window; only one costly
+        # slot verification. On process loss use standalone recovery.
+        while True:
+            action,input_sha,close_at=parse_attended(input("Fase de mantenimiento (o exit): "))
+            if action=="exit":
+                print("TRUST_EPOCH_ATTENDED_EXIT=1",flush=True)
+                return
+            current=pinned(folder/"plan.json",a.plan_sha256)
+            need(current==plan,"PLAN_CHANGED")
+            ensure_idle_reservations(state)
+            execute(Epoch(a.root,folder,current,a.plan_sha256),folder,action,input_sha,close_at)
 
 if __name__=="__main__":
     try:
