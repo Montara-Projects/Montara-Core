@@ -47,7 +47,7 @@ struct PrivateApproval {
     let signature: Data
     let anchors: [String:Data]
     static func decode(_ raw: Data) throws -> PrivateApproval {
-        guard raw.count <= 49152 else { throw Refusal.integrity }
+        guard raw.count > 0, raw.count <= 49152 else { throw Refusal.integrity }
         let o = try exactObject(JSONSerialization.jsonObject(with:raw),
             ["schema","descriptor_b64","signature_b64","server_ca_b64","client_ca_b64"])
         guard let n=o["schema"] as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(), n.intValue == 1, n.doubleValue == 1 else { throw Refusal.integrity }

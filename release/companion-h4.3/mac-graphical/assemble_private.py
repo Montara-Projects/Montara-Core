@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import plistlib
 import sys
 
 from assemble import (HERE,RECIPE,SCOPE,need,sha,hexid,read,command,inventory,headroom)
@@ -61,7 +62,9 @@ def main():
     a.output.mkdir(mode=0o700)
     content=a.output/"Contents";content.mkdir()
     macos=content/"MacOS";macos.mkdir();resources=content/"Resources";resources.mkdir()
-    command(["/usr/bin/ditto",HERE/"Info.plist",content/"Info.plist"])
+    info=plistlib.loads((HERE/"Info.plist").read_bytes())
+    info.update(CFBundleIdentifier="com.montara.companion.privateqa",CFBundleDisplayName="Montara Companion QA")
+    with (content/"Info.plist").open("xb") as f:plistlib.dump(info,f)
     # Distinct compile-time mode; the commercial build-source.sh is untouched.
     command(["/usr/bin/xcrun","swiftc","-swift-version","5","-target","arm64-apple-macos14.0","-O",
              "-D","MONTARA_PRIVATE_QA",*[HERE/x for x in ("Release.swift","Session.swift","Private.swift","App.swift")],
