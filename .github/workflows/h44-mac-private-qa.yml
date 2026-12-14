@@ -1,0 +1,48 @@
+name: Mac private QA delta
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'release/companion-h4.3/mac-graphical/**'
+      - '.github/workflows/h44-mac-private-qa.yml'
+permissions:
+  contents: read
+jobs:
+  private-source:
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compile commercial and private separately, test only new envelope
+        shell: bash
+        run: |
+          set -euo pipefail
+          p=release/companion-h4.3/mac-graphical
+          test "$(uname -m)" = arm64
+          /bin/sh "$p/build-source.sh" "$RUNNER_TEMP/commercial-source-only"
+          /usr/bin/xcrun swiftc -swift-version 5 -target arm64-apple-macos14.0 -D MONTARA_PRIVATE_QA "$p/Release.swift" "$p/Session.swift" "$p/Private.swift" "$p/App.swift" -o "$RUNNER_TEMP/private-source-only"
+          /usr/bin/openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 -subj /CN=fixture-server -keyout "$RUNNER_TEMP/fixture-s.key" -out "$RUNNER_TEMP/fixture-s.pem" >/dev/null 2>&1
+          /usr/bin/openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 -subj /CN=fixture-client -keyout "$RUNNER_TEMP/fixture-c.key" -out "$RUNNER_TEMP/fixture-c.pem" >/dev/null 2>&1
+          /usr/bin/xcrun swiftc -swift-version 5 -target arm64-apple-macos14.0 -D MONTARA_PRIVATE_QA "$p/Release.swift" "$p/Session.swift" "$p/Private.swift" "$p/TestPrivate.swift" -o "$RUNNER_TEMP/private-fixture"
+          "$RUNNER_TEMP/private-fixture" "$RUNNER_TEMP/fixture-s.pem" "$RUNNER_TEMP/fixture-c.pem"
+          echo MAC_PRIVATE_SOURCE=PASS TWO_DISTINCT_BUILDS NO_RELEASE_ARTIFACT
+  media-delta:
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12.10'
+      - name: New local and provider delta only
+        shell: bash
+        run: |
+          set -euo pipefail
+          p=release/companion-h4.3/mac-graphical
+          test "$(uname -m)" = arm64
+          python -B "$p/test_private_media.py"
+          python -B "$p/gate_private_media.py"

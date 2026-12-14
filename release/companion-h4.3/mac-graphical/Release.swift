@@ -31,9 +31,17 @@ struct Release: Codable {
     var prepare: String { recipe + "/release/companion-h4.3/mac_prepare.py" }
     var decision: String { update + "/mac-build-decision.json" }
     func validate() throws {
-        guard schema == 1, scope == "private-synthetic-macos-arm64",
+        #if MONTARA_PRIVATE_QA
+        guard schema == 2, team_id.isEmpty, session_authority_public_key != nil,
+              privateMediaRows.allSatisfy({ files[$0.key] == $0.value }),
+              Set(files.keys.filter { $0.hasPrefix("media/") }) == Set(privateMediaRows.keys),
+              files[recipe + "/release/companion-h4.3/mac-graphical/private_media.py"] != nil else { throw Refusal.invalidRelease }
+        #else
+        guard schema == 1, team_id.range(of: "^[A-Z0-9]{10}$", options: .regularExpression) != nil else { throw Refusal.invalidRelease }
+        #endif
+        guard scope == "private-synthetic-macos-arm64",
               hex(recipe_commit, 40), hex(recipe_tree, 40), hex(profile_sha256, 64),
-              hex(closure_sha256, 64), team_id.range(of: "^[A-Z0-9]{10}$", options: .regularExpression) != nil,
+              hex(closure_sha256, 64),
               build_headroom_bytes >= 2 * 1024 * 1024 * 1024, build_headroom_bytes <= 12 * 1024 * 1024 * 1024,
               !files.isEmpty, files.count <= 100000,
               files[python]?.executable == true, files[prepare] != nil,
