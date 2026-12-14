@@ -15,12 +15,13 @@ import time
 # The pinned recipe preserves these two sibling directories. Never import from cwd.
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parent / "remote_h39_credentials")]
-from persistent_issuer import PersistentIssuer
+from persistent_issuer import PersistentIssuer, LEGACY_POLICY, EPOCH_POLICY
 from cryptography import x509
-from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.x509.oid import ExtendedKeyUsageOID
 from montara_core.adapters.oidc import OIDCProvider, read_client_secret
 from montara_core.adapters.admission_ipc import SupervisorIPC
-from montara_core.application.network_admission import NetworkAdmission, parse_profile
+from montara_core.application.network_admission import NetworkAdmission, parse_profile, uuid4_value, digest
 from montara_core.api.authenticated import create_authenticated_server
 from montara_core.application.identity import AuthenticationService
 from montara_core.application.ports import StorageError
@@ -69,11 +70,21 @@ def authority_subjects(profile):
     """Exact legacy profile or explicit two-subject beta; no implicit upgrade."""
     require(type(profile) is dict)
     beta_keys = KEYS | {"authority_mode"}
-    beta = set(profile) in (beta_keys, beta_keys | {"admission"}) and profile["authority_mode"] == BETA_MODE
+    beta = set(profile)-{"admission","trust_epoch"} == beta_keys and profile["authority_mode"] == BETA_MODE
     require(beta or set(profile) == KEYS)
     if "admission" in profile:
         require(beta)
-        parse_profile(profile["admission"])
+        plans = parse_profile(profile["admission"])
+        for plan in plans.values():
+            if plan["mode"]=="renewal":
+                require("trust_epoch" in profile and
+                        plan["epoch_id"]==profile["trust_epoch"].get("epoch_id"))
+    if "trust_epoch" in profile:
+        e=profile["trust_epoch"]
+        require(beta and type(e) is dict and set(e)=={"schema","epoch_id","policy","server_ca","server_ca_sha256"}
+                and type(e["schema"]) is int and e["schema"]==1 and uuid4_value(e["epoch_id"])
+                and e["policy"]==EPOCH_POLICY and digest(e["server_ca_sha256"]))
+        canonical(e["server_ca"])
     subjects = profile["allowed_subjects"]
     require(type(subjects) is list and len(subjects) == (2 if beta else 1)
             and all(type(s) is str and 1 <= len(s) <= 255
@@ -118,7 +129,8 @@ def compose(config, profile, *, initialize=False, for_cancel=False):
     if not for_cancel:
         require(now < close <= now + 3600)
     issuer = PersistentIssuer.load(canonical(profile["authority_dir"]),
-                                   expected_ca_sha256=profile["ca_sha256"], now=now)
+                                   expected_ca_sha256=profile["ca_sha256"], now=now,
+                                   policy=profile.get("trust_epoch",{}).get("policy",LEGACY_POLICY))
     if not for_cancel:
         require(issuer.ca_expires_at >= close + 86400)
     cafile = canonical(profile["client_ca"])
@@ -129,6 +141,8 @@ def compose(config, profile, *, initialize=False, for_cancel=False):
         cert = x509.load_pem_x509_certificate(certfile.read_bytes())
         require(cert.not_valid_before_utc <= datetime.fromtimestamp(now, timezone.utc)
                 and cert.not_valid_after_utc >= datetime.fromtimestamp(close + 300, timezone.utc))
+    if "trust_epoch" in profile:
+        verify_epoch_service(profile,issuer,certfile,keyfile,now,close if not for_cancel else now)
     provider = OIDCProvider(config.oidc, read_client_secret(config.oidc.client_secret_file),
                             force_account_selection=not beta)
     options = dict(enable_companion=True, enable_channel=True, enable_lifecycle=True,
@@ -156,8 +170,48 @@ def compose(config, profile, *, initialize=False, for_cancel=False):
     # Check persisted identities for BOTH modes, before constructing listeners.
     # In particular, never silently downgrade a populated two-owner DB.
     core.identity.validate_identity_cohort(admitted)
+    # A maintenance window cannot provision a second identity.
+    if "admission" in profile:
+        plans=parse_profile(profile["admission"])
+        if any(p["mode"]=="renewal" for p in plans.values()):
+            plan=next(iter(plans.values()))
+            identity=core.identity.renewal_identity(plan["owner"],plan["project"],plan["device_id"],plan["predecessor"])
+            require(identity in admitted)
+            admitted=frozenset((identity,))
     auth = AuthenticationService(core.identity, provider, admitted=admitted)
     return core, auth, certfile, keyfile, cafile
+
+
+def verify_epoch_service(profile,issuer,certfile,keyfile,now,close):
+    """Validate the explicitly pinned service chain before listeners; no issuance."""
+    e=profile["trust_epoch"]
+    roots=x509.load_pem_x509_certificates(canonical(e["server_ca"]).read_bytes())
+    leaves=x509.load_pem_x509_certificates(certfile.read_bytes())
+    require(len(roots)==len(leaves)==1)
+    ca,leaf=roots[0],leaves[0]
+    client=x509.load_pem_x509_certificate(issuer.ca_pem.encode("ascii"))
+    key=serialization.load_pem_private_key(keyfile.read_bytes(),password=None)
+    def spki(k):
+        return k.public_bytes(serialization.Encoding.DER,serialization.PublicFormat.SubjectPublicKeyInfo)
+    require(ca.fingerprint(hashes.SHA256()).hex()==e["server_ca_sha256"] and
+            spki(ca.public_key())!=spki(client.public_key()) and ca.subject==ca.issuer)
+    ca.verify_directly_issued_by(ca)
+    leaf.verify_directly_issued_by(ca)
+    bc=ca.extensions.get_extension_for_class(x509.BasicConstraints)
+    ku=ca.extensions.get_extension_for_class(x509.KeyUsage)
+    require(bc.critical and bc.value.ca and bc.value.path_length==0 and ku.critical and
+            ku.value.key_cert_sign and ku.value.crl_sign and not ku.value.digital_signature)
+    require(not leaf.extensions.get_extension_for_class(x509.BasicConstraints).value.ca and
+            list(leaf.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value)==[ExtendedKeyUsageOID.SERVER_AUTH] and
+            list(leaf.extensions.get_extension_for_class(x509.SubjectAlternativeName).value)==[x509.DNSName(profile["service_name"])] and
+            spki(leaf.public_key())==spki(key.public_key()) and
+            spki(leaf.public_key()) not in (spki(ca.public_key()),spki(client.public_key())))
+    at=datetime.fromtimestamp(now,timezone.utc)
+    require((ca.not_valid_after_utc-ca.not_valid_before_utc).total_seconds()==180*86400+60 and
+            (leaf.not_valid_after_utc-leaf.not_valid_before_utc).total_seconds()==30*86400+60 and
+            ca.not_valid_before_utc<=leaf.not_valid_before_utc<=at<leaf.not_valid_after_utc<=ca.not_valid_after_utc and
+            ca.not_valid_after_utc>datetime.fromtimestamp(close+86400,timezone.utc) and
+            leaf.not_valid_after_utc>=datetime.fromtimestamp(close+300,timezone.utc))
 
 
 def inspect_admission_leaf(pem: str) -> tuple[str, float, int]:

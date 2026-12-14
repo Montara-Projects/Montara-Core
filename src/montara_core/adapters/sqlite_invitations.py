@@ -53,6 +53,40 @@ class SQLiteInvitationStore(SQLiteDatabase):
                 raise ChannelDenied("admission credential denied")
             return rows[0]
 
+    def read_renewal_credential(self,actor,project,device,context,previous,code_hash,cert,*,confirmed):
+        """Exact window-issued successor and ledger; no new persisted authority."""
+        with self._connection() as db:
+            db.execute("BEGIN")
+            now=self._check_lifecycle_clock(db)
+            row=db.execute(
+                "SELECT i.certificate_sha256,i.certificate,k.expires,i.expires,i.confirmed "
+                "FROM remote_invitations i JOIN remote_issued_keys k ON k.fingerprint=i.certificate_sha256 "
+                "WHERE i.code_hash=? AND i.owner_id=? AND i.project_id=? AND i.device_id=? "
+                "AND i.session_hash=? AND i.previous_fingerprint=? AND i.certificate_sha256=?",
+                (code_hash,actor,project,device,context,previous,cert)).fetchone()
+            if row is None or row[4]!=int(confirmed) or cert==previous or row[2]<=now:
+                raise ChannelDenied("renewal ledger denied")
+            old=db.execute("SELECT device_id,revoked FROM channel_credentials WHERE fingerprint=?",(previous,)).fetchone()
+            if old!=(device,int(confirmed)):
+                raise ChannelDenied("renewal predecessor denied")
+            if self._rotation_target(db,actor,project,device)!=(cert if confirmed else previous):
+                raise ChannelDenied("renewal registry denied")
+            if confirmed:
+                current=db.execute("SELECT device_id,expires,revoked FROM channel_credentials WHERE fingerprint=?",(cert,)).fetchone()
+                if current!=(device,row[2],0):
+                    raise ChannelDenied("renewal credential denied")
+                return row[:3]+(current[1],)
+            pending=db.execute(
+                "SELECT 1 FROM pairing_requests p JOIN remote_invitations i ON i.code_hash=p.code_hash "
+                "WHERE p.code_hash=? AND p.fingerprint=i.certificate_sha256 AND p.owner_id=i.owner_id "
+                "AND p.project_id=i.project_id AND p.device_id=i.device_id AND p.session_hash=i.session_hash "
+                "AND p.previous_fingerprint=i.previous_fingerprint AND p.expires=i.expires "
+                "AND p.confirmation_hash=i.confirmation_hash AND p.confirmation_hash IS NOT NULL AND p.confirm_nonce IS NULL",
+                (code_hash,)).fetchone()
+            if not pending or row[3]<=now or db.execute("SELECT 1 FROM channel_credentials WHERE fingerprint=?",(cert,)).fetchone():
+                raise ChannelDenied("renewal pending denied")
+            return row[:4]
+
     def _invitation_authority(self,db,actor,project,device,previous):
         if not db.execute("SELECT 1 FROM oidc_identities WHERE account_id=?",(actor,)).fetchone():
             raise ChannelDenied("OIDC identity required")

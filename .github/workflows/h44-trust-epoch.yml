@@ -1,0 +1,42 @@
+name: H4.4 trust epoch focal
+on:
+  push:
+    branches: [archi-003/h44-trust-epoch]
+  pull_request:
+    branches: [main]
+    paths:
+      - 'experiments/remote_h39_pilot/persistent_issuer.py'
+      - 'experiments/remote_h39_pilot/core_start_h43.py'
+      - 'experiments/remote_h39_pilot/test_h44_renewal.py'
+      - 'src/montara_core/application/network_admission.py'
+      - 'src/montara_core/adapters/sqlite_invitations.py'
+      - 'src/montara_core/adapters/sqlite_identity.py'
+      - 'src/montara_core/api/authenticated.py'
+      - '.github/workflows/h44-trust-epoch.yml'
+permissions:
+  contents: read
+jobs:
+  renewal:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12.12"
+      - name: Install exact wheel and architecture guard
+        run: |
+          python -m pip wheel --no-deps --wheel-dir "$RUNNER_TEMP/wheels" .
+          python -m venv "$RUNNER_TEMP/core"
+          "$RUNNER_TEMP/core/bin/python" -m pip install --no-index --no-deps "$RUNNER_TEMP"/wheels/*.whl
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/core/bin/python" -I -c 'import importlib.util; assert importlib.util.find_spec("cryptography") is None; import montara_core.application.network_admission; print("H44_BASE_WHEEL_NO_CRYPTO=PASS")'
+          "$RUNNER_TEMP/core/bin/python" -I -m unittest discover -s "$GITHUB_WORKSPACE/tests" -p test_architecture.py -v
+          "$RUNNER_TEMP/core/bin/python" -m pip install 'PyJWT[crypto]==2.15.1'
+          "$RUNNER_TEMP/core/bin/python" -m pip check
+      - name: Expired authority transition, exact device and lost ACK (no AV)
+        run: |
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/core/bin/python" -I -B "$GITHUB_WORKSPACE/experiments/remote_h39_pilot/test_h44_renewal.py"

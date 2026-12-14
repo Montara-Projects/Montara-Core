@@ -15,6 +15,14 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from issuer import LabIssuer,IssuerError,utc,digest_spki,_name,_key_usage
 
 CA_SECONDS=7*86400
+LEGACY_POLICY="h43-7d-v1"
+EPOCH_POLICY="h44-180d-v1"
+
+
+def policy_seconds(policy):
+    require(type(policy) is str and policy in (LEGACY_POLICY,EPOCH_POLICY))
+    return CA_SECONDS if policy==LEGACY_POLICY else 180*86400
+
 FILE="authority.json"
 MAX_BYTES=16384
 PIN=re.compile("[0-9a-f]{64}")
@@ -75,7 +83,7 @@ def _encode(key,cert):
         "certificate":cert.public_bytes(serialization.Encoding.PEM).decode("ascii")},
         sort_keys=True,separators=(",",":"))+"\n").encode("ascii")
 
-def _decode(raw,pin,now):
+def _decode(raw,pin,now,policy=LEGACY_POLICY):
     require(type(pin) is str and PIN.fullmatch(pin) is not None)
     try:
         obj=json.loads(raw)
@@ -97,7 +105,7 @@ def _decode(raw,pin,now):
             and ku.critical and ku.value==_key_usage(ca=True)
             and not ski.critical and ski.value==x509.SubjectKeyIdentifier.from_public_key(key.public_key()))
         require(cert.not_valid_before_utc<=utc(now)<cert.not_valid_after_utc
-            and (cert.not_valid_after_utc-cert.not_valid_before_utc).total_seconds()==CA_SECONDS+60)
+            and (cert.not_valid_after_utc-cert.not_valid_before_utc).total_seconds()==policy_seconds(policy)+60)
         result=object.__new__(PersistentIssuer)
         result._key=key;result._ca=cert;result.ca_expires_at=int(cert.not_valid_after_utc.timestamp())
         return result
@@ -113,37 +121,37 @@ class PersistentIssuer(LabIssuer):
         return self._ca.fingerprint(hashes.SHA256()).hex()
 
     @classmethod
-    def initialize(cls,path,*,now):
+    def initialize(cls,path,*,now,policy=LEGACY_POLICY):
         # Only an explicit exclusive create. Never called by load or Core.
         try:
             key=ec.generate_private_key(ec.SECP256R1());subject=_name("Montara experimental client CA")
             cert=(x509.CertificateBuilder().subject_name(subject).issuer_name(subject)
                 .public_key(key.public_key()).serial_number(x509.random_serial_number())
-                .not_valid_before(utc(now-60)).not_valid_after(utc(now+CA_SECONDS))
+                .not_valid_before(utc(now-60)).not_valid_after(utc(now+policy_seconds(policy)))
                 .add_extension(x509.BasicConstraints(ca=True,path_length=0),critical=True)
                 .add_extension(_key_usage(ca=True),critical=True)
                 .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()),critical=False)
                 .sign(key,hashes.SHA256()))
             raw=_encode(key,cert);pin=cert.fingerprint(hashes.SHA256()).hex()
-            _decode(raw,pin,now)
+            _decode(raw,pin,now,policy)
             _store(path,raw)
-            return cls.load(path,expected_ca_sha256=pin,now=now)
+            return cls.load(path,expected_ca_sha256=pin,now=now,policy=policy)
         except Exception:
             raise IssuerError("authority initialization refused; preserve partial state") from None
 
     @classmethod
-    def load(cls,path,*,expected_ca_sha256,now):
-        try:return _decode(_bytes(path),expected_ca_sha256,now)
+    def load(cls,path,*,expected_ca_sha256,now,policy=LEGACY_POLICY):
+        try:return _decode(_bytes(path),expected_ca_sha256,now,policy)
         except Exception:raise IssuerError("authority load refused; no regeneration") from None
 
-def copy_authority(source,destination,*,expected_ca_sha256,now):
+def copy_authority(source,destination,*,expected_ca_sha256,now,policy=LEGACY_POLICY):
     """Explicit backup or restore into a NEW private directory only.
 
     Copy is not a DB backup; coordinate a consistent DB checkpoint and pin
     separately. Both copies contain a private key and require equal custody.
     """
     try:
-        raw=_bytes(source);_decode(raw,expected_ca_sha256,now)
+        raw=_bytes(source);_decode(raw,expected_ca_sha256,now,policy)
         _store(destination,raw)
-        return PersistentIssuer.load(destination,expected_ca_sha256=expected_ca_sha256,now=now)
+        return PersistentIssuer.load(destination,expected_ca_sha256=expected_ca_sha256,now=now,policy=policy)
     except Exception:raise IssuerError("authority copy refused; preserve both locations") from None
