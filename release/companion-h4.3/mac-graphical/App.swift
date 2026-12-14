@@ -29,7 +29,8 @@ func command(_ executable: String, _ args: [String], home: URL,
         let allowed = [
             "H43_MAC_CANDIDATE_PREPARED=PASS", "H43_MAC_CANDIDATE_VERIFY=PASS",
             "H43_LOCAL_READY", "H43_LOCAL_RESULT=PASS", "H43_MAC_STOP=",
-            "H43_STOP_PHASE=", "MAC_PROBE=PASS_READ_ONLY"
+            "H43_STOP_PHASE=", "MAC_PROBE=PASS_READ_ONLY",
+            "MAC_PRIVATE_MEDIA=PASS_LOCAL", "MAC_PRIVATE_MEDIA=PASS_PROVIDER", "MAC_PRIVATE_MEDIA=STOP"
         ]
         if let m = allowed.first(where: { line.hasPrefix($0) }) {
             markers.insert(m)
@@ -64,6 +65,11 @@ func authenticatedRelease(bundle: Bundle, home: URL) throws -> (Release, URL) {
     var code: SecStaticCode?
     guard SecStaticCodeCreateWithPath(bundleURL as CFURL, SecCSFlags(), &code) == errSecSuccess,
           let code = code else { throw Refusal.invalidRelease }
+    #if MONTARA_PRIVATE_QA
+    // Strict local integrity, NOT publisher authentication or Gatekeeper approval.
+    // The operator must independently authenticate the artifact before execution.
+    try privateCodeIntegrity(code)
+    #else
     var requirement: SecRequirement?
     // Developer ID Application; not ad-hoc, development or self-signed.
     let rule = "anchor apple generic and certificate leaf[subject.OU] = \"\(release.team_id)\" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists"
@@ -74,12 +80,18 @@ func authenticatedRelease(bundle: Bundle, home: URL) throws -> (Release, URL) {
     }
     let assessment = try command("/usr/sbin/spctl", ["--assess", "--type", "execute", bundleURL.path], home: home)
     guard assessment.0 == 0 else { throw Refusal.invalidRelease }
+    #endif
     let seed = resources.appendingPathComponent("seed", isDirectory: true)
     try checkDir(seed, privateMode: false)
     return (release, seed)
 }
 func copySeed(_ release: Release, seed: URL, root: URL) throws {
-    let expected = SeedInventory(files: Set(release.files.keys), directories: Set(release.directories))
+    #if MONTARA_PRIVATE_QA
+    let omitted = Set(privateMediaRows.keys)
+    #else
+    let omitted = Set<String>()
+    #endif
+    let expected = SeedInventory(files: Set(release.files.keys).subtracting(omitted), directories: Set(release.directories))
     guard try seedInventory(seed, privateMode: false) == expected else { throw Refusal.integrity }
     // Never merge or repair a prior installation; preserve a partial root.
     let free = try FileManager.default.attributesOfFileSystem(forPath: root.deletingLastPathComponent().path)[.systemFreeSize] as? NSNumber
@@ -87,6 +99,7 @@ func copySeed(_ release: Release, seed: URL, root: URL) throws {
     try createPrivateDirectory(root)
     try stageDirectories(release.directories, under: root)
     for (rel, row) in release.files.sorted(by: { $0.key < $1.key }) {
+        if omitted.contains(rel) { continue }
         let remaining = try FileManager.default.attributesOfFileSystem(forPath: root.path)[.systemFreeSize] as? NSNumber
         guard let remaining = remaining, remaining.uint64Value >= release.build_headroom_bytes + row.bytes else { throw Refusal.incompatible }
         try checkDir(root.appendingPathComponent(rel).deletingLastPathComponent(), privateMode: true)
@@ -133,6 +146,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var detail: NSTextField!
     var install: NSButton!
     var launch: NSButton!
+    #if MONTARA_PRIVATE_QA
+    var request: NSButton!
+    #endif
     var busy = false
     var home: URL!
     var root: URL!
@@ -154,7 +170,14 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         install = NSButton(title: "Instalar Companion", target: self, action: #selector(installClicked))
         launch = NSButton(title: "Abrir Companion", target: self, action: #selector(launchClicked))
         install.bezelStyle = .rounded; launch.bezelStyle = .rounded
+        #if MONTARA_PRIVATE_QA
+        request = NSButton(title: "Solicitar sesión", target: self, action: #selector(requestClicked))
+        request.bezelStyle = .rounded
+        let stack = NSStackView(views: [titleLabel, detail, install, request, launch])
+        window.setContentSize(NSSize(width: 460, height: 310))
+        #else
         let stack = NSStackView(views: [titleLabel, detail, install, launch])
+        #endif
         stack.orientation = .vertical; stack.alignment = .leading; stack.spacing = 16
         stack.translatesAutoresizingMaskIntoConstraints = false
         let content = NSView()
@@ -188,9 +211,15 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func setBusy(_ value: Bool) {
         busy = value; install.isEnabled = !value && release != nil && !exists(root)
         launch.isEnabled = !value && release != nil && exists(root)
+        #if MONTARA_PRIVATE_QA
+        request.isEnabled = launch.isEnabled
+        #endif
     }
     func blocked(_ message: String) {
         busy = false; detail.stringValue = message; install.isEnabled = false; launch.isEnabled = false
+        #if MONTARA_PRIVATE_QA
+        request.isEnabled = false
+        #endif
     }
     func refresh() {
         setBusy(false)
@@ -208,6 +237,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if marker == "H43_LOCAL_READY" { self.detail.stringValue = "Continúa en Brave. Autoriza las acciones desde Montara." }
             else if marker == "H43_LOCAL_RESULT=PASS" { self.detail.stringValue = "MP4 publicado en tu Mac. Reprodúcelo para comprobarlo." }
             else if marker == "H43_MAC_CANDIDATE_PREPARED=PASS" { self.detail.stringValue = "Comprobando la instalación…" }
+            else if marker == "MAC_PRIVATE_MEDIA=PASS_LOCAL" { self.detail.stringValue = "FFmpeg compatible encontrado y validado." }
+            else if marker == "MAC_PRIVATE_MEDIA=PASS_PROVIDER" { self.detail.stringValue = "Dependencia audiovisual privada validada." }
         }
     }
     @objc func installClicked() {
@@ -225,6 +256,17 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 try checkDir(parent, privateMode: false)
                 guard try info(parent).st_uid == getuid() else { throw Refusal.custody }
                 try copySeed(r, seed: s, root: self.root)
+                #if MONTARA_PRIVATE_QA
+                try verifyPrivateSeedWithoutMedia(r, root: self.root)
+                let helper = self.root.appendingPathComponent(r.recipe + "/release/companion-h4.3/mac-graphical/private_media.py")
+                let acquired = try command(self.root.appendingPathComponent(r.python).path,
+                    ["-I", "-B", helper.path, "--root", self.root.path, "--home", self.home.path,
+                     "--profile-sha256", r.profile_sha256], home: self.root, working: self.root, progress: self.report)
+                guard acquired.0 == 0,
+                      acquired.1.contains("MAC_PRIVATE_MEDIA=PASS_LOCAL") || acquired.1.contains("MAC_PRIVATE_MEDIA=PASS_PROVIDER") else {
+                    throw Refusal.incompatible
+                }
+                #endif
                 try verifySeed(r, root: self.root)
                 let args = r.args(root: self.root, mode: "build") + [
                     "--approval", "FER_JM_APPROVED_H43_PRIVATE_MAC_BUILD",
@@ -240,6 +282,26 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
         }
     }
+    #if MONTARA_PRIVATE_QA
+    @objc func requestClicked() {
+        guard !busy, let r = release else { return }
+        setBusy(true)
+        do {
+            try verifySeed(r, root: root)
+            let candidate = try JSONDecoder().decode(Candidate.self, from: readPrivate(root.appendingPathComponent(r.update + "/candidate-h43.json"), limit: 65536))
+            try candidate.validate(r)
+            let challenge = try Challenge.local(root: root, release: r, candidate: candidate)
+            let panel = NSSavePanel()
+            panel.nameFieldStringValue = "Montara-solicitud.json"
+            panel.title = "Guardar solicitud de sesión"
+            if panel.runModal() == .OK, let url = panel.url {
+                try writeExclusive(try JSONEncoder().encode(challenge), to: url)
+                detail.stringValue = "Comparte la solicitud con el equipo por el canal privado acordado. Después abre la aprobación recibida."
+            }
+            setBusy(false)
+        } catch { blocked("No se pudo preparar la solicitud. Se conserva tu instalación.") }
+    }
+    #endif
     @objc func launchClicked() {
         guard !busy, let r = release else { return }
         setBusy(true); detail.stringValue = "Comprobando tu sesión…"
@@ -253,11 +315,26 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 let trust = self.root.appendingPathComponent("h43-trust", isDirectory: true)
                 guard r.session_authority_public_key != nil else { throw Refusal.unavailable }
                 let challenge = try Challenge.local(root: self.root, release: r, candidate: candidate)
+                #if MONTARA_PRIVATE_QA
+                let approved = DispatchQueue.main.sync { () -> URL? in
+                    let panel = NSOpenPanel()
+                    panel.title = "Abrir aprobación de sesión Montara"
+                    panel.canChooseDirectories = false; panel.canChooseFiles = true
+                    panel.allowsMultipleSelection = false
+                    return panel.runModal() == .OK ? panel.url : nil
+                }
+                guard let approved = approved else { throw Refusal.unavailable }
+                let envelope = try PrivateApproval.decode(readExternalApproval(approved))
+                let data = envelope.descriptor; let sig = envelope.signature
+                let ticket = try Ticket.authenticated(data, signature: sig, release: r, candidate: candidate, challenge: challenge, now: Int(Date().timeIntervalSince1970))
+                try envelope.installAnchors(root: self.root, ticket: ticket)
+                #else
                 guard exists(trust.appendingPathComponent("session-approval.json")),
                       exists(trust.appendingPathComponent("session-approval.sig")) else { throw Refusal.unavailable }
                 let data = try readPrivate(trust.appendingPathComponent("session-approval.json"), limit: 16384)
                 let sig = try readPrivate(trust.appendingPathComponent("session-approval.sig"), limit: 64)
                 let ticket = try Ticket.authenticated(data, signature: sig, release: r, candidate: candidate, challenge: challenge, now: Int(Date().timeIntervalSince1970))
+                #endif
                 let fixture = try FixtureManifest.admitted(root:self.root,release:r)
                 let chosen: URL?
                 if ticket.authority.mode == "initial" {
