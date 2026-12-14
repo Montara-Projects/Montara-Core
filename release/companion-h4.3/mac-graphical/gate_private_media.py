@@ -21,6 +21,7 @@ with tempfile.TemporaryDirectory(dir=Path.home().resolve(),prefix="montara-media
         m.download(n,archive)
         binary=provider/n
         m.extract(n,archive,binary)
+        m.command(["/usr/bin/xattr","-w","com.apple.quarantine","0081;00000000;Montara Fixture;",binary],provider)
         m.inspect(n,binary,provider)
         versions[n]=m.version(n,binary,provider)
     # Direct acquisition logic: avoid a second network fetch, but use the

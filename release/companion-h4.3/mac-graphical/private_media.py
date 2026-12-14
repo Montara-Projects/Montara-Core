@@ -15,7 +15,6 @@ import subprocess
 import sys
 import tempfile
 import time
-import urllib.request
 import zipfile
 
 BASE="https://ffmpeg.martin-riedl.de/download/macos/arm64/1795207104_9.1"
@@ -52,7 +51,7 @@ def candidates(home):
     for prefix,bin_path in ((Path("/opt/homebrew"),Path("/opt/homebrew/bin")),
                             (Path("/usr/local"),Path("/usr/local/bin")),
                             (Path("/opt/local"),Path("/opt/local/bin")),
-                            (home,home/"bin"),(home,home/".local/bin")):
+                            (home/"bin",home/"bin"),(home/".local/bin",home/".local/bin")):
         yield prefix,bin_path
 def local_pair(home,locations=None):
     for prefix,folder in (candidates(home) if locations is None else locations):
@@ -74,21 +73,26 @@ def local_pair(home,locations=None):
             continue
     return None
 
-class NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self,*args,**kwargs):
-        raise Refused("unexpected provider redirect")
 def download(name,target):
+    # Native system TLS trust (private PBS need not ship a CA bundle).
+    # No curlrc, proxy or redirects; bound the streamed response independently.
     _,__,size,digest=PINS[name]
-    opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect())
     url=BASE+"/"+name+".zip"
-    with opener.open(url,timeout=30) as source, target.open("xb") as out:
-        need(source.geturl()==url and source.status==200)
-        total=0; deadline=time.monotonic()+180
-        while chunk:=source.read(1024*1024):
-            total+=len(chunk)
-            need(total<=size and time.monotonic()<deadline)
-            out.write(chunk)
-        out.flush();os.fsync(out.fileno())
+    env={"PATH":"/usr/bin:/bin:/usr/sbin:/sbin","HOME":str(target.parent),"LANG":"C","LC_ALL":"C"}
+    argv=["/usr/bin/curl","--disable","--fail","--silent","--show-error",
+          "--proto","=https","--noproxy","*","--connect-timeout","20","--max-time","180",
+          "--max-filesize",str(size),"--output","-",url]
+    with target.open("xb") as out, subprocess.Popen(argv,env=env,cwd=target.parent,
+            stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL) as source:
+        try:
+            total=0
+            while chunk:=source.stdout.read(1024*1024):
+                total+=len(chunk);need(total<=size);out.write(chunk)
+            need(source.wait(timeout=5)==0)
+            out.flush();os.fsync(out.fileno())
+        except BaseException:
+            if source.poll() is None:source.kill()
+            raise
     exact_file(target,size,digest)
 
 def extract(name,archive,dst):

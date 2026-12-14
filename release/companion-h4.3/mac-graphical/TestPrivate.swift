@@ -69,7 +69,7 @@ import Darwin
             "signature_b64":sig.base64EncodedString(),"server_ca_b64":pem1.base64EncodedString(),
             "client_ca_b64":pem2.base64EncodedString()]
         func envelope(_ o:[String:Any]) throws -> PrivateApproval {
-            try PrivateApproval.decode(JSONSerialization.data(withJSONObject:o,options:[.sortedKeys]))
+            try PrivateApproval.decode(JSONSerialization.data(withJSONObject:o,options:[.sortedKeys,.withoutEscapingSlashes]))
         }
         let e=try envelope(object)
         let t=try Ticket.authenticated(e.descriptor,signature:e.signature,release:r,candidate:candidate,challenge:challenge,now:now)
@@ -85,6 +85,9 @@ import Darwin
         denied { _=try envelope(bad) }
         bad=object;bad["schema"]=true
         denied { _=try envelope(bad) }
+        let canonical=try JSONSerialization.data(withJSONObject:object,options:[.sortedKeys,.withoutEscapingSlashes])
+        let duplicated=Data(("{\"schema\":1,"+String(data:canonical,encoding:.utf8)!.dropFirst()).utf8)
+        denied { _=try PrivateApproval.decode(duplicated) }
         denied { _=try Ticket.authenticated(raw,signature:sig,release:r,candidate:candidate,challenge:challenge,now:now+601) }
         let before=try readPrivate(trust.appendingPathComponent("server-ca.pem"),limit:4096)
         guard before==pem1 else { fatalError("overwrite") }

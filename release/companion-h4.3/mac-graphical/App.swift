@@ -286,20 +286,30 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc func requestClicked() {
         guard !busy, let r = release else { return }
         setBusy(true)
-        do {
-            try verifySeed(r, root: root)
-            let candidate = try JSONDecoder().decode(Candidate.self, from: readPrivate(root.appendingPathComponent(r.update + "/candidate-h43.json"), limit: 65536))
-            try candidate.validate(r)
-            let challenge = try Challenge.local(root: root, release: r, candidate: candidate)
-            let panel = NSSavePanel()
-            panel.nameFieldStringValue = "Montara-solicitud.json"
-            panel.title = "Guardar solicitud de sesión"
-            if panel.runModal() == .OK, let url = panel.url {
-                try writeExclusive(try JSONEncoder().encode(challenge), to: url)
-                detail.stringValue = "Comparte la solicitud con el equipo por el canal privado acordado. Después abre la aprobación recibida."
+        detail.stringValue = "Preparando la solicitud…"
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                // No execution of the seed while exporting the existing challenge.
+                let candidate = try JSONDecoder().decode(Candidate.self, from: readPrivate(self.root.appendingPathComponent(r.update + "/candidate-h43.json"), limit: 65536))
+                try candidate.validate(r)
+                let challenge = try Challenge.local(root: self.root, release: r, candidate: candidate)
+                let raw = try JSONEncoder().encode(challenge)
+                DispatchQueue.main.async {
+                    do {
+                        let panel = NSSavePanel()
+                        panel.nameFieldStringValue = "Montara-solicitud.json"
+                        panel.title = "Guardar solicitud de sesión"
+                        if panel.runModal() == .OK, let url = panel.url {
+                            try writeExclusive(raw, to: url)
+                            self.detail.stringValue = "Comparte la solicitud por el canal privado acordado. Después abre la aprobación recibida."
+                        }
+                        self.setBusy(false)
+                    } catch { self.blocked("No se pudo guardar la solicitud. Se conserva tu instalación.") }
+                }
+            } catch {
+                DispatchQueue.main.async { self.blocked("No se pudo preparar la solicitud. Se conserva tu instalación.") }
             }
-            setBusy(false)
-        } catch { blocked("No se pudo preparar la solicitud. Se conserva tu instalación.") }
+        }
     }
     #endif
     @objc func launchClicked() {
@@ -327,7 +337,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 let envelope = try PrivateApproval.decode(readExternalApproval(approved))
                 let data = envelope.descriptor; let sig = envelope.signature
                 let ticket = try Ticket.authenticated(data, signature: sig, release: r, candidate: candidate, challenge: challenge, now: Int(Date().timeIntervalSince1970))
-                try envelope.installAnchors(root: self.root, ticket: ticket)
+                try envelope.validateAnchors(ticket.authority.anchors)
                 #else
                 guard exists(trust.appendingPathComponent("session-approval.json")),
                       exists(trust.appendingPathComponent("session-approval.sig")) else { throw Refusal.unavailable }
@@ -353,6 +363,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 // Check fresh authority again after verification, before the
                 // one exclusive consumption. Never retry even if spawn fails.
                 _ = try Ticket.authenticated(data, signature: sig, release: r, candidate: candidate, challenge: challenge, now: Int(Date().timeIntervalSince1970))
+                #if MONTARA_PRIVATE_QA
+                try envelope.installAnchors(root: self.root, ticket: ticket)
+                #endif
                 let (config,configDigest)=try ticket.seal(root:self.root,fixture:fixture,chosen:chosen)
                 let args = r.args(root: self.root, mode: "session") + [
                     "--approval", "FER_JM_APPROVED_H43_PHYSICAL_MAC_SESSION",

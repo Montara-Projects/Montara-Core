@@ -50,6 +50,11 @@ struct PrivateApproval {
         guard raw.count > 0, raw.count <= 49152 else { throw Refusal.integrity }
         let o = try exactObject(JSONSerialization.jsonObject(with:raw),
             ["schema","descriptor_b64","signature_b64","server_ca_b64","client_ca_b64"])
+        // Exact compact sorted JSON; rejects duplicate keys, alternate
+        // encodings and extra data instead of accepting ambiguous envelopes.
+        guard try JSONSerialization.data(withJSONObject:o,options:[.sortedKeys,.withoutEscapingSlashes]) == raw else {
+            throw Refusal.integrity
+        }
         guard let n=o["schema"] as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(), n.intValue == 1, n.doubleValue == 1 else { throw Refusal.integrity }
         func blob(_ field: String, _ max: Int) throws -> Data {
             guard let s=o[field] as? String, let data=Data(base64Encoded:s),

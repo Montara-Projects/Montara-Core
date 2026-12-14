@@ -12,6 +12,7 @@ import platform
 import plistlib
 import sys
 
+sys.path.insert(0,str(Path(__file__).resolve().parent))
 from assemble import (HERE,RECIPE,SCOPE,need,sha,hexid,read,command,inventory,headroom)
 from private_media import expected_rows
 
