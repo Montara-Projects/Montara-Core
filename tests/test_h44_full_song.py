@@ -1,0 +1,271 @@
+"""#110: metadata-only contract tests, no media processing/packaging/TLS claims."""
+import copy
+from hashlib import sha256
+from pathlib import Path
+import secrets
+import sqlite3
+import tempfile
+import time
+import unittest
+from uuid import uuid4
+
+from montara_core.application.identity import OIDCSettings, Session
+from montara_core.application.network_admission import NetworkAdmission
+from montara_core.bootstrap.config import Config
+from montara_core.bootstrap.core import build_core
+from montara_core.domain.channel import CAPABILITIES,LIFECYCLE,ChannelDenied
+from montara_core.domain.companion import (
+    FRAME_CAPABILITY, FRAME_PROFILE, MAX_CANDIDATE_BYTES, SONG_CAPABILITY,
+    SONG_FRAME_PROFILE, SONG_MAX_CANDIDATE_BYTES, envelope_digest)
+from montara_core.domain.mix import MIX_CAPABILITY,MIX_PROFILE,MAX_MIX_BYTES,SONG_PROFILE,SONG_MAX_MIX_BYTES,window
+from montara_core.domain.projects import InvalidValue
+from montara_core.domain.jobs import TransitionError
+from montara_core.adapters.sqlite_publication import SQLitePublicationStore
+
+ORIGIN="https://owner.test"
+ENV="h43-physical"
+ISSUER="https://issuer.test"
+LEGACY=sorted(CAPABILITIES|{LIFECYCLE,MIX_CAPABILITY,FRAME_CAPABILITY})
+SONG=sorted(set(LEGACY)|{SONG_CAPABILITY})
+MIB=1024**2
+GIB=1024**3
+
+
+class FixtureIssuer:
+    """Trusted port double: tests requested expiry and registry, not X.509."""
+    def __init__(self):
+        self.leaves={}
+        self.requests=[]
+    def inspect(self,csr):
+        return sha256(csr.encode("ascii")).hexdigest()
+    def issue(self,csr,*,now,expires_at):
+        self.requests.append(expires_at-now)
+        fp=sha256(("leaf"+csr).encode("ascii")).hexdigest()
+        pem="fixture "+fp
+        self.leaves[pem]=(fp,now-60,expires_at)
+        return {"certificate":pem,"certificate_sha256":fp,"spki_sha256":self.inspect(csr),"expires_at":expires_at}
+
+
+class Transport:
+    """IPC boundary double. No claim of kernel enforcement."""
+    def __init__(self):
+        self.events=[]
+    def call(self,op,event,*,deadline):
+        self.events.append((op,copy.deepcopy(event)))
+
+
+class FullSongTests(unittest.TestCase):
+    def setUp(self):
+        tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root=Path(tmp.name)
+        self.path=root/"core.db"
+        settings=OIDCSettings(ISSUER,ISSUER+"/auth",ISSUER+"/token",ISSUER+"/jwks",
+            "fixture",root/"unused",ORIGIN)
+        self.config=Config(sqlite_path=self.path,oidc=settings)
+        self.issuer=FixtureIssuer()
+        self.core=self.build()
+        self.owner=self.core.identity.resolve_identity(ISSUER,"owner")
+        self.session=Session(self.owner,time.monotonic()+3600,secrets.token_urlsafe(32))
+        self.project=self.core.projects.create_project(self.owner,"fixture").id
+        self.cert,self.scope,self.approved=self.link()
+        self.other=self.core.identity.resolve_identity(ISSUER,"other")
+        self.other_session=Session(self.other,time.monotonic()+3600,secrets.token_urlsafe(32))
+        self.foreign=self.core.projects.create_project(self.other,"other").id
+
+    def build(self,scopes=(),ttl=86400):
+        return build_core(self.config,enable_companion=True,enable_channel=True,
+            enable_lifecycle=True,enable_frame_recipes=True,enable_mix=True,
+            certificate_issuer=self.issuer,pairing_environment=ENV,
+            song_scopes=scopes,credential_ttl=ttl)
+
+    def post(self,operation,body):
+        return self.core.pairing.browser_request(self.session,operation,body)
+
+    def link(self,rotate=None):
+        inv=self.post("invite",{"project_id":self.project,"rotate_device_id":rotate,"consent":True})
+        csr="fixture-csr-"+str(uuid4())
+        confirmation=secrets.token_urlsafe(32)
+        approved=self.post("invite-approve",{"invitation":inv["invitation"],"csr":csr,
+            "csr_sha256":sha256(csr.encode()).hexdigest(),
+            "confirmation_sha256":sha256(confirmation.encode()).hexdigest(),"consent":True})
+        fp=approved["certificate_sha256"]
+        result=self.core.channel.dispatch(fp,"pair-confirm",{"nonce":str(uuid4()),
+            "code":inv["invitation"],"confirmation":confirmation})
+        self.assertEqual(result["scope"],inv["scope"])
+        return fp,inv["scope"],approved
+
+    def message(self,op,caps=SONG,**body):
+        return {"nonce":str(uuid4()),"issued_at":int(time.time()),"capabilities":caps,
+                **({"protocol_min":1,"protocol_max":1} if op=="hello" else {"protocol":1}),**body}
+    def device(self,op,caps=SONG,**body):
+        return self.core.channel.dispatch(self.cert,op,self.message(op,caps,**body))
+
+    def original(self,kind,size,caps=SONG,selection=None):
+        return self.device("register-original",caps,selection_id=selection or str(uuid4()),
+            kind=kind,role="original",sha256="a"*64,size_bytes=size,consent=True)
+
+    def promote(self,historical):
+        self.core=self.build(((self.owner,self.project,self.scope["device"],historical),),604800)
+
+    def save_mix(self,tracks,parent=None,*,song=True):
+        return self.post("save-mix-recipe",{"project_id":self.project,"expected_revision":parent,
+            "device_id":self.scope["device"],"song_start_sample":1 if song else 0,
+            "sample_count":37440000 if song else 288000,
+            "tracks":[{"representation_id":t["representation_id"],"role":r,
+                       "offset_samples":1 if song else 0,"fader_db":0,"mute":False}
+                      for t,r in zip(tracks,("bass","keys"))],"consent":True})
+
+    def start(self,revision,*,mix,caps):
+        key="h42-"+str(uuid4())
+        self.device("hello",caps)
+        job=self.post("create-mix-job" if mix else "create-job",
+            {"project_id":self.project,"key":key,
+             ("mix_revision_id" if mix else "recipe_id"):revision["id"],"consent":True})
+        ref=self.post("claim",{"job_id":job["id"],"consent":True})
+        self.post("assign",{"device_id":self.scope["device"],"ref":ref,"request_id":key,"consent":True})
+        grant=self.device("issue-execution",caps,ref=ref,request_id=key)
+        env=grant["envelope"]
+        self.assertEqual(self.device("authorize-execution",caps,ref=ref,grant=grant["grant"],
+            envelope_sha256=envelope_digest(env)),env)
+        return ref,key,grant
+
+    def finish_mix(self,revision,caps):
+        ref,key,grant=self.start(revision,mix=True,caps=caps)
+        p=revision["plan"]
+        manifest={"schema":1,"profile":p["profile"],"mix_revision_id":revision["id"],
+            "mix_plan_sha256":revision["mix_plan_sha256"],"mixer_revision":p["mixer_revision"],
+            "wrapper_revision":p["wrapper_revision"],"master":{"sha256":"b"*64,
+            "size_bytes":p["sample_count"]*8+44,"sample_rate":48000,"channels":2,
+            "frames":p["sample_count"],"sample_width":4,"codec":"pcm_f32le"},
+            "meter":{"integrated_lufs":-15,"true_peak_dbfs":-2,"target_lufs":-15,"ceiling_dbfs":-1},
+            "applied_controls_sha256":"c"*64}
+        receipt=self.device("commit",caps,ref=ref,grant=grant["grant"],
+            envelope_sha256=envelope_digest(grant["envelope"]),candidate_manifest=manifest,location_id=str(uuid4()))
+        return ref,key,grant["envelope"],receipt
+
+    def read_receipt(self,ref,key,caps):
+        grant=self.device("issue-receipt",caps,ref=ref,request_id=key)["grant"]
+        return self.device("read-receipt",caps,ref=ref,grant=grant)
+
+    def test_full_song_preserves_legacy_and_limits(self):
+        self.assertEqual(self.issuer.requests,[86400])
+        historical=[self.original(k,1000,LEGACY) for k in ("video","video","audio","audio")]
+        old=self.save_mix(historical[2:],song=False)
+        old_ref,old_key,old_env,old_receipt=self.finish_mix(old,LEGACY)
+        self.assertEqual(old_env["max_candidate_bytes"],MAX_MIX_BYTES)
+        self.promote(4000)
+        self.assertEqual(self.read_receipt(old_ref,old_key,LEGACY),old_receipt)
+        self.assertEqual(self.post("get-mix-recipe",{"project_id":self.project,"mix_revision_id":old["id"],"consent":True})["plan"],old["plan"])
+        self.assertEqual(self.device("hello")["capabilities"],SONG)
+        sel=str(uuid4())
+        video=self.original("video",2*GIB,selection=sel)
+        self.assertEqual(self.original("video",2*GIB,selection=sel),video)
+        with self.assertRaises(TransitionError):
+            self.original("video",2*GIB+1,selection=sel)
+        own=[video,self.original("video",2*GIB),self.original("audio",240*MIB),self.original("audio",240*MIB)]
+        with self.assertRaises(TransitionError):
+            self.original("audio",1)
+        with self.assertRaises(InvalidValue):
+            self.original("audio",2**32)
+        new=self.save_mix(own[2:],old["id"])
+        self.assertEqual(new["plan"]["profile"],SONG_PROFILE)
+        self.assertEqual(new["plan"]["sample_count"],37440000)
+        with self.assertRaises(InvalidValue):
+            window(1,37440000)
+        self.device("hello",LEGACY)
+        with self.assertRaises(ChannelDenied):
+            self.post("create-mix-job",{"project_id":self.project,"key":"denied","mix_revision_id":new["id"],"consent":True})
+        ref,key,env,receipt=self.finish_mix(new,SONG)
+        self.assertEqual(env["max_candidate_bytes"],SONG_MAX_MIX_BYTES)
+        self.assertEqual(env["profile"],SONG_PROFILE)
+        with self.assertRaises(ChannelDenied):
+            self.read_receipt(ref,key,LEGACY)
+        master=receipt["binding"]["representation_id"]
+        # A long source endpoint beyond song length is legal; exact frames and
+        # physical coverage remain Companion/Engine responsibilities.
+        shots=[{"representation_id":own[i%2]["representation_id"],"song_start_frame":i*100,
+                "source_start_frame":30000+i*100,"frame_count":100} for i in range(234)]
+        body={"project_id":self.project,"expected_revision":None,"master":master,"shots":shots,"consent":True}
+        recipe=self.post("save-frame-recipe",body)
+        self.assertEqual(len(recipe["shots"]),234)
+        oversized=[{"representation_id":own[i%2]["representation_id"],"song_start_frame":i*23,
+                    "source_start_frame":30000+i*23,"frame_count":23 if i<999 else 423} for i in range(1000)]
+        with self.assertRaises(InvalidValue):
+            self.post("save-frame-recipe",{**body,"expected_revision":recipe["id"],"shots":oversized})
+        self.assertEqual(self.core.media.get_latest_recipe(self.owner,self.project).id,recipe["id"])
+        preview=self.device("read-preview",recipe_revision_id=recipe["id"])
+        self.assertEqual(preview["snapshot"]["master_representation_id"],master)
+        with self.assertRaises(ChannelDenied):
+            self.device("read-preview",LEGACY,recipe_revision_id=recipe["id"])
+        ref2,key2,grant=self.start(recipe,mix=False,caps=SONG)
+        export=grant["envelope"]
+        self.assertEqual(export["profile"],SONG_FRAME_PROFILE)
+        self.assertEqual(export["max_candidate_bytes"],SONG_MAX_CANDIDATE_BYTES)
+        self.assertEqual(export["snapshot"],preview["snapshot"])
+        sem=export["snapshot"]["stage_semantics"]
+        from montara_core.domain.jobs import AttemptRef
+        def manifest(size):
+            return SQLitePublicationStore._expected_metadata(AttemptRef(**ref2),export["snapshot"],"d"*64,size,sem["engine_version"],sem["engine_revision"])
+        args={"ref":ref2,"grant":grant["grant"],"envelope_sha256":envelope_digest(export),"location_id":str(uuid4())}
+        with self.assertRaises(TransitionError):
+            self.device("commit",candidate_manifest=manifest(2*GIB+1),**args)
+        final=self.device("commit",candidate_manifest=manifest(GIB),**args)
+        self.assertEqual(final["size_bytes"],GIB)
+        self.assertEqual(self.read_receipt(ref2,key2,SONG),final)
+        self.assertEqual(self.read_receipt(old_ref,old_key,LEGACY),old_receipt)
+
+    def test_seven_day_exact_same_device(self):
+        self.promote(0)
+        old=self.cert
+        self.cert,scope,approved=self.link(self.scope["device"])
+        self.assertEqual(scope,self.scope)
+        self.assertEqual(self.issuer.requests,[86400,604800])
+        self.assertEqual(self.device("hello")["scope"],scope)
+        with self.assertRaises(ChannelDenied):
+            self.core.channel.dispatch(old,"hello",self.message("hello"))
+
+    def test_persistent_session_one_shot_idle_replacement_and_restart(self):
+        self.promote(0)
+        transport=Transport()
+        now=int(time.time())
+        def make():
+            profile={"schema":1,"window_id":str(uuid4()),"ingress":"exclusive-vpc-v1",
+                "plans":[{"owner":self.owner,"project":self.project,"association_id":str(uuid4()),
+                          "mode":"existing","device_id":self.scope["device"]}]}
+            return NetworkAdmission(self.core,profile,close_at=None,ca_until=now+100000,
+                server_until=now+50000,transport=transport,inspect_leaf=self.issuer.leaves.__getitem__,
+                service_mode="persistent-v1",session_seconds=28800)
+        net=make()
+        def ticket():
+            context=net.context(self.session,{"project_id":self.project})
+            context.pop("challenge_until")
+            return {**context,"consent":True}
+        def admit(body):
+            return net.admit(self.session,body,"8.8.8.8")
+        with self.assertRaises(ChannelDenied):
+            net.dispatch(self.cert,"hello",self.message("hello"))
+        body=ticket()
+        pending=admit(body)
+        self.assertGreater(pending["session_until"],now+3600)
+        self.assertLessEqual(pending["session_until"],now+28805)
+        with self.assertRaises(ChannelDenied):
+            admit(body)
+        self.assertEqual(net.dispatch(self.cert,"hello",self.message("hello"))["scope"],self.scope)
+        self.assertEqual(transport.events[-1][1]["session_until"],pending["session_until"])
+        next_body=ticket()
+        admit(next_body)
+        self.assertEqual([x[0] for x in transport.events[-2:]],["retire","admit"])
+        net.dispatch(self.cert,"hello",self.message("hello"))
+        with self.assertRaises(ChannelDenied):
+            net.persistent_browser(self.session,"invite",{"project_id":self.project,"rotate_device_id":self.scope["device"],"consent":True})
+        # New process-generation model: no old active lease or challenge.
+        next_net=make()
+        with self.assertRaises(ChannelDenied):
+            next_net.dispatch(self.cert,"hello",self.message("hello"))
+        with self.assertRaises(ChannelDenied):
+            next_net.admit(self.session,next_body,"8.8.8.8")
+
+
+if __name__=="__main__":
+    unittest.main()
