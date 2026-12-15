@@ -1,0 +1,22 @@
+name: Full-song leaf policy differential
+on:
+  push:
+    branches: ['efrain-007/full-song-issuer']
+    paths:
+      - 'experiments/remote_h39_credentials/issuer.py'
+      - 'experiments/remote_h39_pilot/persistent_issuer.py'
+      - 'tests/full_song/test_efrain_leaf_policy.py'
+      - '.github/workflows/full-song-issuer-delta.yml'
+permissions:
+  contents: read
+jobs:
+  leaf:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: |
+          python3 -m pip install --only-binary=:all: cryptography==50.0.2 cffi==2.1.1 pycparser==3.12
+          python3 -I -B tests/full_song/test_efrain_leaf_policy.py
