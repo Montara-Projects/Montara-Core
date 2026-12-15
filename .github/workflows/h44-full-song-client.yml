@@ -1,0 +1,21 @@
+name: Full-song client differential
+on:
+  push:
+    branches: [compi-006/full-song-client]
+    paths:
+      - 'experiments/companion_h4_2/song_range.py'
+      - 'experiments/companion_h4_2/test_song_range.py'
+      - '.github/workflows/h44-full-song-client.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  range-boundaries:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m unittest -v test_song_range
+        working-directory: experiments/companion_h4_2
