@@ -16,7 +16,7 @@ import webbrowser
 
 from client import check,uuid4_value,sha_value,remote_service_option,validate_remote_endpoint
 from lifecycle import private,installation_lock,ensure_idle_reservations
-from local import regular,hash_stream,mkdir_at,sync_dir,locator
+from local import regular,hash_stream,mkdir_at,sync_dir,locator,song_budget,SONG_CAPABILITY
 from composition import (accepted_bridge,FrameAdapter,IntegratedCeremony,
                          loopback_server,file_sha,git_blob)
 from mix_session import MixWorker,check_mix_admission_paths
@@ -34,6 +34,9 @@ MODULE_BLOBS={"zucker_engine":"69a9763191bea81f29de35e50384e59d053e5b97",
               "pcm_wav":"ce12e039bc7a984b15017df8bd5af13665202058"}
 CONFIG_FIELDS={"schema","platform","environment","owner","project","origin","host","port",
                "service_name","service_port","close_at","anchors","sources"}
+PERSISTENT="persistent-v1"
+SONG_KEYS={"service_mode","leaf_policy","original_budget","service_until"}
+SONG_MODULE_BLOBS={**MODULE_BLOBS,"zucker_engine":"87a1a4ef730ede206ce57b05534cf2c332e79745"}
 
 def fields(value,keys):return type(value) is dict and set(value)==set(keys)
 
@@ -43,6 +46,14 @@ def config_shape(value,now,*,target):
     schema=value.get("schema")
     mode=value.get("mode","initial")
     expected=CONFIG_FIELDS|({"association_id","mode"} if schema==2 else set())|({"device_id"} if mode=="existing" else set())
+    song=value.get("service_mode")==PERSISTENT
+    if song:
+        expected|=SONG_KEYS
+        check(schema==2 and mode=="existing" and value["leaf_policy"]=="leaf-7d-v1" and
+              type(value["service_until"]) is int and value["service_until"]>now+360 and
+              value["close_at"] is None and value["sources"]==[],"trusted persistent profile")
+        song_budget(value["original_budget"])
+        check("admission" not in value,"persistent generation supplied only by Core")
     if "admission" in value:
         admission=value["admission"]
         check(target=="darwin" and schema==2 and fields(admission,{"window_id","nonce"}) and
@@ -59,7 +70,7 @@ def config_shape(value,now,*,target):
     check(u.scheme=="https" and bool(u.hostname) and u.username is None and u.password is None and
           origin=="https://"+u.netloc and not u.path and not u.query and not u.fragment,
           "exact HTTPS origin")
-    check(type(value["close_at"]) is int and now+360<value["close_at"]<=now+3600,"physical window")
+    if not song:check(type(value["close_at"]) is int and now+360<value["close_at"]<=now+3600,"physical window")
     if "pilot_endpoint" in value:
         check(type(value["pilot_endpoint"]) is str and bool(value["pilot_endpoint"]) and
               value["service_name"]==PILOT_NAME and value["service_port"]==PILOT_PORT and
@@ -71,7 +82,7 @@ def config_shape(value,now,*,target):
           all(fields(v,{"pem_sha256","der_sha256"}) and all(sha_value(x) for x in v.values()) for v in anchors.values()) and
           anchors["server-ca.pem"]["der_sha256"]!=anchors["client-ca.pem"]["der_sha256"],"distinct CA pins")
     rows=value["sources"]
-    check(type(rows) is list and len(rows)==4 and
+    if not song:check(type(rows) is list and len(rows)==4 and
           all(fields(r,{"path","kind","sha256","size_bytes"}) and type(r["path"]) is str and
               sha_value(r["sha256"]) and type(r["size_bytes"]) is int and 0<r["size_bytes"]<=MAX_SOURCE for r in rows) and
           tuple(r["kind"] for r in rows)==KINDS and sum(r["size_bytes"] for r in rows)<=MAX_TOTAL,
@@ -163,14 +174,19 @@ class NativePhysical:
         self.folder=self.profiles.path/(association or "h43-physical")
         self.export=root/("export-"+association if association else "h43-export")
         self.environment=config["environment"];self.origin=config["origin"]
-        self.host,self.port,self.close_at=config["host"],config["port"],config["close_at"]
+        self.song_enabled=config.get("service_mode")==PERSISTENT
+        self.original_budget=config.get("original_budget",8*1024**3)
+        self.leaf_policy=config.get("leaf_policy","leaf-24h-v1")
+        self.host,self.port=config["host"],config["port"]
+        self.close_at=min(int(time.time())+900,config["service_until"]) if self.song_enabled else config["close_at"]
+        self.session_until=None;self.admission_ticket=None;self.source_meta=None
         self.owner,self.project=config["owner"],config["project"]
         self.admission_context=None
         if "admission" in config:
             self.admission_context={"window_id":config["admission"]["window_id"],"owner":self.owner,
                 "project":self.project,"association_id":config["association_id"],"mode":self.mode,
                 "device_id":config.get("device_id")}
-        self.sources=checked_sources(config["sources"])
+        self.sources=() if self.song_enabled else checked_sources(config["sources"])
         # Stable state/lock, same local volume, no fallback on publication.
         private_file(self.state/"companion.lock")
         check((self.state/"companion.lock").stat().st_size==1 and
@@ -190,7 +206,7 @@ class NativePhysical:
         check(self.mode=="existing","explicit existing association")
         folder=private(self.folder);export=private(self.export)
         profile=CredentialProfile(folder.path,self.state,self.trust/"server-ca.pem",
-                                  self.trust/"client-ca.pem",self.service)
+                                  self.trust/"client-ca.pem",self.service,leaf_policy=self.leaf_policy)
         selected,scope=profile.selected()
         expected={"owner":self.owner,"project":self.project,"device":self.config["device_id"],
                   "origin":self.origin,"environment":self.environment}
@@ -201,19 +217,63 @@ class NativePhysical:
               export.identity[0]==self.root.identity[0],"existing destination identity")
         return profile,selected,scope
 
+    def persistent_context(self):
+        check(self.song_enabled,"explicit persistent mode")
+        return {"service_mode":PERSISTENT,"owner":self.owner,"project":self.project,
+                "association_id":self.config["association_id"],"mode":"existing",
+                "device_id":self.config["device_id"]}
+
     def resume(self,body):
         from integrated_client import IntegratedClient,MIX_CAP
-        check(body=={"owner":self.owner,"project":self.project} and self.close_at-time.time()>360,
-              "existing explicit owner/project/window")
+        check(self.close_at-time.time()>360,"existing explicit owner/project/window")
+        expected={"owner":self.owner,"project":self.project}
+        if self.song_enabled:
+            check(fields(body,{"owner","project","admission"}) and
+                  {k:body[k] for k in expected}==expected and self.admission_ticket is None,
+                  "explicit persistent admission")
+            ticket=body["admission"]
+            now=int(time.time())
+            check(fields(ticket,{"service_mode","window_id","association_id","device_id","challenge","challenge_until","session_until"}) and
+                  ticket["service_mode"]==PERSISTENT and uuid4_value(ticket["window_id"]) and
+                  ticket["association_id"]==self.config["association_id"] and ticket["device_id"]==self.config["device_id"] and
+                  sha_value(ticket["challenge"]) and type(ticket["challenge_until"]) is int and
+                  now<ticket["challenge_until"]<=now+300 and type(ticket["session_until"]) is int and
+                  now+360<ticket["session_until"]<=min(now+28800,self.config["service_until"]),
+                  "persistent ticket scope or horizon")
+            self.admission_ticket=dict(ticket)
+        else:check(body==expected,"existing explicit owner/project")
         with installation_lock(private(self.state)):
             window_anchors(self.trust,self.config["anchors"],self.close_at)
             profile,folder,scope=self.existing_profile()
+            until=self.close_at
+            if self.song_enabled:
+                from cryptography import x509
+                from credentials import trusted_pem
+                until=self.admission_ticket["session_until"]
+                leaf=x509.load_pem_x509_certificate((folder/"device.crt").read_bytes())
+                bounds=[int(leaf.not_valid_after_utc.timestamp())]
+                for name in ("server-ca.pem","client-ca.pem"):
+                    ca=x509.load_pem_x509_certificate(trusted_pem(self.trust/name))
+                    bounds.append(int(ca.not_valid_after_utc.timestamp()))
+                check(until<=min(bounds),"session exceeds selected authority")
             peer=IntegratedClient(self.host,self.port,self.trust/"server-ca.pem",folder/"device.crt",
                                   folder/"device.key",scope,timeout=5,remote_service=self.service,
-                                  mix_enabled=True,close_at=self.close_at)
-            check(peer.hello()["scope"]==scope and MIX_CAP in peer.negotiated,"existing device not active")
+                                  mix_enabled=True,close_at=until,song_enabled=self.song_enabled,original_budget=self.original_budget)
+            check(peer.hello()["scope"]==scope and MIX_CAP in peer.negotiated and
+                  (not self.song_enabled or SONG_CAPABILITY in peer.negotiated),"existing device not active")
             self.profile,self.scope=profile,scope
+            if self.song_enabled:
+                check(time.time()<until-5,"session expired during hello")
+                self.close_at=self.session_until=until
         return scope
+
+    def select_song(self,adapter):
+        check(self.song_enabled and self.scope is not None and self.session_until is not None,"active song session required")
+        from song_selection import select_song_sources
+        result=select_song_sources(self,adapter)
+        if result is None:return None
+        self.sources,self.source_meta=result
+        return {"sources":self.source_meta,"budget_bytes":self.original_budget}
 
     def fresh(self):
         check(self.mode=="initial","new association requires initial mode")
@@ -259,7 +319,7 @@ def run(physical,accepted,adapter,worker,h41_folder,h42_folder,*,browser_open=No
     ceremony=IntegratedCeremony(accepted,base,sources=physical.sources,frame_adapter=adapter,mix_worker=worker,
                                 physical_environment=physical.environment)
     with loopback_server(accepted,ceremony,h41_folder,h42_folder,key=key,origin=physical.origin,
-                         native_platform=sys.platform,source_labels=tuple(row[0].name for row in physical.sources)) as server:
+                         native_platform=sys.platform,source_labels=None if physical.song_enabled else tuple(row[0].name for row in physical.sources)) as server:
         server.timeout=1
         check((browser_open or webbrowser.open)("http://127.0.0.1:"+str(server.server_port)+"/#"+key.hex()+"-"+channel,new=1),"local browser refused")
         print("H43_LOCAL_READY; autoriza en Montara; no cierres Companion.",flush=True)
@@ -270,6 +330,8 @@ def run(physical,accepted,adapter,worker,h41_folder,h42_folder,*,browser_open=No
                 if delivery is None:delivery=time.monotonic()+20
                 if time.monotonic()>delivery:break
             server.handle_request()
+        if ceremony.slice is not None and not ceremony.slice.preview.closed:
+            ceremony.slice.preview.close()
         if ceremony.phase not in ("result","delivered"):
             waiting=ceremony.waiting_stop(first)
             failure=server.rpc.failure or getattr(base,"failure",None) or accepted.stop_body(ceremony.phase,waiting or "UNEXPECTED")

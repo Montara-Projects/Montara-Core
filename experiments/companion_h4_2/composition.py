@@ -210,6 +210,11 @@ class IntegratedCeremony:
         self.slice=FrameSlice(self.channel,frame,preview,export_consent=lambda:True,mix=mix,mix_consent=lambda:True,
                               existing=existing,managed=self.environment=="h43-physical")
         out={"scope":scope,"representations":rows}
+        if self.song_enabled:
+            check(len(self.sources)==4 and len(p.source_meta)==4,"exact local selection")
+            out["song"]={"profile":"full-song-v1","budget_bytes":p.original_budget,
+                         "sources":[{**{k:r[k] for k in ("representation_id","sha256","size_bytes","kind")},
+                                     "units":m["units"]} for r,m in zip(rows,p.source_meta,strict=True)]}
         if existing:out["recovery"]=self.slice.reopen_work()
         return out
     def dispatch(self,packet):
@@ -218,6 +223,7 @@ class IntegratedCeremony:
             reply=self.base.dispatch(packet)
             if getattr(self.base.p,"mode","initial")=="existing":
                 reply["body"]["mode"]="existing"
+            if self.song_enabled:reply["body"]["persistent_context"]=self.base.p.persistent_context()
             cutoff=getattr(self.base.p,"close_at",None)
             if type(cutoff) is int and reply["body"].get("link_until")==cutoff-330:
                 reply["body"]["operation_until"]=cutoff-5
@@ -233,8 +239,16 @@ class IntegratedCeremony:
                 self.base.phase="confirming"
                 scope=self.base.p.resume(packet["body"])
                 self.base.phase="active"
+                if self.song_enabled:
+                    return self.accepted.message(self.channel,"active-persistent",{"scope":scope,"window_id":self.base.p.admission_ticket["window_id"],"session_until":self.base.p.session_until})
                 return self.accepted.message(self.channel,"active",scope)
             check(packet.get("type") not in {"probe","invite","certificate"},"existing cannot invite")
+        if self.song_enabled and self.base.phase=="active" and packet.get("type")=="select-song":
+            check(packet==self.accepted.message(self.channel,"select-song",{"scope":self.base.p.scope}),"song picker scope")
+            result=self.base.p.select_song(self.frame_adapter)
+            if result is None:return self.accepted.message(self.channel,"selection-cancelled",{})
+            self.sources=tuple(self.base.p.sources)
+            return self.accepted.message(self.channel,"song-selected",result)
         if self.base.phase=="active" and packet.get("type")=="prepare-av":
             check(packet==self.accepted.message(self.channel,"prepare-av",{"scope":self.base.p.scope}),"media scope")
             self.base.phase="registering"
