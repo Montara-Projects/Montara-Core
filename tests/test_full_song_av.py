@@ -1,5 +1,4 @@
 """Full-song delta only: no Mixer DSP, renderer, install or network."""
-import hashlib
 import importlib.util
 from fractions import Fraction
 from pathlib import Path
@@ -58,7 +57,7 @@ class FullSongAVTests(unittest.TestCase):
             with wave.open(str(source), "wb") as w:
                 w.setnchannels(1); w.setsampwidth(2); w.setframerate(48000)
                 w.writeframes(struct.pack("<240h", *samples))
-            for n, (start, overlap, delay) in enumerate(((3, 73, 7), (0, 0, 50000))):
+            for n, (start, overlap, delay) in enumerate(((3, 73, 7), (0, 0, 50000), (5, 175, 0))):
                 out = root / f"out{n}.wav"
                 command = mix.song_window_command(shutil.which("ffmpeg"), source, start,
                                                    overlap, delay, 48000, 1, out)
@@ -73,6 +72,48 @@ class FullSongAVTests(unittest.TestCase):
                 if overlap:
                     expected[delay:delay+overlap] = [s/32768 for s in samples[start:start+overlap]]
                 self.assertEqual(actual, tuple(expected))
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "FFmpeg needed only for tiny sample extraction")
+    def test_stereo_pcm24_fractional_millisecond_exact(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            source, out = root/"source.wav", root/"out.wav"
+            samples = [((i * 199993) % 16000001) - 8000000 for i in range(480)]
+            with wave.open(str(source), "wb") as w:
+                w.setnchannels(2); w.setsampwidth(3); w.setframerate(48000)
+                w.writeframes(b"".join(v.to_bytes(3, "little", signed=True) for v in samples))
+            start, overlap, delay, count = 9, 211, 13, 49600  # 31 frames; not a 0.1s grid
+            subprocess.run(mix.song_window_command(shutil.which("ffmpeg"), source, start,
+                overlap, delay, count, 2, out), check=True, timeout=15)
+            info = pcm_master_info(out)
+            self.assertEqual((info["frames"], info["channels"], info["codec"]),
+                             (count, 2, "pcm_f32le"))
+            raw = subprocess.check_output([shutil.which("ffmpeg"), "-v", "error", "-i",
+                                           str(out), "-f", "f32le", "-"], timeout=15)
+            wanted = [0.0] * (2 * count)
+            wanted[2*delay:2*(delay+overlap)] = [
+                v / 8388608 for v in samples[2*start:2*(start+overlap)]]
+            self.assertEqual(struct.unpack(f"<{2*count}f", raw), tuple(wanted))
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"),
+                         "FFmpeg/ffprobe needed only for small prefix probe")
+    def test_actual_prefix_probe_with_next_frame_and_no_full_source_decode(self):
+        # Exercise only the new prefix IO path (150 frames, no Engine export).
+        with tempfile.TemporaryDirectory() as d:
+            source = Path(d)/"camera.mp4"
+            subprocess.run([shutil.which("ffmpeg"), "-v", "error", "-f", "lavfi",
+                "-i", "color=c=red:s=320x240:r=30", "-t", "5", "-c:v", "libx264",
+                "-pix_fmt", "yuv420p", str(source)], check=True, timeout=15)
+            with patch.object(engine, "_probe", wraps=engine._probe) as probe:
+                pts, tb = engine._check_camera(source, None, exact_end_frame=31,
+                                                song_timeout=15)
+                self.assertEqual(len(pts), 32)
+                self.assertEqual(pts[-1]*tb, Fraction(31,30))
+                self.assertIn("%+4", probe.call_args.args)
+            prefix = engine._probe(source, "-select_streams", "v:0", "-read_intervals", "%+4",
+                                   "-show_frames", "-show_entries", "frame=best_effort_timestamp")
+            self.assertGreaterEqual(len(prefix["frames"]), 32)
+            self.assertLess(len(prefix["frames"]), 150)
 
     def test_master_manifest_profile_binding_and_size_before_identity(self):
         p = plan()
