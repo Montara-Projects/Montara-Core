@@ -317,6 +317,7 @@ class SongPreviewSession(PreviewSession):
                     names.append(filename)
                     meta.append({**{k:source[k] for k in ("representation_id","sha256","size_bytes","kind")},"mime":mime,"url":url})
                 check(allowed() and self.authority(request)==authority,"song preview final authority")
+                check(self._allowed(job),"song preview stopped before publication")
                 view.authorize_ready()
                 job.update(view=view,authority=authority,meta=meta,names=names,status="ready")
         except Exception:
@@ -425,7 +426,7 @@ def preview_handler(base,*,view_provider=None):
             try:
                 token,header=media_request(self.headers,self.server.server_port,self.path)
                 view=view_provider()
-                check(view is not None,"preview unavailable")
+                if view is None:raise RangeDenied("preview unavailable")
                 reader=view.acquire(token,header)
             except RangeUnsatisfiable as exc:
                 self.send_response(416);self.send_header("Content-Range","bytes */"+str(exc.size))

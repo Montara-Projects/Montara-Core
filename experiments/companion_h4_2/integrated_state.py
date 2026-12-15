@@ -67,10 +67,11 @@ class IntegratedState(State):
         return rows
 
     def append_song_originals(self,sources,export,peer):
-        """Under installation lock, append exactly four preflighted originals.
+        """Under installation lock, precommit all four selection IDs.
 
-        Existing complete journals are never overwritten. An uncertain partial
-        registration fences this operation; do not generate replacement IDs.
+        Individual register-original is idempotent on its exact selection ID.
+        A lost ACK is reconciled with that ID, not a new one. Historic pairs
+        and previous attempts remain untouched.
         """
         from pathlib import Path
         from uuid import uuid4
@@ -82,40 +83,74 @@ class IntegratedState(State):
         dest=private(export)
         check(read(self.root,"destination.json")=={"root":str(dest.path),"identity":list(dest.identity)}
               and dest.identity[0]==self.install.identity[0],"existing destination")
-        files=list(self.selections.path.iterdir())
-        names={p.name for p in files}
-        check(len(names) in (8,16) and all(p.suffix in (".json",".registered") and uuid4_value(p.stem) for p in files)
-              and {p.stem for p in files if p.suffix==".json"}=={p.stem for p in files if p.suffix==".registered"},
-              "existing selection reconciliation required")
         check(len(sources)==4 and tuple(s[1] for s in sources)==("video","video","audio","audio")
+              and all(type(s[3]) is int and s[3]>0 for s in sources)
               and sum(s[3] for s in sources)<=self.original_budget,"song selection budget")
-        old=[read(self.selections,p.name) for p in files if p.suffix==".json"]
-        paths={Path(x["root"])/x["filename"] for x in old}
-        selected=[Path(x[0]) for x in sources]
-        check(len(set(selected))==4,"distinct source paths")
-        overlap=set(selected)&paths
-        if overlap:
-            check(len(overlap)==4,"mixed historical/new selection denied")
-            return self.reopen_originals(sources,export)
-        check(len(names)==8,"first song catalogue quota exhausted")
-        # Validate all four exact bytes and directory identities before the first
-        # append. State.selection/register repeat the mandatory identity check.
+        selected=[];paths=set();identities=set()
+        from local import file_identity
         for path,kind,digest,size in sources:
-            root=Root(Path(path).parent)
+            path=Path(path)
+            check(path.is_absolute() and path.resolve(strict=True)==path and path not in paths,
+                  "canonical distinct selected original")
+            check(path.suffix.lower() in ({".mp4",".mov"} if kind=="video" else {".wav"}),"song source format")
+            root=Root(path.parent)
             limit=min(self.original_budget,2**32+7) if kind=="audio" else self.original_budget
-            with root.open() as fd,regular(fd,locator(Path(path).name)) as stream:
-                check(hash_stream(stream,limit=limit)==(digest,size),"song source changed")
-        rows=[]
-        for path,kind,digest,size in sources:
-            sel=str(uuid4())
-            local=self.selection(sel,Path(path),kind,True)
-            check((local["sha256"],local["size_bytes"])==(digest,size),"song selection changed")
-            reg=self.register(peer,sel)
+            with root.open() as fd,regular(fd,locator(path.name)) as stream:
+                identity=tuple(file_identity(stream))
+                check(identity not in identities and hash_stream(stream,limit=limit)==(digest,size),"song source changed")
+                identities.add(identity)
+            paths.add(path)
+            selected.append({"root":str(root.path),"identity":list(root.identity),"filename":path.name,
+                             "kind":kind,"sha256":digest,"size_bytes":size})
+        files=list(self.selections.path.iterdir())
+        check(all(p.suffix in (".json",".registered") and uuid4_value(p.stem) for p in files),
+              "unexpected selection journals")
+        present={p.stem for p in files if p.suffix==".json"}
+        registered={p.stem for p in files if p.suffix==".registered"}
+        check(registered<=present,"registration without selection journal")
+        try:plan=read(self.root,"song-selection.json")
+        except FileNotFoundError:
+            check(len(present)==4 and present==registered,"historical selection reconciliation required")
+            old=[read(self.selections,x+".json") for x in sorted(present)]
+            check(not paths&{Path(x["root"])/x["filename"] for x in old},"historical/new selection overlap")
+            plan={"schema":1,"scope":self.scope,"historical":sorted(present),
+                  "selected":[{"selection_id":str(uuid4()),**row} for row in selected]}
+            write(self.root,"song-selection.json",plan)
+        check(exact_dict(plan,{"schema","scope","historical","selected"}) and plan["schema"]==1 and
+              plan["scope"]==self.scope and type(plan["historical"]) is list and
+              len(plan["historical"])==4 and len(set(plan["historical"]))==4 and
+              all(uuid4_value(x) for x in plan["historical"]) and
+              type(plan["selected"]) is list and len(plan["selected"])==4,"song selection plan")
+        rows=plan["selected"]
+        ids=[r.get("selection_id") for r in rows]
+        history=set(plan["historical"])
+        check(all(uuid4_value(x) for x in ids) and len(set(ids))==4 and not history&set(ids) and
+              history<=registered and present<=history|set(ids) and
+              [{k:v for k,v in row.items() if k!="selection_id"} for row in rows]==selected,
+              "song selection plan changed")
+        # Commit all local intents before issuing any new registration. A crash
+        # during this phase reuses the already durable four IDs and exact rows.
+        for row in rows:
+            sel=row["selection_id"]
+            if sel in present:
+                check(read(self.selections,sel+".json")==row,"selection intent changed")
+            else:
+                local=self.selection(sel,Path(row["root"])/row["filename"],row["kind"],True)
+                check(local==row,"song selection changed")
+        results=[]
+        for row in rows:
+            sel=row["selection_id"]
+            if sel in registered:reg=read(self.selections,sel+".registered")
+            else:reg=self.register(peer,sel)
             check(exact_dict(reg,{"representation_id","revision","sha256","size_bytes","kind","role","location_id"})
-                  and reg["revision"]==1 and reg["role"]=="original" and
-                  (reg["sha256"],reg["size_bytes"],reg["kind"])==(digest,size,kind),"song registration changed")
-            rows.append({k:reg[k] for k in ("kind","representation_id","revision","sha256","size_bytes")})
-        return rows
+                  and uuid4_value(reg["representation_id"]) and uuid4_value(reg["location_id"]) and
+                  reg["revision"]==1 and reg["role"]=="original" and
+                  all(reg[k]==row[k] for k in ("sha256","size_bytes","kind")),"song registration changed")
+            results.append(reg)
+        check(len({x["representation_id"] for x in results})==4 and
+              len({x["location_id"] for x in results})==4,"duplicate song binding")
+        self.registry(results)
+        return [{k:reg[k] for k in ("kind","representation_id","revision","sha256","size_bytes")} for reg in results]
 
     def restore_master(self,peer,body):
         # A saved frame revision may refer to a retained master older than

@@ -61,7 +61,7 @@ class LocalPreview{
            this.urls.has(src.representation_id)||!["audio/wav","video/mp4","video/quicktime"].includes(src.mime)||
            !Number.isSafeInteger(src.size_bytes)||src.size_bytes<=0||(!range&&src.size_bytes>8*1024*1024))throw Error("PREVIEW_SOURCE");
         if(range){
-          if(typeof src.url!=="string"||!/^\\/preview-media\\/[0-9a-f]{64}$/.test(src.url))throw Error("PREVIEW_SOURCE");
+          if(typeof src.url!=="string"||!new RegExp("^/preview-media/[0-9a-f]{64}$").test(src.url))throw Error("PREVIEW_SOURCE");
           this.urls.set(src.representation_id,new URL(src.url,location.origin).href);continue;
         }
         const buffer=new Uint8Array(src.size_bytes);let offset=0;

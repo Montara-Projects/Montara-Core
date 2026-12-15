@@ -51,4 +51,54 @@ class SongPolicyTests(unittest.TestCase):
         with self.assertRaises(Exception):binding(b)
         self.assertEqual(binding(b,profile=SONG_MIX_PROFILE),b)
 
+class SelectionContinuityTests(unittest.TestCase):
+    def test_lost_third_registration_reuses_four_ids(self):
+        import hashlib
+        from pathlib import Path
+        import tempfile
+        from lifecycle import private, installation_lock, read
+        from integrated_state import IntegratedState
+        class Peer:
+            song_enabled=True
+            negotiated={"song.full.v1"}
+            def __init__(self):self.rows={};self.calls=[];self.lost=False
+            def register_original(self,sid,kind,digest,size):
+                self.calls.append(sid)
+                if sid not in self.rows:
+                    self.rows[sid]={"representation_id":str(uuid4()),"location_id":str(uuid4()),
+                         "revision":1,"sha256":digest,"size_bytes":size,"kind":kind,"role":"original"}
+                if len(self.rows)==7 and not self.lost:
+                    self.lost=True;raise RuntimeError("model lost third response")
+                return self.rows[sid]
+        scope={k:str(uuid4()) for k in ("owner","project","device")}
+        scope.update(origin="https://montara.test",environment="h43-physical")
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp).resolve()
+            for n in ("state","old","new","export"):(root/n).mkdir(mode=0o700)
+            state=IntegratedState(root/"state",scope,workspace_layout="short-v1",frame_enabled=True,song_enabled=True)
+            peer=Peer()
+            with installation_lock(state.install):
+                state.destination(root/"export",True)
+                for i,kind in enumerate(("video","video","audio","audio")):
+                    p=root/"old"/(str(i)+(".mp4" if kind=="video" else ".wav"))
+                    p.write_bytes(bytes([i+1])*20)
+                    sid=str(uuid4());state.selection(sid,p,kind,True);state.register(peer,sid)
+                sources=[]
+                for i,kind in enumerate(("video","video","audio","audio")):
+                    p=root/"new"/(str(i)+(".mp4" if kind=="video" else ".wav"))
+                    raw=bytes([i+10])*40;p.write_bytes(raw)
+                    sources.append((p,kind,hashlib.sha256(raw).hexdigest(),len(raw)))
+                with self.assertRaisesRegex(RuntimeError,"lost third"):
+                    state.append_song_originals(sources,root/"export",peer)
+                plan=read(state.root,"song-selection.json")
+                ids=[r["selection_id"] for r in plan["selected"]]
+                self.assertEqual(len(list(state.selections.path.glob("*.json"))),8)
+                self.assertEqual(peer.calls[-3:],ids[:3])
+                result=state.append_song_originals(sources,root/"export",peer)
+                self.assertEqual(peer.calls[-2:],ids[2:])
+                self.assertEqual(len(peer.rows),8)
+                self.assertEqual([r["representation_id"] for r in result],
+                                 [peer.rows[x]["representation_id"] for x in ids])
+                self.assertEqual(read(state.root,"song-selection.json"),plan)
+
 if __name__=="__main__":unittest.main()
