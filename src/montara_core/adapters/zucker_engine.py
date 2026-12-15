@@ -266,9 +266,9 @@ def _tool(name):
     return str(Path(path).resolve())
 
 
-def _probe(path, *args):
+def _probe(path, *args, timeout=180):
     result = _media_capture([_tool("ffprobe"), "-v", "error", *args, "-of", "json", str(path)],
-                            text=True, timeout=180)
+                            text=True, timeout=timeout)
     if result.stderr.strip():
         raise EngineExecutionError("Source probe reported decode errors")
     return json.loads(result.stdout)
@@ -303,9 +303,12 @@ def _check_master(path, duration_ms):
             remaining -= n
 
 
-def _check_camera(path, end_ms, *, exact_end_frame=None):
+def _check_camera(path, end_ms, *, exact_end_frame=None, song_timeout=None):
     """H2 flat CFR30: verify decoded PTS coverage, no 150ms allowance."""
-    info = _probe(path, "-show_streams", "-show_format")
+    if song_timeout is not None and exact_end_frame is None:
+        raise EngineExecutionError("Song source requires exact frames")
+    timing = {} if song_timeout is None else {"timeout": song_timeout}
+    info = _probe(path, "-show_streams", "-show_format", **timing)
     videos = [s for s in info["streams"] if s["codec_type"] == "video"]
     if len(videos) != 1:
         raise EngineExecutionError("H2 camera requires one video stream")
@@ -322,12 +325,21 @@ def _check_camera(path, end_ms, *, exact_end_frame=None):
                    for s in stream.get("side_data_list", []))
             or stream.get("tags", {}).get("rotate", "0") != "0"):
         raise EngineExecutionError("Unsupported H2 camera (flat H264 CFR30 required)")
+    if song_timeout is not None and (stream.get("pix_fmt") not in ("yuv420p", "yuvj420p")
+            or stream.get("color_transfer") in ("smpte2084", "arib-std-b67")):
+        raise EngineExecutionError("Song camera requires compatible SDR 8-bit H264")
     required = end_ms * 30 // 1000 if exact_end_frame is None else exact_end_frame
     timebase = Fraction(stream["time_base"])
     if Fraction(stream["duration_ts"]) * timebase < (Fraction(end_ms, 1000) if exact_end_frame is None else Fraction(required,30)):
         raise EngineExecutionError("Camera does not cover recipe interval")
-    frames = _probe(path, "-select_streams", "v:0", "-show_frames",
-                    "-show_entries", "frame=best_effort_timestamp")["frames"]
+    # Full-song sources may be recordings much longer than the selected song.
+    # Start at the actual beginning (no seek) and request the needed prefix plus
+    # decoder margin. The interval is only an IO bound, never a coverage oracle.
+    # The unchanged decoded-PTS checks below still prove every required frame.
+    interval = () if song_timeout is None else (
+        "-read_intervals", f"%+{(required + 29) // 30 + 2}")
+    frames = _probe(path, "-select_streams", "v:0", *interval, "-show_frames",
+                    "-show_entries", "frame=best_effort_timestamp", **timing)["frames"]
     if len(frames) < required:
         raise EngineExecutionError("Camera decoded frames do not cover recipe interval")
     previous = None
@@ -373,6 +385,13 @@ def _verify_manifest(root, recipe, sources, master, *, frame_schema=False):
             or any(s["rendered_from"] not in (("original",) if frame_schema else ("original","stream_copy")) or s["cached"] for s in stats)
             or any("proxy fallback" in w.lower() for w in report.get("warnings", []))):
         raise EngineExecutionError("Engine used unapproved fallback or cache")
+
+
+def song_phase_timeout(total_frames):
+    """Local watchdog for one heavy phase; independent of the authority lease."""
+    if type(total_frames) is not int or not 30 <= total_frames <= 23400:
+        raise EngineExecutionError("Song duration outside authorized profile")
+    return (4 * total_frames + 29) // 30 + 300
 
 
 class ZuckerEngineAdapter:
@@ -440,7 +459,11 @@ class ZuckerEngineAdapter:
         except (OSError, subprocess.SubprocessError, ValueError, KeyError, IndexError) as exc:
             raise EngineExecutionError('Native preflight failed') from exc
 
-    def execute(self, spec: ExecutionSpec, *, stop_requested=None) -> EngineCandidate:
+    def execute(self, spec: ExecutionSpec, *, stop_requested=None, full_song=False) -> EngineCandidate:
+        # The trusted caller selects this only from the sealed song envelope,
+        # never from browser data or merely from the duration of a legacy job.
+        if type(full_song) is not bool:
+            raise EngineExecutionError("Invalid local song profile opt-in")
         # The canonical class is supplied by H2.1; no duplicate domain type.
         from montara_core.domain.execution import EngineCandidate
         token = _stop_scope.set((stop_requested, spec.workspace) if stop_requested is not None else None)
@@ -449,7 +472,8 @@ class ZuckerEngineAdapter:
             # Once verification has finished, return the sealed candidate
             # even if stop arrives at the return boundary. The caller must
             # persist it and revalidate authority before any commit.
-            return EngineCandidate(**self._render(spec))
+            result = self._render(spec, full_song=True) if full_song else self._render(spec)
+            return EngineCandidate(**result)
         except NativeStopped as exc:
             raise EngineStopped("Local audiovisual execution stopped") from exc
         except NativeStopUnconfirmed as exc:
@@ -457,15 +481,15 @@ class ZuckerEngineAdapter:
         finally:
             _stop_scope.reset(token)
 
-    def _render(self, spec):
+    def _render(self, spec, *, full_song=False):
         try:
-            return self._render_checked(spec)
+            return self._render_checked(spec, full_song=True) if full_song else self._render_checked(spec)
         except EngineExecutionError:
             raise
         except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, EOFError, wave.Error) as exc:
             raise EngineExecutionError("Engine input, execution or candidate verification failed") from exc
 
-    def _render_checked(self, spec):
+    def _render_checked(self, spec, *, full_song=False):
         """Execute the canonical staged attempt, without publishing it."""
         native = sys.platform in ('win32', 'darwin')
         if sys.platform != 'linux' and (not native or self._native_ready !=
@@ -477,6 +501,12 @@ class ZuckerEngineAdapter:
         if frame_schema and (not self.enable_frame_recipes or _stop_scope.get() is None):
             raise EngineExecutionError("Frame adapter requires explicit opt-in and stop observer")
         inputs, cameras, recipe, duration_ms = _plan(spec)
+        if full_song:
+            if not frame_schema or len(cameras) > 2:
+                raise EngineExecutionError("Song requires the exact flat frame profile")
+            phase_timeout = song_phase_timeout(sum(s.frame_count for s in spec.shots))
+        else:
+            phase_timeout = self.timeout
         for item in inputs.values():
             check_windows_path_budget(item.path)
         if not spec.snapshot_sha256 or snapshot_digest(spec_document(spec)) != spec.snapshot_sha256:
@@ -544,11 +574,16 @@ class ZuckerEngineAdapter:
             total_frames = sum(s.frame_count for s in spec.shots)
             if info["frames"] < total_frames*1600:
                 raise EngineExecutionError("Master does not cover exact frame samples")
+            if full_song and (info["frames"] != total_frames * 1600
+                    or info["channels"] != 2 or info["codec"] not in ("pcm_s24le", "pcm_f32le")
+                    or master.stat().st_size > 320 * 1024**2):
+                raise EngineExecutionError("Song requires the complete authorized native PCM master")
             windows=[]
             for representation,key in cameras.items():
                 shots=[s for s in spec.shots if s.representation_id == representation]
                 required_end=max(s.source_start_frame+s.frame_count for s in shots)
-                pts,tb=_check_camera(Path(sources[str(key)]),None,exact_end_frame=required_end)
+                timing = {"song_timeout": phase_timeout} if full_song else {}
+                pts,tb=_check_camera(Path(sources[str(key)]),None,exact_end_frame=required_end,**timing)
                 for shot in shots:
                     seek,span=seek_from_verified_pts(pts,tb,shot.source_start_frame,shot.frame_count)
                     windows.append(dict(path=sources[str(key)],song=shot.song_start_frame,
@@ -598,19 +633,19 @@ class ZuckerEngineAdapter:
                     code = _run_renderer_supervised(
                         [sys.executable, '-I', '-B', '-X', 'utf8', '-c', bootstrap,
                          str(self.engine_root), str(layout / 'local_video.py'), str(manifest)],
-                        cwd=root, env=env, log=log, timeout=self.timeout,
+                        cwd=root, env=env, log=log, timeout=phase_timeout,
                         stop_requested=_stop_scope.get()[0] if _stop_scope.get() else None)
                 elif _stop_scope.get() is not None:
                     code = _run_renderer_supervised(
                         [sys.executable, str(layout / "local_video.py"), str(manifest)],
-                        cwd=root, env=env, log=log, timeout=self.timeout,
+                        cwd=root, env=env, log=log, timeout=phase_timeout,
                         stop_requested=_stop_scope.get()[0])
                 else:
                     process = subprocess.Popen([sys.executable, str(layout / "local_video.py"),
                         str(manifest)], cwd=root, env=env, stdout=log, stderr=subprocess.STDOUT,
                         start_new_session=True)
                     try:
-                        code = process.wait(timeout=self.timeout)
+                        code = process.wait(timeout=phase_timeout)
                     except subprocess.TimeoutExpired:
                         os.killpg(process.pid, signal.SIGKILL)
                         process.wait()
@@ -618,11 +653,13 @@ class ZuckerEngineAdapter:
             if (code or output.is_symlink() or not output.is_file() or not output.stat().st_size
                     or (native and not plain_path(output))):
                 raise EngineExecutionError("Engine failed; private diagnostic retained")
+            if full_song and output.stat().st_size > 2 * 1024**3:
+                raise EngineExecutionError("Song candidate exceeds sealed profile ceiling")
             _observe_stop()
             probe = json.loads(_media_capture(
                 [_tool("ffprobe"), "-v", "error", *([] if frame_schema else ["-count_frames"]),
                  "-show_streams", "-show_format", "-of", "json", str(output)],
-                timeout=60).stdout)
+                timeout=phase_timeout if full_song else 60).stdout)
             video = [s for s in probe["streams"] if s["codec_type"] == "video"]
             audio = [s for s in probe["streams"] if s["codec_type"] == "audio"]
             if (len(video) != 1 or len(audio) != 1 or video[0]["codec_name"] != "h264"
@@ -641,12 +678,14 @@ class ZuckerEngineAdapter:
                 raise EngineExecutionError("Candidate profile or duration mismatch")
             if frame_schema:
                 from montara_core.adapters.frame_export import verify_output_frame_pts
+                timing = {"timeout": phase_timeout} if full_song else {}
                 frames=_probe(output,"-select_streams","v:0","-show_frames",
-                              "-show_entries","frame=best_effort_timestamp")["frames"]
+                              "-show_entries","frame=best_effort_timestamp",**timing)["frames"]
                 verify_output_frame_pts(frames,Fraction(video[0]["time_base"]),total_frames,observe=_observe_stop)
             _verify_manifest(root, recipe, sources, master, frame_schema=frame_schema)
             _media_capture([_tool("ffmpeg"), "-nostdin", "-v", "error", "-xerror", "-i", str(output),
-                            "-map", "0:v:0", "-map", "0:a:0", "-f", "null", "-"], timeout=180)
+                            "-map", "0:v:0", "-map", "0:a:0", "-f", "null", "-"],
+                           timeout=phase_timeout if full_song else 180)
             for item in inputs.values():
                 _verify_staged_input(item)
             candidate = {"path": output, "sha256": _digest(output), "size_bytes": output.stat().st_size,
