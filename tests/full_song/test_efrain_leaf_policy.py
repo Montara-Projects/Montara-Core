@@ -13,6 +13,18 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes,serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from issuer import _name,_key_usage,utc
+import persistent_issuer as custody
+from unittest.mock import patch
+import inspect
+
+def diagnostic_decode(*args,**kw):
+    # Only for a synthetic in-memory CA; report guard line, never bytes.
+    def traced(ok):
+        if not ok:
+            print('SYNTHETIC_GUARD_LINE='+str(inspect.currentframe().f_back.f_lineno),flush=True)
+            raise IssuerError('fixture guard')
+    with patch.object(custody,'require',traced):return custody._decode(*args,**kw)
+
 
 NOW=1800000000
 def fixture():
@@ -27,6 +39,9 @@ def fixture():
           .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()),critical=False)
           .sign(key,hashes.SHA256()))
     raw=_encode(key,cert);pin=cert.fingerprint(hashes.SHA256()).hex()
+    # The donor requires the exact canonical serialized key and certificate.
+    self_key=serialization.load_pem_private_key(key.private_bytes(serialization.Encoding.PEM,serialization.PrivateFormat.PKCS8,serialization.NoEncryption()),password=None)
+    assert _encode(self_key,cert)==raw
     client=ec.generate_private_key(ec.SECP256R1())
     csr=x509.CertificateSigningRequestBuilder().subject_name(_name("fixture")).sign(client,hashes.SHA256())
     return raw,pin,csr.public_bytes(serialization.Encoding.PEM).decode("ascii")
@@ -34,7 +49,7 @@ def fixture():
 class LeafDelta(unittest.TestCase):
     def test_exact_week_and_custody_unchanged(self):
         raw,pin,csr=fixture()
-        issuer=_decode(raw,pin,NOW,EPOCH_POLICY,leaf_policy=LEAF_BETA_POLICY)
+        issuer=diagnostic_decode(raw,pin,NOW,EPOCH_POLICY,leaf_policy=LEAF_BETA_POLICY)
         bundle=issuer.issue(csr,now=NOW,expires_at=NOW+604800)
         cert=x509.load_pem_x509_certificate(bundle["certificate"].encode("ascii"))
         self.assertEqual(int(cert.not_valid_after_utc.timestamp()),NOW+604800)
@@ -47,7 +62,7 @@ class LeafDelta(unittest.TestCase):
 
     def test_no_default_or_request_upgrade(self):
         raw,pin,csr=fixture()
-        for issuer in (LabIssuer(now=NOW),_decode(raw,pin,NOW,EPOCH_POLICY)):
+        for issuer in (LabIssuer(now=NOW),diagnostic_decode(raw,pin,NOW,EPOCH_POLICY)):
             with self.assertRaises(IssuerError):issuer.issue(csr,now=NOW,expires_at=NOW+86401)
         with self.assertRaises(IssuerError):leaf_seconds(LEGACY_POLICY,LEAF_BETA_POLICY)
         with self.assertRaises(IssuerError):_decode(raw,pin,NOW,EPOCH_POLICY,leaf_policy="unknown")
