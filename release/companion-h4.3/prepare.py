@@ -47,11 +47,11 @@ def payload_paths():
         ("companion_h3_2",("local.py","native_fs.py")),
         ("companion_h3_3",("client.py","credentials.py","lifecycle.py","pairing.py")),
         ("companion_h4_2",("composition.py","integrated_client.py","integrated_state.py","mix_session.py",
-            "frame_session.py","preview.py","slice.py","local_page.py","local-page.html")),
+            "frame_session.py","preview.py","song_range.py","slice.py","local_page.py","local-page.html")),
         ("av_h4_2",("mix_pcm.py",))):
         for name in names:result["app/"+folder+"/"+name]=RECIPE/"experiments"/folder/name
     for name in ("bridge.py",):result["app/h41/"+name]=RECIPE/"release/companion-h4.1"/name
-    for name in ("physical.py","slot_runtime.py","launch.py","protected_release.py","protected-bundle-manifest.json"):result["app/h43/"+name]=HERE/name
+    for name in ("physical.py","song_selection.py","slot_runtime.py","launch.py","protected_release.py","protected-bundle-manifest.json"):result["app/h43/"+name]=HERE/name
     result["app/h43/package_helper.py"]=RECIPE/"release/companion-h3.10-wan/package.py"
     return result
 

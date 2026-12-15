@@ -24,8 +24,8 @@ class LocalPreview{
   }
   async call(kind,body){
     if(this.inFlight)throw Error("PREVIEW_BUSY");
-    const pending=this.rpc(kind,body);this.inFlight=pending;
-    try{return await pending;}finally{if(this.inFlight===pending)this.inFlight=null;}
+    const pending=this.rpc(kind,body);this.inFlight=pending;this.inFlightKind=kind;
+    try{return await pending;}finally{if(this.inFlight===pending){this.inFlight=null;this.inFlightKind=null;}}
   }
   async open(request,consent){
     if(consent!==true||!this.closed||!this.alive())throw Error("PREVIEW_CONSENT");
@@ -48,10 +48,11 @@ class LocalPreview{
       }
       this.guard(epoch);
       const b=answer.body;
-      const range=b.transport==="range-v1";
+      const range=b.transport==="range-v1";this.range=range;
+      if(this.session!==null&&this.session!==b.session)throw Error("PREVIEW_RESPONSE");
       if(answer.type!=="preview-opened"||typeof b.session!=="string"||
          !Number.isInteger(b.remaining_ms)||b.remaining_ms<=0||b.remaining_ms>(range?4500000:90000)||
-         !Number.isInteger(b.frames)||b.frames<=0)throw Error("PREVIEW_RESPONSE");
+         !Number.isInteger(b.frames)||b.frames<=0||b.frames!==this.snapshot.shots.reduce((n,s)=>n+s.frame_count,0))throw Error("PREVIEW_RESPONSE");
       this.session=b.session;this.frames=b.frames;this.deadline=range?this.clock()+b.remaining_ms:Math.min(this.deadline,this.clock()+b.remaining_ms);
       this.timer=setTimeout(()=>this.autoStop("PREVIEW_EXPIRED"),Math.max(0,this.deadline-this.clock()));
       for(const src of b.sources){
@@ -99,6 +100,7 @@ class LocalPreview{
       await this.seekFrame(0,false);
       this.guard(epoch);
       if(range){
+        clearInterval(this.liveTimer);
         if(this.inFlight)await this.inFlight;
         this.guard(epoch);
         const ready=await this.call("preview-check",{session:this.session,ready:true});
@@ -107,7 +109,7 @@ class LocalPreview{
       this.ready=true;this.signal("preview-ready");
       this.signal("preview-state",{frame:0,state:"paused"});
       // Recheck only during an explicitly active local view, not idle Companion.
-      if(!range)this.liveTimer=setInterval(()=>this.recheck(epoch),5000);
+      this.liveTimer=setInterval(()=>this.recheck(epoch),5000);
     }catch(error){await this.stop(false);throw Error("PREVIEW_STOP");}
   }
   async waitMedia(element,event,action,epoch){
@@ -117,7 +119,7 @@ class LocalPreview{
       const clean=()=>{clearTimeout(timer);element.removeEventListener(event,ok);element.removeEventListener("error",bad);};
       const ok=()=>{clean();resolve();},bad=()=>{clean();reject(Error("PREVIEW_MEDIA"));};
       element.addEventListener(event,ok,{once:true});element.addEventListener("error",bad,{once:true});
-      timer=setTimeout(bad,3000);
+      timer=setTimeout(bad,Math.min(this.range?10000:3000,Math.max(1,this.deadline-this.clock())));
       try{action();}catch{bad();}
     });
     this.guard(epoch);
@@ -228,14 +230,17 @@ class LocalPreview{
     for(const element of [this.audio,this.video]){element.removeAttribute("src");element.load();}
     for(const url of this.urls.values())if(url.startsWith("blob:"))URL.revokeObjectURL(url);
     this.urls.clear();
-    const session=this.session;this.session=null;
+    let session=this.session;this.session=null;
     try{this.signal("preview-state",{frame:0,state:"stopped"});}catch{}
     // No export after an uncertain close. Wait for in-flight read/check;
     // a lost OPEN ACK leaves no local session ID and must fail closed.
-    const pending=this.inFlight;
+    const pending=this.inFlight,pendingKind=this.inFlightKind;
     this.cleanup=(async()=>{
       try{
-        if(pending)await pending;
+        if(pending){
+          const answer=await pending;
+          if(!session&&pendingKind==="preview-open"&&["preview-opened","preview-preparing"].includes(answer.type)&&typeof answer.body?.session==="string")session=answer.body.session;
+        }
         if(!session)return false;
         const r=await this.call("preview-close",this.typedClose?{session,qualify}:{session});
         if(r.type!=="preview-closed")return false;

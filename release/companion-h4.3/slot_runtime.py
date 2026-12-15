@@ -96,9 +96,11 @@ def preflight(expected_manifest,*,seal_sha=None):
          m["baseline_seal_sha256"]==(None if macos else BASE_SEAL) and m["runtime"]==runtime and m["tools"]==expected_tools,
          "manifest profile")
     compatibility=m["compatibility"]
+    legacy_caps=["lifecycle.v1","mix.pcm.v1","export.stage-frame-v1"]
+    song=compatibility["capabilities"]==legacy_caps+["song.full.v1"]
     need(set(compatibility)=={"protocol","capabilities","mix_workspace","owner_journal","owner_assets","local_bundle_sha256"} and
          compatibility["protocol"]==1 and
-         compatibility["capabilities"]==["lifecycle.v1","mix.pcm.v1","export.stage-frame-v1"] and
+         compatibility["capabilities"] in (legacy_caps,legacy_caps+["song.full.v1"]) and
          compatibility["mix_workspace"]=="short-v1" and compatibility["owner_journal"]=="intent-v1" and
          set(compatibility["owner_assets"])=={"index.html","owner.js","frame-editor.js","mix-levels.js","montara.css"} and
          all(isinstance(v,str) and len(v)==64 and all(c in "0123456789abcdef" for c in v) for v in compatibility["owner_assets"].values()) and
@@ -148,14 +150,18 @@ def preflight(expected_manifest,*,seal_sha=None):
              soundfile.__libsndfile_version__=="1.2.2" and
              sha(dll)=="22518c16f9d13eda5ae5adf999c4740d7d16cc2d6b178b36dd4ac2f759a38559",
              "MIX native DLL identity")
-    from physical import MODULE_BLOBS
+    from physical import MODULE_BLOBS,SONG_MODULE_BLOBS
+    if song:
+        for name,folder in (("song_range","companion_h4_2"),("song_selection","h43")):
+            mod=importlib.import_module(name)
+            need(Path(mod.__file__).resolve()==APP/folder/(name+".py") and "app/"+folder+"/"+name+".py" in m["files"],"song sealed module")
     from composition import FrameAdapter
     from mix_session import MixWorker
     renderer=ROOT/"checkouts/renderer";engine=ROOT/"checkouts/engine"
     ffmpeg=ROOT/("media/ffmpeg" if macos else "media/ffmpeg.exe")
     ffprobe=ROOT/("media/ffprobe" if macos else "media/ffprobe.exe")
     hashes={n:v["sha256"] for n,v in m["tools"].items()}
-    adapter=FrameAdapter(renderer,engine,ffmpeg,ffprobe,module_blobs=MODULE_BLOBS,
+    adapter=FrameAdapter(renderer,engine,ffmpeg,ffprobe,module_blobs=SONG_MODULE_BLOBS if song else MODULE_BLOBS,
                          tool_sha256=hashes,native_platform=sys.platform)
     worker=MixWorker(worker=APP/"av_h4_2/mix_pcm.py",v1=ROOT/"checkouts/mix-wrapper-h43",
         mixer=ROOT/"checkouts/mixer-h43",ffmpeg=ffmpeg,ffprobe=ffprobe,git=git,

@@ -66,7 +66,9 @@ class FrameOwnerBridge{
     // authoritative administrative cutoff always wins.
     const frames=isPreview&&this.songEnabled?b.snapshot.shots.reduce((n,s)=>n+s.frame_count,0):0;
     if(this.songEnabled&&isPreview&&(!Number.isSafeInteger(frames)||frames<1||frames>23400||this.flowRemaining()<(Math.ceil(4*frames/30)+300+frames/30+120)*1000))throw Error("FLOW_PROTOCOL");
-    const technical=Math.min(isPreview?(this.songEnabled?(Math.ceil(4*frames/30)+300)*1000:20000):60000,this.flowRemaining());
+    const exportFrames=this.player.frames;
+    if(this.songEnabled&&!isPreview&&(!Number.isSafeInteger(exportFrames)||exportFrames<1||exportFrames>23400||this.flowRemaining()<(2*(Math.ceil(4*exportFrames/30)+300)+120)*1000))throw Error("FLOW_PROTOCOL");
+    const technical=Math.min(isPreview?(this.songEnabled?(Math.ceil(4*frames/30)+300)*1000:20000):(this.songEnabled?(Math.ceil(4*exportFrames/30)+300)*1000:60000),this.flowRemaining());
     if(technical<=0)throw Error("FLOW_PROTOCOL");
     const deadline=performance.now()+technical;
     this.techTimer=setTimeout(()=>{if(serial===this.serial)this.stop(isPreview?"PREVIEW_OPEN_TIMEOUT":"EXPORT_PREPARE_TIMEOUT");},technical);

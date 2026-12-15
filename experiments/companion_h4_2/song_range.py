@@ -125,9 +125,9 @@ class RangeView:
     declare readiness. Data readers never call Core or mutate RPC sequence.
     Caller holds native read-only handles until close has drained.
     """
-    def __init__(self, *, deadline, clock=time.monotonic):
+    def __init__(self, *, deadline, clock=time.monotonic, still_live=lambda:True):
         require(type(deadline) in (int, float) and deadline > clock(), "view deadline")
-        self.clock, self.deadline = clock, deadline
+        self.clock, self.deadline, self.still_live = clock, deadline, still_live
         self._lock = threading.RLock()
         self._drained = threading.Condition(self._lock)
         self._items = {}
@@ -181,7 +181,7 @@ class RangeView:
     def _live(self):
         now = self.clock()
         return (not self._closed and self._ready and self._checked is not None and
-                now < self.deadline and now-self._checked < FRESH_SECONDS)
+                now < self.deadline and now-self._checked < FRESH_SECONDS and self.still_live())
 
     def acquire(self, token, header):
         with self._lock:

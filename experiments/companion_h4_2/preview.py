@@ -231,8 +231,8 @@ class SongPreviewSession(PreviewSession):
         remaining=self.peer.close_at-time.time()-5
         # A phase watchdog is not authorization. Session must cover preparation
         # and a complete play-through, otherwise do not allocate scratch.
-        prep=4*duration+300
-        check(remaining>prep+duration,"song preview session horizon")
+        prep=(4*frames+29)//30+300
+        check(remaining>prep+duration+120,"song preview session horizon")
         self.last_authorized=None
         job={"id":secrets.token_hex(32),"request":request,"frames":frames,
              "deadline":self.clock()+min(remaining,prep+duration+300),
@@ -275,7 +275,7 @@ class SongPreviewSession(PreviewSession):
                               ("representation_id","revision","sha256","size_bytes","kind")),"song original not consented")
                 total=sum(s["size_bytes"] for s in sources)
                 check(shutil.disk_usage(self.state.root.path).free>=total+FREE_FLOOR,"preview disk budget")
-                registry=self.state.registry(sources)
+                registry=self.state.registry(sources,still_allowed=lambda:self._allowed(job) and self.clock()<job["prepare_until"])
                 context=tuple(self.state.scope[k] for k in ("environment","owner","project","device"))
                 label="preview-"+uuid4().hex
                 with self.state.root.open() as fd:
@@ -284,7 +284,7 @@ class SongPreviewSession(PreviewSession):
                 job["scratch"]=scratch
                 write(scratch,"intent.json",{"scope":self.state.scope,"recipe_revision_id":request["recipe_revision_id"],
                       "snapshot_sha256":request["snapshot_sha256"],"sources":sources,"bytes":total})
-                view=RangeView(deadline=job["deadline"],clock=self.clock)
+                view=RangeView(deadline=job["deadline"],clock=self.clock,still_live=lambda:self._allowed(job))
                 checked=[self.clock()]
                 def allowed():
                     if not self._allowed(job) or self.clock()>=job["prepare_until"] or shutil.disk_usage(scratch.path).free<FREE_FLOOR:
@@ -357,9 +357,15 @@ class SongPreviewSession(PreviewSession):
         if not preserve_authority:self.last_authorized=None
         if job is None:return
         job["stop"].set()
+        check(not job.get("closing"),"song preview close already attempted; preserve")
+        job["closing"]=True
         view=job["view"]
-        drained=view is None or view.close(timeout=9)
-        check(job["done"].wait(9) and drained,"song preview drain uncertain")
+        if view is not None:view.close(timeout=0)
+        check(job["done"].wait(9),"song preview preparation drain uncertain")
+        view=job["view"]
+        check(view is None or view.close(timeout=9),"song preview reader drain uncertain")
+        if job["scratch"] is None and job["status"]=="failed":
+            job["handles"].close();self._last_closed=job["id"];self.job=None;return
         check(job["status"]=="ready","song preparation stopped; preserve scratch")
         job["handles"].close()
         # Delete only this completed view's private verified copies; do not
@@ -388,7 +394,7 @@ class SongPreviewSession(PreviewSession):
                            job["view"] is not None and self.authority(job["request"])==job["authority"])
                 authority=job["authority"] if qualified else None
                 self.close()
-                if qualified and not self.cutoff():self.last_authorized=authority
+                if qualified and not self.cutoff() and self.clock()<job["deadline"] and self.authority(job["request"])==authority:self.last_authorized=authority
                 return "preview-closed",{"outcome":"qualified" if self.last_authorized is not None else "unqualified"}
             raise ValueError("song preview operation unavailable")
         except Exception:
@@ -440,6 +446,7 @@ def preview_handler(base,*,view_provider=None):
                     self.send_header("Content-Type",reader.item.mime)
                     self.send_header("Content-Length",str(reader.end-reader.start))
                     self.send_header("Accept-Ranges","bytes")
+                    self.send_header("Cross-Origin-Resource-Policy","same-origin")
                     if reader.status==206:self.send_header("Content-Range",f"bytes {reader.start}-{reader.end-1}/{reader.item.size}")
                     self.send_header("Cache-Control","no-store")
                     self.send_header("Referrer-Policy","no-referrer")

@@ -21,7 +21,11 @@ def main():
     slot.need(config.parent==slot.ROOT/"h43-trust" and config.stat().st_size<=65536 and
               slot.sha(config)==a.config_sha256,"private approved configuration")
     accepted=accepted_bridge(slot.APP/"h41")
-    p=NativePhysical(accepted,root=slot.ROOT,config=slot.read(config))
+    value=slot.read(config)
+    if value.get("service_mode")=="persistent-v1":
+        caps=slot.read(slot.SLOT/"manifest.json")["compatibility"]["capabilities"]
+        slot.need("song.full.v1" in caps,"song requires separately approved sealed release")
+    p=NativePhysical(accepted,root=slot.ROOT,config=value)
     if sys.platform=="darwin":
         from mac_browser import open_local
         run(p,accepted,adapter,worker,slot.APP/"h41",slot.APP/"companion_h4_2",browser_open=open_local)

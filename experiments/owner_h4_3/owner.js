@@ -740,7 +740,9 @@ function sameCorrelation(b,c){return c&&fields(b,["scope","recipe_revision_id","
     b.recipe_revision_id===c.recipe_revision_id&&b.snapshot_sha256===c.snapshot_sha256;}
 $("preview").addEventListener("click",()=>operation(async()=>{
     need(phase==="editing");
-    const r=await exactSaved();closedPreview=null;previewIdentity=correlation(r);
+    const r=await exactSaved();
+    if(!enoughSongTime(songFrames(),songFrames()/30*1000)){keepEditForReadmission();return;}
+    closedPreview=null;previewIdentity=correlation(r);
     if(flowV2){
         const q=newFlow("preview",previewIdentity);waitHuman("preview-consent");
         send("preview-request-v2",{...q,snapshot:r.snapshot});
@@ -791,8 +793,9 @@ async function flowDecision(kind,b){
     }
     if(kind==="preview")waitTechnical("preview-requested",persistent?phaseBudget(songFrames()):20000,"PREVIEW_OPEN_TIMEOUT");
     else{
-        exportUntil=performance.now()+Math.min(EXPORT_BUDGET,flowRemaining());
-        waitTechnical("export-preparing",EXPORT_BUDGET,"EXPORT_PREPARE_TIMEOUT");
+        const budget=persistent?phaseBudget(songFrames()):EXPORT_BUDGET;
+        exportUntil=performance.now()+Math.min(budget,flowRemaining());
+        waitTechnical("export-preparing",budget,"EXPORT_PREPARE_TIMEOUT");
     }
 }
 async function previewReadyV2(b){
@@ -832,7 +835,7 @@ $("renderFrames").addEventListener("click",()=>operation(async()=>{
     if(!masterIsCurrent())return;
     const r=await exactSaved();
     if(!await refreshCurrentMaster())return;
-    if(!enoughSongTime(songFrames(),60000)){keepEditForReadmission();return;}
+    if(!enoughSongTime(songFrames(),persistent?phaseBudget(songFrames()):60000)){keepEditForReadmission();return;}
     pendingExport=correlation(r);
     need(sameCorrelation(closedPreview,pendingExport));
     if(flowV2){
