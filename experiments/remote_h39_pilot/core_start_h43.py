@@ -15,7 +15,7 @@ import time
 # The pinned recipe preserves these two sibling directories. Never import from cwd.
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parent / "remote_h39_credentials")]
-from persistent_issuer import PersistentIssuer, LEGACY_POLICY, EPOCH_POLICY
+from persistent_issuer import PersistentIssuer, LEGACY_POLICY, EPOCH_POLICY, LEAF_LAB_POLICY, LEAF_BETA_POLICY
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.x509.oid import ExtendedKeyUsageOID
@@ -64,13 +64,45 @@ def unique(pairs):
 
 
 BETA_MODE = "private-beta-v1"
+PERSISTENT_MODE = "persistent-v1"
+PERSISTENT_KEYS = {"service_mode","session_seconds","leaf_policy","song_scopes","song_original_bytes"}
+
+
+def persistent_options(profile):
+    """Trusted composition only; never infer persistent from a missing cutoff."""
+    if profile.get("service_mode") != PERSISTENT_MODE:
+        require(not (set(profile) & (PERSISTENT_KEYS|{"service_until"})))
+        return None
+    require(PERSISTENT_KEYS <= set(profile) and profile.get("authority_mode")==BETA_MODE
+            and profile.get("leaf_policy")==LEAF_BETA_POLICY and "trust_epoch" in profile)
+    require(type(profile["session_seconds"]) is int and 300<profile["session_seconds"]<=28800
+            and type(profile["song_original_bytes"]) is int and profile["song_original_bytes"]>0)
+    scopes=profile["song_scopes"]
+    require(type(scopes) is list and 1<=len(scopes)<=2)
+    rows=[]
+    for q in scopes:
+        require(type(q) is dict and set(q)=={"owner","project","device","historical_bytes"}
+                and all(uuid4_value(q[k]) for k in ("owner","project","device"))
+                and type(q["historical_bytes"]) is int and q["historical_bytes"]>=0)
+        rows.append((q["owner"],q["project"],q["device"],q["historical_bytes"]))
+    require(all(len({r[i] for r in rows})==len(rows) for i in range(3)))
+    if profile["close_at"] is None:
+        require(type(profile.get("service_until")) is int and "admission" in profile)
+        plans=parse_profile(profile["admission"])
+        require(all(p["mode"]=="existing" for p in plans.values()))
+        require({(p["owner"],p["project"],p["device_id"]) for p in plans.values()}=={r[:3] for r in rows})
+    else:
+        require(type(profile["close_at"]) is int and profile["close_at"]==0 and
+                "service_until" not in profile and "admission" not in profile)
+    return {"song_scopes":tuple(rows),"song_original_bytes":profile["song_original_bytes"]}
 
 
 def authority_subjects(profile):
     """Exact legacy profile or explicit two-subject beta; no implicit upgrade."""
     require(type(profile) is dict)
-    beta_keys = KEYS | {"authority_mode"}
-    beta = set(profile)-{"admission","trust_epoch"} == beta_keys and profile["authority_mode"] == BETA_MODE
+    song=persistent_options(profile)
+    beta_keys = KEYS | {"authority_mode"} | (PERSISTENT_KEYS if song is not None else set())
+    beta = set(profile)-{"admission","trust_epoch","service_until"} == beta_keys and profile["authority_mode"] == BETA_MODE
     require(beta or set(profile) == KEYS)
     if "admission" in profile:
         require(beta)
@@ -114,7 +146,7 @@ def settings(config_path, profile_path):
     identity = profile["db_identity"]
     require(identity is None or (type(identity) is list and len(identity) == 2
                                   and all(type(n) is int and n >= 0 for n in identity)))
-    require(type(profile["close_at"]) is int)
+    require(type(profile["close_at"]) is int or (profile.get("service_mode")==PERSISTENT_MODE and profile["close_at"] is None))
     return config, profile
 
 
@@ -123,14 +155,19 @@ def compose(config, profile, *, initialize=False, for_cancel=False):
     require(not beta or not initialize)
     admitted = frozenset((config.oidc.issuer, s) for s in subjects)
     now = int(time.time())
+    song=persistent_options(profile)
     close = profile["close_at"]
-    # Closing is attended; permit cancellation after the session deadline while
-    # authority still loads, but never start a listener outside the window.
-    if not for_cancel:
-        require(now < close <= now + 3600)
+    # Persistent service validity is a certificate/Edge authority bound,
+    # not an admission/session deadline. Closed profile never serves.
+    if song is not None and not for_cancel:
+        require(close is None and type(profile["service_until"]) is int and now+8<profile["service_until"])
+        close=profile["service_until"]
+    elif not for_cancel:
+        require(type(close) is int and now < close <= now + 3600)
     issuer = PersistentIssuer.load(canonical(profile["authority_dir"]),
                                    expected_ca_sha256=profile["ca_sha256"], now=now,
-                                   policy=profile.get("trust_epoch",{}).get("policy",LEGACY_POLICY))
+                                   policy=profile.get("trust_epoch",{}).get("policy",LEGACY_POLICY),
+                                   leaf_policy=profile.get("leaf_policy",LEAF_LAB_POLICY))
     if not for_cancel:
         require(issuer.ca_expires_at >= close + 86400)
     cafile = canonical(profile["client_ca"])
@@ -148,6 +185,9 @@ def compose(config, profile, *, initialize=False, for_cancel=False):
     options = dict(enable_companion=True, enable_channel=True, enable_lifecycle=True,
                    pairing_environment=profile["environment"], certificate_issuer=issuer,
                    enable_frame_recipes=True, enable_mix=True)
+    if song is not None:
+        from montara_core.application.pairing import SONG_CREDENTIAL_TTL
+        options.update(song,credential_ttl=SONG_CREDENTIAL_TTL)
     path = config.sqlite_path
     if initialize:
         require(profile["db_identity"] is None)
@@ -236,9 +276,16 @@ def serve(config, profile):
         # gate; loopback alone is NOT proof of exclusive Edge provenance.
         transport = SupervisorIPC()
         ca_until = int(x509.load_pem_x509_certificate(ca.read_bytes()).not_valid_after_utc.timestamp())
+        mode={}
+        if profile.get("service_mode")==PERSISTENT_MODE:
+            # compose already verified real leaf/CA margins against the sealed
+            # root authority bound, which includes external Edge validity.
+            server_until=int(x509.load_pem_x509_certificate(cert.read_bytes()).not_valid_after_utc.timestamp())
+            mode={"service_mode":PERSISTENT_MODE,"session_seconds":profile["session_seconds"],
+                  "server_until":min(server_until,profile["service_until"])}
         admission = NetworkAdmission(core, profile["admission"], close_at=profile["close_at"],
                                      ca_until=ca_until, transport=transport,
-                                     inspect_leaf=inspect_admission_leaf)
+                                     inspect_leaf=inspect_admission_leaf,**mode)
         remote_core = replace(core, channel=admission)
     with ExitStack() as stack:
         # Both factories bind loopback only. No listener is constructed before
@@ -258,7 +305,11 @@ def serve(config, profile):
             t.start()
         try:
             print("H43_CORE_READY", flush=True)
-            while not stop.wait(.2) and time.time() < profile["close_at"]:
+            end=profile["service_until"] if profile.get("service_mode")==PERSISTENT_MODE else profile["close_at"]
+            # The root supervisor also uses a monotonic bound; never extend
+            # availability on wall-clock regression or by HTTP traffic.
+            mono_end=time.monotonic()+max(0,end-time.time())
+            while not stop.wait(.2) and time.time()<end and time.monotonic()<mono_end:
                 if admission is not None and admission.stopped:
                     raise StorageError("admission stopped; preserve window")
                 if not all(t.is_alive() for t in threads):
