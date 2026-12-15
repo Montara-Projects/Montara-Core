@@ -1,0 +1,26 @@
+name: Full-song AV differential only
+on:
+  push:
+    branches: [eugenia-003/full-song-av-check]
+permissions:
+  contents: read
+jobs:
+  differential:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Require local FFmpeg for small extraction and prefix checks
+        run: |
+          command -v ffmpeg || (sudo apt-get update -qq && sudo apt-get install -y ffmpeg)
+          command -v ffprobe
+      - name: Exact source and new differential tests only
+        run: |
+          git rev-parse HEAD
+          git hash-object experiments/av_h4_2/mix_pcm.py src/montara_core/adapters/zucker_engine.py tests/test_full_song_av.py
+          PYTHONPATH=src python -B tests/test_full_song_av.py -v
