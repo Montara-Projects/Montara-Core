@@ -305,8 +305,9 @@ def _check_master(path, duration_ms):
 
 def _check_camera(path, end_ms, *, exact_end_frame=None, song_timeout=None):
     """H2 flat CFR30: verify decoded PTS coverage, no 150ms allowance."""
-    if song_timeout is not None and exact_end_frame is None:
-        raise EngineExecutionError("Song source requires exact frames")
+    if song_timeout is not None and (type(exact_end_frame) is not int
+            or not 1 <= exact_end_frame <= 86400 * 30):
+        raise EngineExecutionError("Song source requires exact frames within source endpoint")
     timing = {} if song_timeout is None else {"timeout": song_timeout}
     info = _probe(path, "-show_streams", "-show_format", **timing)
     videos = [s for s in info["streams"] if s["codec_type"] == "video"]
@@ -389,7 +390,7 @@ def _verify_manifest(root, recipe, sources, master, *, frame_schema=False):
 
 def song_phase_timeout(total_frames):
     """Local watchdog for one heavy phase; independent of the authority lease."""
-    if type(total_frames) is not int or not 30 <= total_frames <= 23400:
+    if type(total_frames) is not int or not 1 <= total_frames <= 23400:
         raise EngineExecutionError("Song duration outside authorized profile")
     return (4 * total_frames + 29) // 30 + 300
 
@@ -486,6 +487,10 @@ class ZuckerEngineAdapter:
             return self._render_checked(spec, full_song=True) if full_song else self._render_checked(spec)
         except EngineExecutionError:
             raise
+        except NativeTimeoutDrained as exc:
+            if full_song:
+                raise EngineTimeoutDrained("Song media phase timed out; owned process drained") from exc
+            raise EngineExecutionError("Engine input, execution or candidate verification failed") from exc
         except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, EOFError, wave.Error) as exc:
             raise EngineExecutionError("Engine input, execution or candidate verification failed") from exc
 
@@ -702,5 +707,9 @@ class ZuckerEngineAdapter:
                            "candidate": {k: v for k, v in candidate.items() if k != "path"},
                            "stage_semantics": _stage_semantics(schema)}, stream, sort_keys=True)
             return candidate
+        except NativeTimeoutDrained as exc:
+            if full_song:
+                raise EngineTimeoutDrained("Song media verification timed out; owned process drained") from exc
+            raise EngineExecutionError("Engine execution or candidate verification failed") from exc
         except (OSError, subprocess.SubprocessError, ValueError, KeyError) as exc:
             raise EngineExecutionError("Engine execution or candidate verification failed") from exc
