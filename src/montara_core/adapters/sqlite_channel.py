@@ -77,7 +77,8 @@ class SQLiteChannelStore(SQLiteDatabase):
         """Scope-specific volatile authorization reset, never a job/receipt reset."""
         with self._connection() as db:
             db.execute("BEGIN IMMEDIATE")
-            if self._device(db,actor,device_id)!=project:
+            # A revoked configured device must not prevent service for another owner.
+            if db.execute("SELECT 1 FROM channel_devices d JOIN projects p ON p.id=d.project_id AND p.owner_id=d.owner_id WHERE d.id=? AND d.owner_id=? AND p.id=?",(device_id,actor,project)).fetchone() is None:
                 raise ChannelDenied("admission scope denied")
             if require_idle and db.execute("SELECT 1 FROM jobs WHERE project_id=? AND state IN ('queued','running')",(project,)).fetchone():
                 raise ChannelDenied("active work must settle before replacing admission")

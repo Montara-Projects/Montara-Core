@@ -18,6 +18,7 @@ from montara_core.application.identity import Session
 from montara_core.application.pairing import secret_hash
 from montara_core.application.ports import StorageError
 from montara_core.domain.channel import ChannelDenied, CAPABILITIES, LIFECYCLE
+from montara_core.domain.mix import SONG_PROFILE
 
 
 def uuid4_value(value):
@@ -408,9 +409,26 @@ class NetworkAdmission:
                 require(uuid4_value(job_id) and self._core.jobs.get_job(session.account,job_id).project_id==p["project"])
             if operation!="get-mix-recipe":
                 with self._state:
-                    require(any(l.phase=="active" and self._valid(l) and
-                                l.event["owner"]==session.account and l.event["device_id"]==p["device_id"]
-                                for l in self._leases.values()))
+                    active=[l for l in self._leases.values() if l.phase=="active" and self._valid(l) and
+                            l.event["owner"]==session.account and l.event["device_id"]==p["device_id"]]
+                require(len(active)==1)
+                # Refuse a new heavy job that lacks even one phase's authorized
+                # horizon plus close margin. Companion checks the full budget.
+                frames=None
+                if operation=="create-mix-job":
+                    require(uuid4_value(body.get("mix_revision_id")))
+                    revision=self._core.pairing.browser_request(session,"get-mix-recipe",
+                        {"project_id":p["project"],"mix_revision_id":body["mix_revision_id"],"consent":True})
+                    if revision is not None and revision["plan"]["profile"]==SONG_PROFILE:
+                        frames=revision["plan"]["sample_count"]//1600
+                elif operation=="create-job" and uuid4_value(body.get("recipe_id")):
+                    recipe=self._core.media.get_recipe(session.account,body["recipe_id"])
+                    require(recipe.project_id==p["project"])
+                    if recipe.shots and hasattr(recipe.shots[0],"frame_count"):
+                        frames=sum(s.frame_count for s in recipe.shots)
+                if frames is not None:
+                    required=(4*frames+29)//30+300+120
+                    require(min(active[0].until-time.time(),active[0].mono_until-time.monotonic())>required)
             return self._core.pairing.browser_request(session,operation,body)
 
     def revoke(self,session,body):

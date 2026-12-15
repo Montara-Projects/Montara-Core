@@ -230,7 +230,8 @@ class SQLiteCompanionStore(SQLiteDatabase):
                     candidate["sha256"],candidate["size_bytes"],candidate["engine_version"],candidate["engine_revision"])
                 if canonical_json(expected)!=canonical_json(candidate_manifest):
                     raise StorageError("candidate attestation mismatch")
-                if type(candidate["size_bytes"]) is not int or not 0<candidate["size_bytes"]<=envelope["max_candidate_bytes"]:
+                maximum=SONG_MAX_CANDIDATE_BYTES if envelope["profile"]==SONG_FRAME_PROFILE and document.get("schema")==2 else MAX_CANDIDATE_BYTES
+                if type(candidate["size_bytes"]) is not int or not 0<candidate["size_bytes"]<=maximum:
                     raise TransitionError("candidate exceeds engineering limit")
             except (KeyError,TypeError,ValueError,RecursionError):
                 raise StorageError("invalid candidate attestation") from None

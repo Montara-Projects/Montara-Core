@@ -163,7 +163,12 @@ class FullSongTests(unittest.TestCase):
         self.assertEqual(self.original("video",2*GIB,selection=sel),video)
         with self.assertRaises(TransitionError):
             self.original("video",2*GIB+1,selection=sel)
-        own=[video,self.original("video",2*GIB),self.original("audio",240*MIB),self.original("audio",240*MIB)]
+        second=self.original("video",2*GIB)
+        third_id=str(uuid4())
+        third=self.original("audio",240*MIB,selection=third_id)
+        # Model lost ACK for the third selected original: exact replay, no extra slot.
+        self.assertEqual(self.original("audio",240*MIB,selection=third_id),third)
+        own=[video,second,third,self.original("audio",240*MIB)]
         with self.assertRaises(TransitionError):
             self.original("audio",1)
         with self.assertRaises(InvalidValue):
@@ -225,6 +230,24 @@ class FullSongTests(unittest.TestCase):
         with self.assertRaises(ChannelDenied):
             self.core.channel.dispatch(old,"hello",self.message("hello"))
 
+    def test_near_expiry_denies_heavy_job_before_enqueue(self):
+        self.promote(0)
+        now=int(time.time())
+        profile={"schema":1,"window_id":str(uuid4()),"ingress":"exclusive-vpc-v1",
+            "plans":[{"owner":self.owner,"project":self.project,"association_id":str(uuid4()),
+                      "mode":"existing","device_id":self.scope["device"]}]}
+        net=NetworkAdmission(self.core,profile,close_at=None,ca_until=now+100000,server_until=now+300,
+            transport=Transport(),inspect_leaf=self.issuer.leaves.__getitem__,service_mode="persistent-v1")
+        c=net.context(self.session,{"project_id":self.project});c.pop("challenge_until")
+        self.assertLessEqual(net.admit(self.session,{**c,"consent":True},"8.8.8.8")["session_until"],now+300)
+        net.dispatch(self.cert,"hello",self.message("hello"))
+        own=[self.original("audio",1000),self.original("audio",1000)]
+        revision=self.save_mix(own)
+        with self.assertRaises(ChannelDenied):
+            net.persistent_browser(self.session,"create-mix-job",{"project_id":self.project,"key":"too-late","mix_revision_id":revision["id"],"consent":True})
+        with sqlite3.connect(self.path) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM jobs").fetchone()[0],0)
+
     def test_persistent_session_one_shot_idle_replacement_and_restart(self):
         self.promote(0)
         transport=Transport()
@@ -259,6 +282,15 @@ class FullSongTests(unittest.TestCase):
         net.dispatch(self.cert,"hello",self.message("hello"))
         with self.assertRaises(ChannelDenied):
             net.persistent_browser(self.session,"invite",{"project_id":self.project,"rotate_device_id":self.scope["device"],"consent":True})
+        # A queued work item blocks idle replacement; no retire event on denial.
+        own=[self.original("audio",1000),self.original("audio",1000)]
+        revision=self.save_mix(own)
+        job=net.persistent_browser(self.session,"create-mix-job",{"project_id":self.project,"key":"pending","mix_revision_id":revision["id"],"consent":True})
+        events=len(transport.events)
+        with self.assertRaises(ChannelDenied):
+            admit(ticket())
+        self.assertEqual(len(transport.events),events)
+        self.core.jobs.cancel(self.owner,job["id"],job["generation"])
         # New process-generation model: no old active lease or challenge.
         next_net=make()
         with self.assertRaises(ChannelDenied):
