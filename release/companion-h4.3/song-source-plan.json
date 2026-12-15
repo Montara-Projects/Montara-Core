@@ -1,0 +1,26 @@
+{
+  "schema": 1,
+  "purpose": "source-only differential; no wheel, slot, installation or deployment authorization",
+  "base": "1590fa5cb7b0c2fa4f92bd3e58a0aa135c41a1d7",
+  "dependencies": [
+    {
+      "pr": 81,
+      "commit": "75097815d15ce56ddfdeb8edd587ef4f3c574768"
+    },
+    {
+      "pr": 80,
+      "commit": "9af2f1d23de4d6aaf8cbe27016e80648ca42ab4f"
+    },
+    {
+      "pr": 83,
+      "commit": "b6ce1e500992f2acdc92c20e829fd9924fd31d96"
+    }
+  ],
+  "av_blobs": {
+    "experiments/av_h4_2/mix_pcm.py": "4a5955b35ac5bd32fee3365ec4d31dd482e7b435",
+    "src/montara_core/adapters/zucker_engine.py": "87a1a4ef730ede206ce57b05534cf2c332e79745",
+    "src/montara_core/adapters/frame_export.py": "83816757b2b1cec93414ad9ad6ffc8df323206a1",
+    "src/montara_core/adapters/pcm_wav.py": "ce12e039bc7a984b15017df8bd5af13665202058"
+  },
+  "promotion": "After QA and explicit FER GO: generate integrated Core wheel and new protected provenance and inventory, include song.full.v1 only in the new independently approved sealed slot. Never modify previous seals."
+}

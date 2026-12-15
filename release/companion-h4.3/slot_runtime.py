@@ -155,7 +155,8 @@ def preflight(expected_manifest,*,seal_sha=None):
         for name,folder in (("song_range","companion_h4_2"),("song_selection","h43")):
             mod=importlib.import_module(name)
             need(Path(mod.__file__).resolve()==APP/folder/(name+".py") and "app/"+folder+"/"+name+".py" in m["files"],"song sealed module")
-    from composition import FrameAdapter
+    from composition import FrameAdapter,git_blob
+    if song:need(git_blob((APP/"av_h4_2/mix_pcm.py").read_bytes())=="4a5955b35ac5bd32fee3365ec4d31dd482e7b435","exact song MIX worker source")
     from mix_session import MixWorker
     renderer=ROOT/"checkouts/renderer";engine=ROOT/"checkouts/engine"
     ffmpeg=ROOT/("media/ffmpeg" if macos else "media/ffmpeg.exe")
