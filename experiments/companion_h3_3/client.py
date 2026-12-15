@@ -531,7 +531,7 @@ class LifecycleClient(ChannelClient):
 
     def register_original(self,selection_id,kind,digest,size):
         check(uuid4_value(selection_id) and kind in {"video","audio"} and sha_value(digest)
-              and type(size) is int and 0<size<=((min(self.original_budget,2**32+7) if kind=="audio" else self.original_budget)
+              and type(size) is int and 0<size<=((min(self.original_budget,2**32-1) if kind=="audio" else self.original_budget)
               if getattr(self,"song_enabled",False) and "song.full.v1" in self.negotiated else 32*1024*1024))
         value=self._exchange("register-original",{"selection_id":selection_id,"kind":kind,
             "role":"original","sha256":digest,"size_bytes":size,"consent":True})

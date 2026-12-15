@@ -201,7 +201,7 @@ class MixWorker:
             code=run_native([sys.executable,"-I","-B",*(["-X","utf8"] if self.native_platform is not None else []),
                              str(self.worker),str(root.path/"worker-config.json")],
                 cwd=worker.path,env=child_env,log=log,
-                timeout=(4*env["snapshot"]["sample_count"]//48000+300 if env["profile"]==SONG_MIX_PROFILE else self.timeout),
+                timeout=((4*env["snapshot"]["sample_count"]+47999)//48000+300 if env["profile"]==SONG_MIX_PROFILE else self.timeout),
                 stop_requested=stop_requested)
         if code!=0:raise MixFailedDrained("MIX worker failed with drained process tree")
         manifest=read(worker,"master-manifest.json")

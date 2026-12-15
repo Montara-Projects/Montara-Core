@@ -45,7 +45,7 @@ def validate_mix_envelope(env,scope,request,*,song_enabled=False,original_budget
         check(rid in expected and rid not in seen and s["role"]=="original" and s["kind"]=="audio" and
               "mix_binding" not in s and type(s["revision"]) is int and s["revision"]>0 and
               (s["sha256"],s["size_bytes"])==(expected[rid]["sha256"],expected[rid]["size_bytes"]) and
-              type(s["size_bytes"]) is int and 0<s["size_bytes"]<=(min(original_budget,2**32+7) if full_song else LIMIT),"MIX original identity")
+              type(s["size_bytes"]) is int and 0<s["size_bytes"]<=(min(original_budget,2**32-1) if full_song else LIMIT),"MIX original identity")
         seen.add(rid)
     check(not full_song or sum(s["size_bytes"] for s in sources)<=original_budget,"MIX source budget")
     return env

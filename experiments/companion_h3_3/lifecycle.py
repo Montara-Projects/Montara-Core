@@ -112,7 +112,7 @@ class State:
                 ({".mp4",".mov"} if kind=="video" else {".wav"}),"unsupported original")
         root=Root(p.parent)
         with root.open() as fd,regular(fd,locator(p.name)) as stream:
-            limit=(min(self.original_budget,2**32+7) if kind=="audio" else self.original_budget) if getattr(self,"song_enabled",False) else MAX_FILE
+            limit=(min(self.original_budget,2**32-1) if kind=="audio" else self.original_budget) if getattr(self,"song_enabled",False) else MAX_FILE
             digest,size=hash_stream(stream,limit=limit)
         record={"selection_id":selection_id,"root":str(root.path),"identity":list(root.identity),
                 "filename":p.name,"kind":kind,"sha256":digest,"size_bytes":size}

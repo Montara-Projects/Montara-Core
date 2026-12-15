@@ -94,7 +94,7 @@ class IntegratedState(State):
                   "canonical distinct selected original")
             check(path.suffix.lower() in ({".mp4",".mov"} if kind=="video" else {".wav"}),"song source format")
             root=Root(path.parent)
-            limit=min(self.original_budget,2**32+7) if kind=="audio" else self.original_budget
+            limit=min(self.original_budget,2**32-1) if kind=="audio" else self.original_budget
             with root.open() as fd,regular(fd,locator(path.name)) as stream:
                 identity=tuple(file_identity(stream))
                 check(identity not in identities and hash_stream(stream,limit=limit)==(digest,size),"song source changed")

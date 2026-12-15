@@ -17,6 +17,8 @@ on:
       - 'experiments/companion_h4_2/frame_session.py'
       - 'experiments/companion_h4_2/preview.py'
       - 'experiments/companion_h4_2/preview-player.js'
+      - 'experiments/owner_h4_3/frame-editor.js'
+      - 'experiments/owner_h4_3/test_full_song_editor.cjs'
       - '.github/workflows/h44-full-song-client.yml'
   workflow_dispatch:
 permissions:
@@ -47,3 +49,8 @@ jobs:
         working-directory: experiments/companion_h4_2
         env:
           PYTHONPATH: ../../src:../companion_h3_2:../companion_h3_3:../av_h4_2
+  editor-delta:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: node experiments/owner_h4_3/test_full_song_editor.cjs
