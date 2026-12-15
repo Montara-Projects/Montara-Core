@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from ipaddress import IPv4Address
 import re
+import secrets
 import threading
 import time
 from uuid import UUID, uuid4
@@ -77,15 +78,26 @@ class Lease:
 
 class NetworkAdmission:
     def __init__(self, core, profile, *, close_at, ca_until, transport,
-                 inspect_leaf: Callable[[str], tuple[str, float, int]]):
+                 inspect_leaf: Callable[[str], tuple[str, float, int]],
+                 service_mode="window-v1", server_until=None, session_seconds=28800):
         self._core=core
         self._plans=parse_profile(profile)
         self._window=profile["window_id"]
         now=time.time()
-        require(type(close_at) is int and now<close_at<=now+3600 and
-                type(ca_until) is int and close_at<ca_until)
-        self._close=close_at
-        self._mono_close=time.monotonic()+close_at-now
+        require(service_mode in ("window-v1","persistent-v1"))
+        self.persistent=service_mode=="persistent-v1"
+        if self.persistent:
+            require(close_at is None and type(server_until) is int and type(ca_until) is int
+                    and now+8<min(server_until,ca_until) and
+                    type(session_seconds) is int and 300<=session_seconds<=28800 and
+                    all(p["mode"]=="existing" for p in self._plans.values()))
+            self._close=min(server_until,ca_until)
+            self._session_seconds=session_seconds
+        else:
+            require(type(close_at) is int and now<close_at<=now+3600 and
+                    type(ca_until) is int and close_at<ca_until and server_until is None)
+            self._close=close_at
+        self._mono_close=time.monotonic()+self._close-now
         self._ca=ca_until
         self._transport=transport
         # Trusted composition supplies certificate metadata, never browser input.
@@ -101,6 +113,10 @@ class NetworkAdmission:
         self._renewal_fp=None
         self._renewal_hello=False
         self._renewal_admitted=False
+        self._challenges={}
+        if self.persistent:
+            for p in self._plans.values():
+                self._core.identity.invalidate_admission_grants(p["owner"],p["project"],p["device_id"])
 
     @property
     def lifecycle_enabled(self):
@@ -141,6 +157,13 @@ class NetworkAdmission:
                 "association_id":p["association_id"],"mode":p["mode"],"device_id":p["device_id"]}
         if self.renewal:
             result.update(predecessor=p["predecessor"],epoch_id=p["epoch_id"])
+        if self.persistent:
+            with self._serialized(5.0):
+                challenge=secrets.token_hex(32)
+                until=min(int(time.time())+300,self._close)
+                self._challenges[session.account]=(challenge,secret_hash(session.context),
+                    p["project"],until,time.monotonic()+until-time.time())
+                result.update(service_mode="persistent-v1",challenge=challenge,challenge_until=until)
         return result
 
     def renewal_browser(self,session,operation,body):
@@ -228,30 +251,51 @@ class NetworkAdmission:
         fields={"schema","window_id","challenge","project_id","association_id","mode","device_id","consent"}
         if self.renewal:
             fields|={"predecessor","epoch_id"}
+        if self.persistent:
+            fields|={"service_mode"}
         require(type(body) is dict and set(body)==fields and type(body["schema"]) is int and
                 body["schema"]==1 and body["window_id"]==self._window and digest(body["challenge"]) and
-                uuid4_value(body["device_id"]) and body["consent"] is True)
+                uuid4_value(body["device_id"]) and body["consent"] is True and
+                 (not self.persistent or body["service_mode"]=="persistent-v1"))
         observed=public_ipv4(observed)
         with self._serialized(5.0) as deadline:
             p=self._plan(session,body["project_id"])
             require((body["association_id"],body["mode"])==(p["association_id"],p["mode"]) and
                     (p["device_id"] is None or body["device_id"]==p["device_id"]))
-            with self._state:
-                require(not any(l.event["owner"]==session.account or l.event["device_id"]==body["device_id"] or
-                                l.phase=="pending" for l in self._leases.values() if self._valid(l)))
             context=secret_hash(session.context)
+            if self.persistent:
+                ticket=self._challenges.get(session.account)
+                require(ticket is not None and ticket[:3]==(body["challenge"],context,p["project"])
+                        and time.time()<ticket[3] and time.monotonic()<ticket[4])
+                del self._challenges[session.account]
+                with self._state:
+                    previous=[l for l in self._leases.values() if self._valid(l) and
+                              (l.event["owner"]==session.account or l.event["device_id"]==body["device_id"])]
+                    require(len(previous)<=1 and (not previous or previous[0].phase=="active"))
+                if previous:
+                    self._core.identity.invalidate_admission_grants(session.account,p["project"],body["device_id"],require_idle=True)
+                    self._retire_lease(previous[0],deadline)
+                else:
+                    self._core.identity.invalidate_admission_grants(session.account,p["project"],body["device_id"])
+            else:
+                with self._state:
+                    require(not any(l.event["owner"]==session.account or l.event["device_id"]==body["device_id"] or
+                                    l.phase=="pending" for l in self._leases.values() if self._valid(l)))
             if self.renewal:
                 require(not self._renewal_admitted and body["predecessor"]==p["predecessor"] and body["epoch_id"]==p["epoch_id"])
                 fp,credential_until,bound=self._renewal_credential(p,context,confirmed=False)
             else:
                 fp,credential_until,bound=self._credential(session.account,p["project"],body["device_id"],context,p["mode"])
             now=int(time.time())
-            expires=min(now+300,self._close,self._ca,credential_until,bound)
+            session_until=min(now+self._session_seconds,self._close,self._ca,credential_until,bound) if self.persistent else self._close
+            expires=min(now+300,session_until,self._ca,credential_until,bound)
             require(expires>time.time()+8)
             event={"window_id":self._window,"event_id":str(uuid4()),"challenge":body["challenge"],
                    "owner":session.account,"project":p["project"],"association_id":p["association_id"],
                    "mode":p["mode"],"device_id":body["device_id"],"certificate_sha256":fp,
                    "session_hash":context,"observed_ipv4":observed,"issued_at":now,"expires_at":expires}
+            if self.persistent:
+                event["session_until"]=session_until
             mono_until=min(self._mono_close,time.monotonic()+expires-time.time())
             if self.renewal:
                 self._renewal_admitted=True
@@ -265,7 +309,10 @@ class NetworkAdmission:
                 # expired leases indefinitely or invent a new challenge.
                 self._leases={k:v for k,v in self._leases.items() if self._valid(v)}
                 self._leases[fp]=lease
-            return {"schema":1,"status":"pending"}
+            result={"schema":1,"status":"pending"}
+            if self.persistent:
+                result["session_until"]=session_until
+            return result
 
     def _scope(self,event):
         return {"owner":event["owner"],"project":event["project"],"device":event["device_id"],
@@ -290,6 +337,11 @@ class NetworkAdmission:
                             (CAPABILITIES|{LIFECYCLE})<=set(result["capabilities"]))
                     self._renewal_hello=True
                     return result
+            if self.persistent:
+                with self._serialized(3.0):
+                    with self._state:
+                        require(self._leases.get(certificate_sha256)==lease and self._valid(lease))
+                    return self._core.channel.dispatch(certificate_sha256,operation,body)
             return self._core.channel.dispatch(certificate_sha256,operation,body)
         event=lease.event
         require(operation==("pair-confirm" if event["mode"] in ("initial","renewal") else "hello"))
@@ -314,6 +366,9 @@ class NetworkAdmission:
                 confirmation.update(event_id=str(uuid4()),issued_at=int(time.time()),
                     credential_until=credential_until,registry_until=registry_until,ca_until=self._ca)
                 until=min(self._close,credential_until,registry_until,self._ca)
+                if self.persistent:
+                    confirmation["session_until"]=event["session_until"]
+                    until=min(until,event["session_until"])
                 active=Lease(event,"active",until,min(self._mono_close,time.monotonic()+until-time.time()))
                 self._call("confirm",confirmation,deadline,post_commit=True)
                 require(self._valid(active))
@@ -324,9 +379,46 @@ class NetworkAdmission:
                 self._stopped.set()
                 raise StorageError("confirmation outcome uncertain; preserve") from None
 
+    def _retire_lease(self,lease,deadline):
+        with self._state:
+            require(self._leases.get(lease.event["certificate_sha256"])==lease)
+            self._leases.pop(lease.event["certificate_sha256"])
+        event={k:lease.event[k] for k in ("window_id","challenge","owner","project","association_id",
+                                         "device_id","certificate_sha256")}
+        event.update(event_id=str(uuid4()),issued_at=int(time.time()))
+        self._call("retire",event,deadline,post_commit=True)
+
+    def persistent_browser(self,session,operation,body):
+        """Keep owner work within the admitted private scope; no logout-based job stop."""
+        require(self.persistent and isinstance(session,Session) and type(body) is dict)
+        p=self._plans.get(session.account)
+        require(p is not None)
+        with self._serialized(5.0):
+            self._plan(session,p["project"])
+            require(operation in ("save-mix-recipe","get-mix-recipe","create-mix-job",
+                                  "save-frame-recipe","create-job","claim","assign"))
+            if "project_id" in body:
+                require(body["project_id"]==p["project"])
+            if "device_id" in body:
+                require(body["device_id"]==p["device_id"])
+            if operation in ("claim","assign"):
+                ref=body.get("ref",{})
+                require(operation=="claim" or type(ref) is dict)
+                job_id=body.get("job_id") if operation=="claim" else ref.get("job_id")
+                require(uuid4_value(job_id) and self._core.jobs.get_job(session.account,job_id).project_id==p["project"])
+            if operation!="get-mix-recipe":
+                with self._state:
+                    require(any(l.phase=="active" and self._valid(l) and
+                                l.event["owner"]==session.account and l.event["device_id"]==p["device_id"]
+                                for l in self._leases.values()))
+            return self._core.pairing.browser_request(session,operation,body)
+
     def revoke(self,session,body):
         require(not self.renewal)
         with self._serialized(5.0) as deadline:
+            if self.persistent:
+                p=self._plans.get(session.account)
+                require(p is not None and body.get("device_id")==p["device_id"])
             result=self._core.pairing.browser_request(session,"revoke",body)
             # Revocation remains a domain operation; never infer a network
             # retirement from a browser claim. Preserve original lease fp
