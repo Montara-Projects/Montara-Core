@@ -9,6 +9,7 @@ from montara_core.application.identity import Session
 PAIR_TTL = 300
 PAIR_CAPACITY = 4096
 CREDENTIAL_TTL = 86400
+SONG_CREDENTIAL_TTL = 7 * 86400
 MAX_DEVICES = 8
 
 
