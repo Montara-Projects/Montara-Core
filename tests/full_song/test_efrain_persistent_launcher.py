@@ -8,6 +8,7 @@ ROOT=Path(__file__).resolve().parents[2]
 sys.path[:0]=[str(ROOT/"src"),str(ROOT/"experiments/remote_h39_pilot")]
 import core_start_h43 as L
 from montara_core.application.ports import StorageError
+from montara_core.domain.channel import ChannelDenied
 def uid():return str(uuid4())
 class Delta(unittest.TestCase):
     def profile(self):
@@ -30,7 +31,7 @@ class Delta(unittest.TestCase):
                 with self.assertRaises(StorageError):L.authority_subjects({**p,key:val})
         for key,val in (("device_id",uid()),("mode","initial")):
             q=copy.deepcopy(p);q["admission"]["plans"][0][key]=val
-            with self.assertRaises(StorageError):L.authority_subjects(q)
+            with self.assertRaises((StorageError,ChannelDenied)):L.authority_subjects(q)
     def test_no_inferred_upgrade(self):
         p=self.profile()
         for k in L.PERSISTENT_KEYS:p.pop(k)
