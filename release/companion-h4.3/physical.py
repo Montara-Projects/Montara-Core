@@ -179,6 +179,9 @@ class NativePhysical:
         self.leaf_policy=config.get("leaf_policy","leaf-24h-v1")
         self.host,self.port=config["host"],config["port"]
         self.close_at=min(int(time.time())+900,config["service_until"]) if self.song_enabled else config["close_at"]
+        import threading
+        self.stop_event=threading.Event()
+        self.mono_until=time.monotonic()+self.close_at-time.time()
         self.session_until=None;self.admission_ticket=None;self.source_meta=None
         self.owner,self.project=config["owner"],config["project"]
         self.admission_context=None
@@ -251,6 +254,8 @@ class NativePhysical:
                 from credentials import trusted_pem
                 until=self.admission_ticket["session_until"]
                 leaf=x509.load_pem_x509_certificate((folder/"device.crt").read_bytes())
+                check(604800<=(leaf.not_valid_after_utc-leaf.not_valid_before_utc).total_seconds()<=604860,
+                      "persistent profile requires issued seven-day leaf; maintenance separate")
                 bounds=[int(leaf.not_valid_after_utc.timestamp())]
                 for name in ("server-ca.pem","client-ca.pem"):
                     ca=x509.load_pem_x509_certificate(trusted_pem(self.trust/name))
@@ -265,6 +270,7 @@ class NativePhysical:
             if self.song_enabled:
                 check(time.time()<until-5,"session expired during hello")
                 self.close_at=self.session_until=until
+                self.mono_until=time.monotonic()+until-time.time()
         return scope
 
     def select_song(self,adapter):
@@ -314,12 +320,17 @@ class NativePhysical:
         return scope
 
 def run(physical,accepted,adapter,worker,h41_folder,h42_folder,*,browser_open=None):
+    from contextlib import nullcontext
+    with (installation_lock(private(physical.state),filename="companion-session.lock") if getattr(physical,"song_enabled",False) else nullcontext()):
+        return _run(physical,accepted,adapter,worker,h41_folder,h42_folder,browser_open=browser_open)
+
+def _run(physical,accepted,adapter,worker,h41_folder,h42_folder,*,browser_open=None):
     key=secrets.token_bytes(32);channel=secrets.token_hex(32)
     base=accepted.Ceremony(physical,channel)
     ceremony=IntegratedCeremony(accepted,base,sources=physical.sources,frame_adapter=adapter,mix_worker=worker,
                                 physical_environment=physical.environment)
     with loopback_server(accepted,ceremony,h41_folder,h42_folder,key=key,origin=physical.origin,
-                         native_platform=sys.platform,source_labels=None if physical.song_enabled else tuple(row[0].name for row in physical.sources)) as server:
+                         native_platform=sys.platform,source_labels=None if getattr(physical,"song_enabled",False) else tuple(row[0].name for row in physical.sources)) as server:
         server.timeout=1
         check((browser_open or webbrowser.open)("http://127.0.0.1:"+str(server.server_port)+"/#"+key.hex()+"-"+channel,new=1),"local browser refused")
         print("H43_LOCAL_READY; autoriza en Montara; no cierres Companion.",flush=True)
@@ -330,14 +341,19 @@ def run(physical,accepted,adapter,worker,h41_folder,h42_folder,*,browser_open=No
                 if delivery is None:delivery=time.monotonic()+20
                 if time.monotonic()>delivery:break
             server.handle_request()
-        if ceremony.slice is not None and not ceremony.slice.preview.closed:
-            ceremony.slice.preview.close()
+        if getattr(physical,"song_enabled",False):
+            physical.stop_event.set()
+            # Stop admission to new local requests and wait for the bounded
+            # control owner before touching a view or its handles.
+            with server.control_lock:
+                if ceremony.slice is not None and not ceremony.slice.preview.closed:
+                    ceremony.slice.preview.close()
         if ceremony.phase not in ("result","delivered"):
             waiting=ceremony.waiting_stop(first)
             failure=server.rpc.failure or getattr(base,"failure",None) or accepted.stop_body(ceremony.phase,waiting or "UNEXPECTED")
             print("H43_STOP_PHASE="+failure["phase"]+"; CODE="+failure["code"]+"; PRESERVE; NO_RETRY",flush=True)
             raise RuntimeError("physical session stopped; preserve")
-        print("H43_LOCAL_RESULT=PASS; recibo y MP4 local; reproduccion humana y revocacion pendientes.",flush=True)
+        print("H43_LOCAL_RESULT=PASS; recibo y MP4 local; reproduccion humana pendiente.",flush=True)
         if sys.platform=="win32":
             try:os.startfile(str(physical.export))
             except OSError:print("H43_OPEN_FOLDER=NOT_OPENED",flush=True)

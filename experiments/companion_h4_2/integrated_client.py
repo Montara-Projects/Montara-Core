@@ -59,6 +59,7 @@ class IntegratedClient(LifecycleClient):
         check(type(mix_enabled) is bool,"explicit MIX mode")
         check(close_at is None or (type(close_at) is int and close_at>time.time()),"invalid local deadline")
         self.close_at=close_at
+        self.mono_until=None if close_at is None else time.monotonic()+close_at-time.time()
         self.mix_enabled=mix_enabled
         self._mix_running=None
         super().__init__(*args,**kwargs)
@@ -77,7 +78,7 @@ class IntegratedClient(LifecycleClient):
         self.negotiated=frozenset(result["capabilities"])
         return result
     def _exchange(self,operation,payload,**kwargs):
-        check(self.close_at is None or time.time()<self.close_at-5,"local window closed")
+        check(self.close_at is None or (time.time()<self.close_at-5 and time.monotonic()<self.mono_until-5),"local window closed")
         if operation!="hello":
             check(LIFECYCLE in self.negotiated,"lifecycle not negotiated")
             # Core grants the new capabilities only with the full base
@@ -124,7 +125,8 @@ class IntegratedClient(LifecycleClient):
                   exact_dict(manifest,{"schema","profile","mix_revision_id","mix_plan_sha256","mixer_revision",
                                       "wrapper_revision","master","meter","applied_controls_sha256"}) and
                   manifest["mix_revision_id"]==env["snapshot"]["mix_revision_id"] and
-                  manifest["mix_plan_sha256"]==env["snapshot_sha256"],"MIX manifest mismatch")
+                  manifest["mix_plan_sha256"]==env["snapshot_sha256"] and manifest["profile"]==env["profile"] and
+                  type(manifest["master"]["size_bytes"]) is int and 0<manifest["master"]["size_bytes"]<=env["max_candidate_bytes"],"MIX manifest mismatch")
             return
         return super()._validate_commit_manifest(manifest,ref)
     def read_mix_binding(self,revision):

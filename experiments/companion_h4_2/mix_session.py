@@ -241,7 +241,8 @@ class MixSession:
                 rid=source["representation_id"];b=registry.bindings[registry.key(context,source)]
                 name=rid+".wav"
                 with b.root.open() as src,regular(src,b.filename) as inp,exclusive(dst,name) as out:
-                    check(hash_stream(inp,limit=source["size_bytes"],target=out)==
+                    check(hash_stream(inp,limit=source["size_bytes"],target=out,
+                                      still_allowed=(lambda:not watch.should_stop() and not self.cutoff()) if record["envelope"]["profile"]==SONG_MIX_PROFILE else None)==
                           (source["sha256"],source["size_bytes"]),"MIX staged source changed")
                     out.flush();os.fsync(out.fileno())
                 result[rid]=folder.path/name
@@ -256,6 +257,8 @@ class MixSession:
             check(self.preview_closed() is True,"preview must close before MIX")
             rows=self.client.discover();check(len(rows)==1,"one MIX assignment required")
             rec=record_for(self.state,rows[0]);ref=rec["ref"];env=rec["envelope"];plan=env["snapshot"]
+            if env["profile"]==SONG_MIX_PROFILE:
+                check(self.client.close_at-time.time()>(4*plan["sample_count"]+47999)//48000+300+120,"insufficient song MIX horizon")
             check(ref==body["ref"] and rec["request_id"]==body["request_id"] and
                   (plan["mix_revision_id"],env["snapshot_sha256"])==
                   (self.ready["mix_revision_id"],self.ready["mix_plan_sha256"]),"MIX assignment changed")

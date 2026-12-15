@@ -160,13 +160,15 @@ class IntegratedCeremony:
     def phase(self):
         return self.base.phase
     def cutoff(self):
-        return time.time()>=self.base.p.close_at-5
+        p=self.base.p
+        return time.time()>=p.close_at-5 or (self.song_enabled and (p.stop_event.is_set() or time.monotonic()>=p.mono_until-5))
     def waiting_stop(self,first_deadline):
-        return self.base.waiting_stop(first_deadline)
+        return "WINDOW_CLOSED" if self.cutoff() else self.base.waiting_stop(first_deadline)
     def _prepare(self):
         p=self.base.p
         check(not self.cutoff() and p.scope["environment"]==self.environment,"synthetic active scope required")
         existing=getattr(p,"mode","initial")=="existing"
+        if self.song_enabled:check(len(self.sources)==4 and p.source_meta is not None,"complete local song selection required")
         # Selected credential is checked under the same lock as custody.
         with installation_lock(private(p.state)):
             folder,scope=p.profile.selected()

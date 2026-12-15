@@ -250,9 +250,9 @@ class IntegratedState(State):
              "manifest":manifest,"plan":plan,"worker_identity":verified["worker_identity"]}
         write(self.derived,b["representation_id"]+".json",row)
         return b
-    def registry(self,sources):
+    def registry(self,sources,*,still_allowed=None):
         originals=[s for s in sources if s["role"]=="original"]
-        registry=super().registry(originals)
+        registry=super().registry(originals,still_allowed=still_allowed)
         context=tuple(self.scope[k] for k in ("environment","owner","project","device"))
         for source in sources:
             if source["role"]=="original":continue
@@ -263,8 +263,10 @@ class IntegratedState(State):
                   source["revision"]==1 and source["catalog_location_ids"]==[row["receipt"]["location"]["id"]],
                   "derived source not locally authorized")
             root=self.mix_root(row["ref"]["id"])
+            check(still_allowed is None or still_allowed(),"derived verification stopped")
             worker=self._verify_master(root,row,row["manifest"])
             check(verify_bound_master(worker.path/"master.wav",row["manifest"],row["plan"],b["mix_plan_sha256"],b)==b["sha256"],
                   "MIX master identity changed")
+            check(still_allowed is None or still_allowed(),"derived verification stopped")
             registry.register_derived(context,source,worker.path,"master.wav")
         return registry

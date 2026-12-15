@@ -130,11 +130,11 @@ class State:
         write(self.selections,selection_id+".registered",result)
         return result
 
-    def registry(self,sources):
+    def registry(self,sources,*,still_allowed=None):
         full_song=getattr(self,"song_enabled",False)
         if full_song:
             require(sum(s["size_bytes"] for s in sources)<=self.original_budget,"original budget")
-        registry=Registry(frame_enabled=self.frame_enabled,**({"max_file":max(self.original_budget,SONG_MASTER_BYTES),
+        registry=Registry(frame_enabled=self.frame_enabled,still_allowed=still_allowed,**({"max_file":max(self.original_budget,SONG_MASTER_BYTES),
                             "max_total":self.original_budget+SONG_MASTER_BYTES} if full_song else {}))
         context=tuple(self.scope[k] for k in ("environment","owner","project","device"))
         files=list(self.selections.path.glob("*.registered"))
@@ -395,10 +395,10 @@ def recover(client,state,record):
 
 
 @contextmanager
-def installation_lock(root):
+def installation_lock(root,*,filename="companion.lock"):
     """Single active invocation across all links; OS releases lock at process exit."""
     # Keep a stable file permanently; unlinking a lock could split ownership.
-    filename="companion.lock"
+    require(filename in ("companion.lock","companion-session.lock"),"known local lock")
     with root.open() as fd:
         try:
             with exclusive(fd,filename) as out:
@@ -465,6 +465,7 @@ def ensure_idle_reservations(install):
         if not sha_value(scope_dir.name):continue
         association=private(scope_dir)
         require(not pending_owner_intents(association),"previous owner intent unresolved")
+        require(not any(association.path.glob("preview-*")),"previous preview custody unresolved")
         folder=association.path/"reservations"
         if not os.path.lexists(folder):continue
         reservations=private(folder)
@@ -485,6 +486,7 @@ def reserve(state,record,budget):
         if not scope_dir.is_dir() or not sha_value(scope_dir.name):
             continue
         root=private(scope_dir)
+        require(not any(root.path.glob("preview-*")),"previous preview custody unresolved")
         folder=root.path/"reservations"
         if not folder.exists():
             continue
@@ -821,7 +823,8 @@ def execute_new(client,state,record,execute):
             spec,_=registry.stage(context,env["sources"],env["snapshot"],env["snapshot_sha256"],
                                   env["scope"],parent.path,on_created=created,
                                   full_song=env.get("profile")==SONG_FRAME_PROFILE,
-                                  original_budget=getattr(state,"original_budget",SONG_DEFAULT_BUDGET))
+                                  original_budget=getattr(state,"original_budget",SONG_DEFAULT_BUDGET),
+                                  still_allowed=(lambda:not watch.should_stop()) if env.get("profile")==SONG_FRAME_PROFILE else None)
             if watch.should_stop() or not within_budget(state,ref,budget):
                 raise LocalError("authorization lost before execution")
             # Durable boundary immediately before adapter invocation. A crash

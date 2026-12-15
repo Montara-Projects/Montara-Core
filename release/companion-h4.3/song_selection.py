@@ -166,7 +166,7 @@ def select_song_sources(physical,adapter,*,picker=choose_four,probe=probe_units)
     from local import regular,exclusive,mkdir_at,sync_dir,hash_stream,fingerprint,file_identity
     state=private(physical.state);assoc=private(state.path/binding_id(physical.scope))
     directory=assoc.path/"song-inputs"
-    allowed=lambda:time.time()<physical.close_at-5
+    allowed=lambda:time.time()<physical.close_at-5 and not physical.stop_event.is_set() and time.monotonic()<physical.mono_until-5
     with installation_lock(state):
         ensure_idle_reservations(state)
         if os.path.lexists(directory):
@@ -182,7 +182,8 @@ def select_song_sources(physical,adapter,*,picker=choose_four,probe=probe_units)
                     check(hash_stream(f,limit=physical.original_budget)==(row["sha256"],row["size_bytes"]),"retained source bytes changed")
                 results.append((path,kind,row["sha256"],row["size_bytes"]))
                 meta.append({k:row[k] for k in ("name","kind","sha256","size_bytes","units")})
-            check(sum(r[3] for r in results)<=physical.original_budget,"original budget changed")
+            sizes=[r[3] for r in results]
+            check(sum(sizes)<=physical.original_budget and shutil.disk_usage(state.path).free>=selection_budget(sizes)-sum(sizes),"original budget or disk changed")
             return tuple(results),meta
         paths=picker()
         if paths is None:return None

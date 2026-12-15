@@ -156,18 +156,20 @@ def file_identity(stream):
     return info.st_dev, info.st_ino
 
 
-def hash_stream(stream, *, limit, target=None):
+def hash_stream(stream, *, limit, target=None, still_allowed=None):
     before = os.fstat(stream.fileno())
     original_identity = file_identity(stream)
     require(0 < before.st_size <= limit, "byte limit")
     h = hashlib.sha256()
     size = 0
     while chunk := stream.read(1024 * 1024):
+        require(still_allowed is None or still_allowed(),"local read stopped")
         size += len(chunk)
         require(size <= limit, "byte limit")
         h.update(chunk)
         if target is not None:
-            target.write(chunk)
+            require(target.write(chunk)==len(chunk),"short local write")
+    require(still_allowed is None or still_allowed(),"local read stopped")
     require(fingerprint(before) == fingerprint(os.fstat(stream.fileno()))
             and size == before.st_size and file_identity(stream) == original_identity, "file changed while reading")
     return h.hexdigest(), size
@@ -296,13 +298,14 @@ def frame_mode(snapshot,allowed,*,full_song=False,original_budget=SONG_DEFAULT_B
 
 class Registry:
     """Trusted local selection, scoped to environment/owner/project/rep/revision."""
-    def __init__(self, *, max_file=32 * 1024 * 1024, max_total=96 * 1024 * 1024, frame_enabled=False):
+    def __init__(self, *, max_file=32 * 1024 * 1024, max_total=96 * 1024 * 1024, frame_enabled=False,still_allowed=None):
         require(type(frame_enabled) is bool,"explicit frame mode")
         self.frame_enabled=frame_enabled
         self.bindings = {}
         self.derived = {}
         self.max_file = max_file
         self.max_total = max_total
+        self.still_allowed=still_allowed
 
     @staticmethod
     def key(context, source):
@@ -325,7 +328,7 @@ class Registry:
         require(len(context)==4 and all(isinstance(x,str) and x for x in context),"invalid local scope")
         root = Root(root)
         with root.open() as fd, regular(fd, filename) as stream:
-            actual = hash_stream(stream, limit=self.max_file)
+            actual = hash_stream(stream, limit=self.max_file,still_allowed=self.still_allowed)
         require(actual == (source["sha256"], source["size_bytes"]), "source identity mismatch")
         key = self.key(context, source)
         binding = Binding(root, locator(filename), *actual)
@@ -335,7 +338,7 @@ class Registry:
         self.bindings[key] = binding
 
     def stage(self, context, sources, snapshot, snapshot_sha256, scope, workspace_root, *, on_created=None,
-              full_song=False, original_budget=SONG_DEFAULT_BUDGET):
+              full_song=False, original_budget=SONG_DEFAULT_BUDGET,still_allowed=None):
         """Snapshot is Core supplied; no path is accepted from it."""
         is_frame=frame_mode(snapshot,self.frame_enabled,full_song=full_song,original_budget=original_budget)
         if is_frame:
@@ -384,7 +387,7 @@ class Registry:
                 with binding.root.open() as src, regular(src, binding.filename) as stream:
                     with exclusive(dst, filename) as target:
                         actual = hash_stream(stream, limit=min(self.max_file, source["size_bytes"]),
-                                             target=target)
+                                             target=target,still_allowed=still_allowed)
                         target.flush()
                         os.fsync(target.fileno())
                     require(actual == (source["sha256"], source["size_bytes"]), "staged bytes changed")
