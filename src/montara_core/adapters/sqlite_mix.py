@@ -8,9 +8,10 @@ from montara_core.adapters.sqlite_jobs import SQLiteJobStore
 from montara_core.adapters.sqlite_media import SQLiteMediaStore
 from montara_core.adapters.sqlite_publication import SQLitePublicationStore
 from montara_core.domain.mix import (MIX_CAPABILITY, MAX_MIX_REVISIONS, controls, window, make_plan,
-    validate_plan, validate_master, fields, need)
+    validate_plan, validate_master, fields, need, SONG_PROFILE, MIX_PROFILE, mix_max_bytes, is_mix)
 from montara_core.domain.execution import canonical_json, snapshot_digest, shot_schema
-from montara_core.domain.channel import ChannelDenied
+from montara_core.domain.channel import ChannelDenied, MAX_BODY
+from montara_core.domain.companion import SONG_CAPABILITY, SONG_FRAME_PROFILE, SONG_MAX_CANDIDATE_BYTES, FRAME_CAPABILITY, PROTOCOL
 from montara_core.domain.jobs import JobState, TransitionError, validate_key
 from montara_core.domain.projects import validate_id, InvalidValue
 from montara_core.domain.media import MediaNotFound
@@ -84,9 +85,11 @@ class SQLiteMixStore(SQLiteDatabase):
                 validate_id(expected)
             device=body["device_id"]
             validate_id(device)
-            window(body["song_start_sample"],body["sample_count"])
+            budget=self.song_budget(actor,project,device)
+            profile=SONG_PROFILE if budget is not None else MIX_PROFILE
+            window(body["song_start_sample"],body["sample_count"],profile=profile)
             need(type(body["tracks"]) is list and len(body["tracks"])==2)
-            tracks=[controls(t) for t in body["tracks"]]
+            tracks=[controls(t,profile=profile) for t in body["tracks"]]
             with self._connection() as db:
                 db.execute("BEGIN IMMEDIATE")
                 SQLiteMediaStore._owner(db,actor,project)
@@ -95,7 +98,7 @@ class SQLiteMixStore(SQLiteDatabase):
                 latest=self._mix_row(db,actor,project,None)
                 if expected!=(latest[0] if latest else None):
                     raise TransitionError("obsolete MIX revision")
-                if latest and latest[2]>=MAX_MIX_REVISIONS:
+                if profile==MIX_PROFILE and latest and latest[2]>=MAX_MIX_REVISIONS:
                     raise TransitionError("MIX revision limit")
                 if db.execute("SELECT 1 FROM jobs WHERE project_id=? AND state IN ('queued','running')",(project,)).fetchone():
                     raise TransitionError("project has active work")
@@ -103,7 +106,9 @@ class SQLiteMixStore(SQLiteDatabase):
                     h,n,_,_=self._original_track(db,actor,project,device,t["representation_id"])
                     t.update(sha256=h,size_bytes=n)
                 identity=str(uuid4())
-                plan=make_plan(identity,body["song_start_sample"],body["sample_count"],tracks)
+                plan=make_plan(identity,body["song_start_sample"],body["sample_count"],tracks,profile=profile)
+                if budget is not None and sum(t["size_bytes"] for t in plan["tracks"])>budget:
+                    raise InvalidValue("full-song originals exceed budget")
                 row=(identity,project,latest[2]+1 if latest else 1,expected,device,canonical_json(plan),snapshot_digest(plan))
                 db.execute("INSERT INTO mix_revisions VALUES (?,?,?,?,?,?,?)",row)
                 return self._mix_view(db,row)
@@ -133,7 +138,11 @@ class SQLiteMixStore(SQLiteDatabase):
             if self._device(db,actor,row[4])!=project:
                 raise ChannelDenied("MIX device denied")
             self._require_mix_ready(db,row[4])
-            self._mix_inputs(db,actor,project,row[4],self._plan(row))
+            plan=self._plan(row)
+            if plan["profile"]==SONG_PROFILE:
+                self._require_song_ready(db,row[4])
+                self._song_document_budget(db,actor,project,row[4],plan)
+            self._mix_inputs(db,actor,project,row[4],plan)
             if db.execute("SELECT 1 FROM mix_tasks WHERE mix_revision_id=?",(revision,)).fetchone():
                 raise TransitionError("MIX revision already assigned to a job")
             if db.execute("SELECT 1 FROM jobs WHERE project_id=? AND state IN ('queued','running')",(project,)).fetchone():
@@ -201,7 +210,7 @@ class SQLiteMixStore(SQLiteDatabase):
         if (row[17]!=row[18] or row[17]!=row[22] or envelope.get("scope")!=expected_scope
             or envelope.get("snapshot")!=plan or envelope.get("snapshot_sha256")!=row[4]
             or envelope.get("request_id")!=row[17] or envelope.get("capability")!=MIX_CAPABILITY
-            or envelope.get("profile")!=plan["profile"]):
+            or envelope.get("profile")!=plan["profile"] or envelope.get("max_candidate_bytes")!=mix_max_bytes(plan["profile"])):
             raise StorageError("inconsistent MIX delivery")
         expected={"schema":1,"receipt_id":row[14],"job_id":row[12],"task_id":row[15],"attempt_id":row[14],
             "generation":row[13],"request_id":row[17],"mix_revision_id":row[0],"mix_plan_sha256":row[4],
@@ -219,8 +228,11 @@ class SQLiteMixStore(SQLiteDatabase):
             raise ChannelDenied("derived master device denied")
         if current and self._mix_row(db,actor,project,None)[0]!=record["binding"]["mix_revision_id"]:
             raise TransitionError("MIX revision is not current")
-        if sum(s.frame_count for s in shots)*1600>record["manifest"]["master"]["frames"]:
+        frames=sum(s.frame_count for s in shots)*1600
+        if frames>record["manifest"]["master"]["frames"] or (record["manifest"]["profile"]==SONG_PROFILE and frames!=record["manifest"]["master"]["frames"]):
             raise InvalidValue("derived master coverage missing")
+        if current and record["manifest"]["profile"]==SONG_PROFILE and self.song_budget(actor,project,record["device"]) is None:
+            raise ChannelDenied("full-song scope denied")
         for camera in {s.representation_id for s in shots}:
             row=db.execute("SELECT l.device_id FROM lifecycle_originals l JOIN representations r ON r.id=l.representation_id "
                            "JOIN assets a ON a.id=r.asset_id WHERE r.id=? AND a.project_id=? AND a.kind='video'",
@@ -242,6 +254,8 @@ class SQLiteMixStore(SQLiteDatabase):
             record=self._derived_record(db,revision=revision)
             if row[4]!=peer.device_id or record is None or record["device"]!=peer.device_id:
                 raise ChannelDenied("derived master unavailable")
+            if record["manifest"]["profile"]==SONG_PROFILE and (SONG_CAPABILITY not in peer.capabilities or self.song_budget(peer.actor,peer.project,peer.device_id) is None):
+                raise ChannelDenied("full-song capability required")
             return {"scope":peer.scope(),"binding":record["binding"],"manifest":record["manifest"]}
 
     def read_preview(self,peer,revision):
@@ -258,7 +272,10 @@ class SQLiteMixStore(SQLiteDatabase):
                 raise ChannelDenied("frame preview required")
             self._validate_mix_master(db,peer.actor,peer.project,recipe.master_representation_id,recipe.shots,current=False)
             doc=SQLiteMediaStore._snapshot_document(db,recipe)
-            validate_pilot_snapshot(doc)
+            budget=self._song_document_budget(db,peer.actor,peer.project,peer.device_id,doc)
+            if budget is not None and SONG_CAPABILITY not in peer.capabilities:
+                raise ChannelDenied("full-song capability required")
+            validate_pilot_snapshot(doc,song_budget=budget)
             sources=self._sources(db,recipe,doc,peer.device_id)
             return {"scope":peer.scope(),"snapshot":doc,"snapshot_sha256":snapshot_digest(doc),"sources":sources}
 
@@ -296,3 +313,56 @@ class SQLiteMixStore(SQLiteDatabase):
         db.execute("UPDATE companion_deliveries SET receipt=?,location_id=? WHERE attempt_id=?",(canonical_json(receipt),location_id,ref.id))
         SQLitePublicationStore._commit_export(db,ref)
         return receipt
+
+    def _song_document_budget(self, db, actor, project, device, document):
+        """Profile from immutable MIX plan or the verified derived master."""
+        if is_mix(document):
+            plan=document
+        elif document.get("schema")==2 and getattr(self,"_mix_enabled",False):
+            record=self._derived_record(db,representation=document["master_representation_id"])
+            if record is None or record["manifest"]["profile"]!=SONG_PROFILE:
+                return None
+            if (record["project"],record["device"])!=(project,device):
+                raise ChannelDenied("full-song master scope denied")
+            plan=self._plan(self._mix_row(db,actor,project,record["binding"]["mix_revision_id"]))
+        else:
+            return None
+        if plan["profile"]!=SONG_PROFILE:
+            return None
+        budget=self.song_budget(actor,project,device)
+        if budget is None:
+            raise ChannelDenied("full-song scope denied")
+        sizes={t["representation_id"]:t["size_bytes"] for t in plan["tracks"]}
+        if not is_mix(document):
+            sizes.update({i["representation_id"]:i["size_bytes"] for i in document["inputs"]
+                          if i["representation_id"]!=document["master_representation_id"]})
+        if sum(sizes.values())>budget:
+            raise InvalidValue("full-song originals exceed budget")
+        return budget
+
+    def _song_frame_bound(self, db, actor, recipe, document, device):
+        """Bound preview/delivery encodings before committing a recipe/job.
+
+        UUID lengths and registry binding are fixed. Use worst-case generation
+        and escaped request-key length. Local RPC checks its own encoding.
+        """
+        budget=self._song_document_budget(db,actor,recipe.project_id,device,document)
+        if budget is None:
+            return
+        validate_pilot_snapshot(document,song_budget=budget)
+        origin,environment=db.execute("SELECT origin,environment FROM channel_devices WHERE id=?",(device,)).fetchone()
+        sources=self._sources(db,recipe,document,device)
+        identity="ffffffff-ffff-4fff-bfff-ffffffffffff"
+        ref={"job_id":identity,"task_id":identity,"id":identity,"generation":2**63-1}
+        scope={"owner":actor,"project":recipe.project_id,"device":device,"origin":origin,"environment":environment}
+        preview={"scope":scope,"snapshot":document,"snapshot_sha256":snapshot_digest(document),"sources":sources}
+        request="\U0010ffff"*120
+        envelope={"schema":1,"protocol":PROTOCOL,"capability":FRAME_CAPABILITY,"profile":SONG_FRAME_PROFILE,
+                  "scope":{**scope,"job":identity,"task":identity,"attempt":identity,"generation":ref["generation"],"operation":"export"},
+                  "request_id":request,"snapshot":document,"snapshot_sha256":snapshot_digest(document),
+                  "sources":sources,"max_candidate_bytes":SONG_MAX_CANDIDATE_BYTES}
+        status={"assignments":[{"ref":ref,"request_id":request,"state":"running","envelope":envelope}]}
+        grant={"grant":"a"*43,"envelope":envelope}
+        for payload in (preview,status,grant):
+            if len(json.dumps(payload,ensure_ascii=True,separators=(",",":"),allow_nan=False).encode("ascii"))>MAX_BODY:
+                raise InvalidValue("full-song message exceeds channel budget")

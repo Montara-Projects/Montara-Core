@@ -11,12 +11,12 @@ from montara_core.adapters.sqlite_db import SQLiteDatabase
 from montara_core.adapters.sqlite_jobs import SQLiteJobStore
 from montara_core.adapters.sqlite_publication import SQLitePublicationStore
 from montara_core.application.ports import StorageError
-from montara_core.domain.companion import PROTOCOL, CAPABILITY, PROFILE, FRAME_CAPABILITY, FRAME_PROFILE, MAX_CANDIDATE_BYTES, envelope_digest
+from montara_core.domain.companion import PROTOCOL, CAPABILITY, PROFILE, FRAME_CAPABILITY, FRAME_PROFILE, MAX_CANDIDATE_BYTES, envelope_digest, SONG_CAPABILITY, SONG_FRAME_PROFILE, SONG_MAX_CANDIDATE_BYTES
 from montara_core.domain.execution import canonical_json, snapshot_digest, stage_semantics
 from montara_core.domain.channel import ChannelDenied
 from montara_core.domain.jobs import JobState, TransitionError
 from montara_core.domain.pilot import validate_pilot_snapshot
-from montara_core.domain.mix import MIX_CAPABILITY, MIX_PROFILE, MAX_MIX_BYTES, is_mix
+from montara_core.domain.mix import MIX_CAPABILITY, MIX_PROFILE, MAX_MIX_BYTES, is_mix, mix_max_bytes
 
 
 class SQLiteCompanionStore(SQLiteDatabase):
@@ -53,6 +53,9 @@ class SQLiteCompanionStore(SQLiteDatabase):
             if not (getattr(self, "_frame_enabled", False) and self._channel_enabled
                     and peer is not None and FRAME_CAPABILITY in peer.capabilities):
                 raise ChannelDenied("frame capability required for this request")
+        if getattr(self,"_mix_enabled",False) and self._song_document_budget(db,actor,job.project_id,peer.device_id if peer else None,document) is not None:
+            if peer is None or SONG_CAPABILITY not in peer.capabilities:
+                raise ChannelDenied("full-song capability required")
         return job, document
 
     @staticmethod
@@ -105,17 +108,20 @@ class SQLiteCompanionStore(SQLiteDatabase):
 
     def _seal_delivery(self,db,job,document,ref,scope,request_id,row):
         schema = document.get("schema")
+        budget=self._song_document_budget(db,scope["owner"],job.project_id,scope["device"],document) if getattr(self,"_mix_enabled",False) else None
         maximum=MAX_CANDIDATE_BYTES
         if is_mix(document):
-            capability,profile,maximum=MIX_CAPABILITY,MIX_PROFILE,MAX_MIX_BYTES
+            capability,profile,maximum=MIX_CAPABILITY,document["profile"],mix_max_bytes(document["profile"])
         else:
-            validate_pilot_snapshot(document)
+            validate_pilot_snapshot(document,song_budget=budget)
         if is_mix(document):
             pass
         elif schema == 2:
             if not getattr(self, "_frame_enabled", False) or document["stage_semantics"] != stage_semantics(2):
                 raise TransitionError("unsupported frame profile")
-            capability, profile = FRAME_CAPABILITY, FRAME_PROFILE
+            capability, profile = FRAME_CAPABILITY, SONG_FRAME_PROFILE if budget is not None else FRAME_PROFILE
+            if budget is not None:
+                maximum=SONG_MAX_CANDIDATE_BYTES
         elif schema == 1 and document["stage_semantics"]["id"] == PROFILE:
             capability, profile = CAPABILITY, PROFILE
         else:
@@ -179,14 +185,16 @@ class SQLiteCompanionStore(SQLiteDatabase):
         envelope = json.loads(row[1])
         if envelope["scope"] != self._scope(actor,ref,device_id,origin,environment,job.project_id,operation="mix" if is_mix(document) else "export"):
             raise TransitionError("grant denied")
-        if document.get("schema") == 2 and (envelope.get("profile") != FRAME_PROFILE
+        budget=self._song_document_budget(db,actor,job.project_id,device_id,document) if getattr(self,"_mix_enabled",False) else None
+        if document.get("schema") == 2 and (envelope.get("profile") != (SONG_FRAME_PROFILE if budget is not None else FRAME_PROFILE)
+                or envelope.get("max_candidate_bytes") != (SONG_MAX_CANDIDATE_BYTES if budget is not None else MAX_CANDIDATE_BYTES)
                 or envelope.get("capability") != FRAME_CAPABILITY
                 or envelope.get("snapshot") != document
                 or envelope.get("snapshot_sha256") != snapshot_digest(document)):
             raise TransitionError("frame delivery conflict")
-        if is_mix(document) and (envelope.get("profile")!=MIX_PROFILE or envelope.get("capability")!=MIX_CAPABILITY
+        if is_mix(document) and (envelope.get("profile")!=document["profile"] or envelope.get("capability")!=MIX_CAPABILITY
                 or envelope.get("snapshot")!=document or envelope.get("snapshot_sha256")!=snapshot_digest(document)
-                or envelope.get("max_candidate_bytes")!=MAX_MIX_BYTES):
+                or envelope.get("max_candidate_bytes")!=mix_max_bytes(document["profile"])):
             raise TransitionError("MIX delivery conflict")
         if getattr(self,"_mix_enabled",False) and (is_mix(document) or document.get("schema")==2) and envelope.get("sources")!=self._sources(db,job,document,device_id):
             raise TransitionError("MIX source binding conflict")
@@ -222,7 +230,7 @@ class SQLiteCompanionStore(SQLiteDatabase):
                     candidate["sha256"],candidate["size_bytes"],candidate["engine_version"],candidate["engine_revision"])
                 if canonical_json(expected)!=canonical_json(candidate_manifest):
                     raise StorageError("candidate attestation mismatch")
-                if candidate["size_bytes"]>MAX_CANDIDATE_BYTES:
+                if type(candidate["size_bytes"]) is not int or not 0<candidate["size_bytes"]<=envelope["max_candidate_bytes"]:
                     raise TransitionError("candidate exceeds engineering limit")
             except (KeyError,TypeError,ValueError,RecursionError):
                 raise StorageError("invalid candidate attestation") from None
