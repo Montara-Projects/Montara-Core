@@ -41,6 +41,14 @@ class FullSongAVTests(unittest.TestCase):
             with self.subTest(field=field,value=value), self.assertRaises(ValueError):
                 bad = dict(p, **{field:value})
                 mix.validate_plan(bad, mix.plan_digest(bad))
+        # Same endpoint and one-frame minimum as Core's full-song contract.
+        edge = dict(p, song_start_sample=48000*86400-1600, sample_count=1600)
+        mix.validate_plan(edge, mix.plan_digest(edge))
+        self.assertEqual(mix.song_extract_timeout(1600), 301)
+        self.assertEqual(engine.song_phase_timeout(1), 301)
+        edge["song_start_sample"] += 1
+        with self.assertRaises(ValueError):
+            mix.validate_plan(edge, mix.plan_digest(edge))
         p["tracks"][0]["size_bytes"] = 2**32
         with self.assertRaises(ValueError):
             mix.validate_plan(p, mix.plan_digest(p))
@@ -131,6 +139,16 @@ class FullSongAVTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 mix.verify_master(Path("unused"), manifest, p, mix.plan_digest(p))
             identity.assert_not_called()
+
+    def test_confirmed_phase_timeout_is_typed_only_for_new_profile(self):
+        adapter = engine.ZuckerEngineAdapter(Path("renderer"), Path("engine"))
+        with patch.object(adapter, "_render_checked",
+                          side_effect=engine.NativeTimeoutDrained(["probe"], 301)):
+            with self.assertRaises(engine.EngineTimeoutDrained):
+                adapter._render(None, full_song=True)
+            with self.assertRaises(engine.EngineExecutionError) as old:
+                adapter._render(None)
+            self.assertNotIsInstance(old.exception, engine.EngineTimeoutDrained)
 
     def test_source_prefix_is_io_bound_not_pts_oracle(self):
         # Nonzero source interval may start beyond the song duration. No video render.

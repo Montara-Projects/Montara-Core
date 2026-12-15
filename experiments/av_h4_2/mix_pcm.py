@@ -90,9 +90,11 @@ def validate_plan(plan, expected_digest):
             "unsupported rate or mastering policy")
     integer(plan["song_start_sample"], 0, 48000 * 86400)
     song = plan["profile"] == SONG_PROFILE
-    integer(plan["sample_count"], 48000, SONG_MAX_SAMPLES if song else 48000 * 60)
+    integer(plan["sample_count"], 1600 if song else 48000, SONG_MAX_SAMPLES if song else 48000 * 60)
     if song:
         require(plan["sample_count"] % 1600 == 0, "song window is not frame exact")
+        require(plan["song_start_sample"] + plan["sample_count"] <= 48000 * 86400,
+                "song window exceeds source endpoint")
     else:
         # Keep the historical millisecond extractor and its validation unchanged.
         require(plan["song_start_sample"] % 48 == 0 and plan["sample_count"] % 48 == 0,
@@ -212,14 +214,14 @@ def verify_bound_master(path, manifest, plan, plan_sha, binding):
 
 def song_extract_timeout(sample_count):
     """Bounded local phase watchdog, not a grant or admission lifetime."""
-    integer(sample_count, 48000, SONG_MAX_SAMPLES)
+    integer(sample_count, 1600, SONG_MAX_SAMPLES)
     require(sample_count % 1600 == 0, "song window is not frame exact")
     return (4 * sample_count + 47999) // 48000 + 300
 
 
 def song_window_command(ffmpeg, source, source_start, overlap, delay, count, channels, target):
     """Cut integer PCM samples at 48 kHz, without floating-point seeks or ms rounding."""
-    integer(count, 48000, SONG_MAX_SAMPLES)
+    integer(count, 1600, SONG_MAX_SAMPLES)
     require(count % 1600 == 0 and channels in (1, 2), "invalid song extraction shape")
     integer(source_start, 0, 48000 * 86400 * 2)
     integer(overlap, 0, count)
