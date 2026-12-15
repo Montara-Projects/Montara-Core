@@ -23,7 +23,14 @@ def diagnostic_decode(*args,**kw):
         if not ok:
             print('SYNTHETIC_GUARD_LINE='+str(inspect.currentframe().f_back.f_lineno),flush=True)
             raise IssuerError('fixture guard')
-    with patch.object(custody,'require',traced):return custody._decode(*args,**kw)
+    def trace(frame,event,arg):
+        if event=='exception' and frame.f_code is custody._decode.__code__:
+            print('SYNTHETIC_EXCEPTION_LINE='+str(frame.f_lineno)+' TYPE='+arg[0].__name__,flush=True)
+        return trace
+    sys.settrace(trace)
+    try:
+        with patch.object(custody,'require',traced):return custody._decode(*args,**kw)
+    finally:sys.settrace(None)
 
 
 NOW=1800000000
