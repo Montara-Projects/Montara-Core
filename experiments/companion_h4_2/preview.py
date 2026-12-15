@@ -198,7 +198,206 @@ class PreviewSession:
             self.close()
             raise
 
-def preview_handler(base):
+class SongPreviewSession(PreviewSession):
+    """Opt-in song view. Preparation and media reads never own the RPC lock.
+    Only the existing consented saved-revision path can instantiate this.
+    """
+    def __init__(self,state,peer,consented,*,cutoff,clock=time.monotonic):
+        super().__init__(state,peer,consented,clock=clock)
+        check(getattr(state,"song_enabled",False) and getattr(peer,"song_enabled",False)
+              and self.integrated and callable(cutoff),"explicit song preview")
+        self.cutoff=cutoff
+        self.job=None
+
+    @property
+    def closed(self):
+        return self.job is None
+
+    def _allowed(self,job):
+        return not job["stop"].is_set() and not self.cutoff() and self.clock()<job["deadline"]
+
+    def open(self,request,*,consent):
+        import threading
+        from local import frame_snapshot
+        check(consent is True and self.closed and not self.cutoff() and
+              type(request) is dict and set(request)==CORRELATION|{"snapshot"} and
+              request["scope"]==self.state.scope and uuid4_value(request["recipe_revision_id"]) and
+              sha_value(request["snapshot_sha256"]),"song preview consent or scope")
+        snap=request["snapshot"]
+        frames=frame_snapshot(snap,full_song=True,original_budget=self.state.original_budget)
+        check((snap["recipe_revision_id"],snapshot_digest(snap))==
+              (request["recipe_revision_id"],request["snapshot_sha256"]),"song snapshot changed")
+        duration=frames/30
+        remaining=self.peer.close_at-time.time()-5
+        # A phase watchdog is not authorization. Session must cover preparation
+        # and a complete play-through, otherwise do not allocate scratch.
+        prep=4*duration+300
+        check(remaining>prep+duration,"song preview session horizon")
+        self.last_authorized=None
+        job={"id":secrets.token_hex(32),"request":request,"frames":frames,
+             "deadline":self.clock()+min(remaining,prep+duration+300),
+             "prepare_until":self.clock()+prep,"stop":threading.Event(),"done":threading.Event(),
+             "status":"preparing","view":None,"handles":None,"scratch":None,"ready":False}
+        self.job=job
+        job["thread"]=threading.Thread(target=self._prepare_song,args=(job,),name="local-song-preview",daemon=True)
+        job["thread"].start()
+        return {"session":job["id"],"remaining_ms":int(prep*1000)}
+
+    def _prepare_song(self,job):
+        from contextlib import ExitStack
+        import os,shutil
+        from uuid import uuid4
+        from local import exclusive,mkdir_at,sync_dir,frame_sources,derived_binding
+        from lifecycle import private,write,FREE_FLOOR
+        from song_range import RangeView,copy_verified
+        handles=ExitStack()
+        job["handles"]=handles
+        try:
+            request=job["request"];snap=request["snapshot"]
+            with installation_lock(self.state.install):
+                self.state.ensure_idle_reservations()
+                check(not any(self.state.root.path.glob("preview-*")),"previous preview custody requires reconciliation")
+                self._hello()
+                authority=self.authority(request)
+                sources=authority["sources"]
+                master=next(s for s in sources if s["role"]=="derived-master")
+                b=derived_binding(master)
+                bound=self.peer.read_mix_binding(b["mix_revision_id"])
+                check(bound["binding"]==b and bound["manifest"]["profile"]=="mix-pcm-song-v1",
+                      "song master profile")
+                frame_sources(snap,sources,full_song=True,original_budget=self.state.original_budget)
+                choices={m["representation_id"]:m for m in self.consented}
+                check(len(choices)==len(self.consented),"song consent ambiguity")
+                for source in sources:
+                    if source["role"]=="original":
+                        rep=source["representation_id"]
+                        check(rep in choices and all(source[k]==choices[rep][k] for k in
+                              ("representation_id","revision","sha256","size_bytes","kind")),"song original not consented")
+                total=sum(s["size_bytes"] for s in sources)
+                check(shutil.disk_usage(self.state.root.path).free>=total+FREE_FLOOR,"preview disk budget")
+                registry=self.state.registry(sources)
+                context=tuple(self.state.scope[k] for k in ("environment","owner","project","device"))
+                label="preview-"+uuid4().hex
+                with self.state.root.open() as fd:
+                    mkdir_at(fd,label);sync_dir(fd)
+                scratch=private(self.state.root.path/label)
+                job["scratch"]=scratch
+                write(scratch,"intent.json",{"scope":self.state.scope,"recipe_revision_id":request["recipe_revision_id"],
+                      "snapshot_sha256":request["snapshot_sha256"],"sources":sources,"bytes":total})
+                view=RangeView(deadline=job["deadline"],clock=self.clock)
+                checked=[self.clock()]
+                def allowed():
+                    if not self._allowed(job) or self.clock()>=job["prepare_until"] or shutil.disk_usage(scratch.path).free<FREE_FLOOR:
+                        return False
+                    if self.clock()-checked[0]>=CHECK_INTERVAL:
+                        check(self.authority(request)==authority,"song preview authority changed")
+                        checked[0]=self.clock()
+                    return self._allowed(job)
+                meta=[];names=[]
+                for source in sources:
+                    check(allowed(),"song preview preparation stopped")
+                    binding=registry.bindings[registry.key(context,source)]
+                    rep=source["representation_id"]
+                    suffix=binding.filename.lower().rsplit(".",1)[-1]
+                    check(suffix in ("mp4","mov","wav"),"song media format")
+                    mime={"mp4":"video/mp4","mov":"video/quicktime","wav":"audio/wav"}[suffix]
+                    filename=rep+"."+suffix
+                    with binding.root.open() as fd,regular(fd,binding.filename) as inp,scratch.open() as dst,exclusive(dst,filename) as out:
+                        copy_verified(inp,out,size=source["size_bytes"],digest=source["sha256"],still_allowed=allowed)
+                    with scratch.open() as fd:sync_dir(fd)
+                    # Hold the exact verified native handle for the entire view.
+                    fd=handles.enter_context(scratch.open())
+                    stream=handles.enter_context(regular(fd,filename))
+                    url=view.add_verified(rep,mime,stream,size=source["size_bytes"],digest=source["sha256"],still_allowed=allowed)
+                    if source["role"]=="derived-master":
+                        from montara_core.adapters.pcm_wav import pcm_master_info
+                        info=pcm_master_info(scratch.path/filename)
+                        check(info["codec"] in ("pcm_s24le","pcm_f32le") and info["sample_rate"]==48000 and
+                              info["channels"]==2 and info["frames"]==job["frames"]*1600,"song master coverage")
+                    names.append(filename)
+                    meta.append({**{k:source[k] for k in ("representation_id","sha256","size_bytes","kind")},"mime":mime,"url":url})
+                check(allowed() and self.authority(request)==authority,"song preview final authority")
+                view.authorize_ready()
+                job.update(view=view,authority=authority,meta=meta,names=names,status="ready")
+        except Exception:
+            job["status"]="failed"
+            if job["view"] is not None:job["view"].close(timeout=0)
+            handles.close()
+        finally:
+            job["done"].set()
+
+    def check_live(self,body):
+        job=self.job
+        check(job is not None and type(body) is dict and set(body) in ({"session"},{"session","ready"})
+              and body["session"]==job["id"] and self._allowed(job),"song preview identity")
+        if not job["done"].is_set():
+            check("ready" not in body and self.clock()<job["prepare_until"],"song preparation deadline")
+            return "preview-preparing",{"session":job["id"],"remaining_ms":max(1,int((job["prepare_until"]-self.clock())*1000))}
+        check(job["status"]=="ready" and self.authority(job["request"])==job["authority"],"song preview unavailable")
+        job["view"].refresh()
+        if "ready" in body:
+            check(body["ready"] is True and not job["ready"],"song decode readiness")
+            job["ready"]=True
+        remaining=max(1,int((job["deadline"]-self.clock())*1000))
+        if not job.get("reported"):
+            check("ready" not in body,"song readiness before response")
+            job["reported"]=True
+            return "preview-opened",{"session":job["id"],"remaining_ms":remaining,
+                                    "sources":job["meta"],"frames":job["frames"],"transport":"range-v1"}
+        return "preview-live",{"session":job["id"],"remaining_ms":remaining}
+
+    def media_view(self):
+        job=self.job
+        return job["view"] if job is not None and job["status"]=="ready" and self._allowed(job) else None
+
+    def close(self,*,preserve_authority=False):
+        from local import unlink_at,sync_dir
+        job=self.job
+        if not preserve_authority:self.last_authorized=None
+        if job is None:return
+        job["stop"].set()
+        view=job["view"]
+        drained=view is None or view.close(timeout=9)
+        check(job["done"].wait(9) and drained,"song preview drain uncertain")
+        check(job["status"]=="ready","song preparation stopped; preserve scratch")
+        job["handles"].close()
+        # Delete only this completed view's private verified copies; do not
+        # traverse arbitrary trees, remove originals or clear uncertain state.
+        scratch=job["scratch"]
+        names=set(job["names"])|{"intent.json"}
+        with installation_lock(self.state.install),scratch.open() as fd:
+            check({p.name for p in scratch.path.iterdir()}==names,"preview scratch inventory changed")
+            for name in sorted(names):unlink_at(fd,name)
+            sync_dir(fd)
+        scratch.path.rmdir()
+        self._last_closed=job["id"];self.job=None
+
+    def dispatch(self,kind,body):
+        try:
+            if kind=="preview-open":
+                check(type(body) is dict and set(body)=={"request","consent"},"song preview open fields")
+                return "preview-preparing",self.open(body["request"],consent=body["consent"])
+            if kind=="preview-check":return self.check_live(body)
+            if kind=="preview-close":
+                check(type(body) is dict and set(body)=={"session","qualify"} and type(body["qualify"]) is bool,
+                      "song close fields")
+                job=self.job
+                check(job is not None and body["session"]==job["id"],"song close identity")
+                qualified=(body["qualify"] and job["ready"] and self._allowed(job) and
+                           job["view"] is not None and self.authority(job["request"])==job["authority"])
+                authority=job["authority"] if qualified else None
+                self.close()
+                if qualified and not self.cutoff():self.last_authorized=authority
+                return "preview-closed",{"outcome":"qualified" if self.last_authorized is not None else "unqualified"}
+            raise ValueError("song preview operation unavailable")
+        except Exception:
+            self.last_authorized=None
+            try:self.close()
+            except Exception:pass # uncertain scratch remains fenced
+            raise
+
+
+def preview_handler(base,*,view_provider=None):
     """Reuse exact Host/Origin/HMAC/sequence/no-CORS handler.
     Only the local page CSP needs blob playback. No new GET or media endpoint.
     """
@@ -208,6 +407,44 @@ def preview_handler(base):
                 check("default-src 'none'" in value and "connect-src 'self'" in value and
                       "frame-ancestors 'none'" in value and "media-src" not in value,
                       "unexpected base CSP")
-                value+="; media-src blob:"
+                value+="; media-src "+("'self' blob:" if view_provider is not None else "blob:")
             super().send_header(keyword,value)
+        def do_POST(self):
+            if view_provider is None:return super().do_POST()
+            # RPC is always serialized, independent of bounded media readers.
+            if not self.server.control_lock.acquire(blocking=False):
+                self.output(409,b"Unavailable");return
+            try:return super().do_POST()
+            finally:self.server.control_lock.release()
+        def do_GET(self):
+            if view_provider is None or not self.path.startswith("/preview-media/"):
+                return super().do_GET()
+            from song_range import media_request,RangeDenied,RangeUnsatisfiable
+            if not self.local():
+                self.output(403,b"Unavailable");return
+            try:
+                token,header=media_request(self.headers,self.server.server_port,self.path)
+                view=view_provider()
+                check(view is not None,"preview unavailable")
+                reader=view.acquire(token,header)
+            except RangeUnsatisfiable as exc:
+                self.send_response(416);self.send_header("Content-Range","bytes */"+str(exc.size))
+                self.send_header("Content-Length","0");self.send_header("Cache-Control","no-store")
+                self.end_headers();return
+            except (ValueError,OSError):
+                self.output(403,b"Unavailable");return
+            with reader:
+                try:
+                    self.send_response(reader.status)
+                    self.send_header("Content-Type",reader.item.mime)
+                    self.send_header("Content-Length",str(reader.end-reader.start))
+                    self.send_header("Accept-Ranges","bytes")
+                    if reader.status==206:self.send_header("Content-Range",f"bytes {reader.start}-{reader.end-1}/{reader.item.size}")
+                    self.send_header("Cache-Control","no-store")
+                    self.send_header("Referrer-Policy","no-referrer")
+                    self.send_header("X-Content-Type-Options","nosniff")
+                    self.end_headers()
+                    while data:=reader.read():self.wfile.write(data)
+                except (ValueError,OSError):
+                    self.close_connection=True
     return Handler

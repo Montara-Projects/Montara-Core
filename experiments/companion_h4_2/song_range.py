@@ -25,6 +25,12 @@ class RangeDenied(ValueError):
     pass
 
 
+class RangeUnsatisfiable(RangeDenied):
+    def __init__(self,size):
+        super().__init__("unsatisfiable range")
+        self.size=size
+
+
 def require(ok, label):
     if not ok:
         raise RangeDenied(label)
@@ -109,6 +115,7 @@ class Medium:
     stream: object
     size: int
     identity: tuple
+    io_lock: object
 
 
 class RangeView:
@@ -154,7 +161,7 @@ class RangeView:
                     all(x.representation_id != representation_id for x in self._items.values()),
                     "view source set")
             token = secrets.token_hex(32)
-            self._items[token] = Medium(representation_id, mime, stream, size, identity)
+            self._items[token] = Medium(representation_id, mime, stream, size, identity, threading.Lock())
             return "/preview-media/"+token
 
     def authorize_ready(self):
@@ -181,7 +188,10 @@ class RangeView:
             require(self._live() and token in self._items and self._readers < MAX_READERS,
                     "media unavailable")
             item = self._items[token]
-            status, start, end = byte_interval(header, item.size)
+            try:
+                status, start, end = byte_interval(header, item.size)
+            except RangeDenied:
+                raise RangeUnsatisfiable(item.size) from None
             self._readers += 1
             return Reader(self, item, status, start, end)
 
@@ -219,14 +229,16 @@ class Reader:
 
     def read(self):
         """At most BLOCK bytes, with identity and authority checked per read."""
-        with self.view._lock:
-            require(not self.closed and self.view._live(), "media view stopped")
+        with self.item.io_lock:
+            with self.view._lock:
+                require(not self.closed and self.view._live(), "media view stopped")
             require(fingerprint(self.item.stream) == self.item.identity, "scratch changed")
             if self.offset == self.end:
                 return b""
             self.item.stream.seek(self.offset)
             data = self.item.stream.read(min(BLOCK, self.end-self.offset))
-            require(bool(data) and fingerprint(self.item.stream) == self.item.identity and
-                    self.view._live(), "scratch or authority changed")
-            self.offset += len(data)
-            return data
+            with self.view._lock:
+                require(not self.closed and bool(data) and fingerprint(self.item.stream) == self.item.identity and
+                        self.view._live(), "scratch or authority changed")
+                self.offset += len(data)
+                return data

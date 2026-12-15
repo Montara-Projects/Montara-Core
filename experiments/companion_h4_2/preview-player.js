@@ -34,20 +34,36 @@ class LocalPreview{
     this.snapshot=request.snapshot;
     this.deadline=this.clock()+90000;
     try{
-      const answer=await this.call("preview-open",{request,consent:true});
+      let answer=await this.call("preview-open",{request,consent:true});
+      if(answer.type==="preview-preparing"){
+        const p=answer.body;
+        if(!p||typeof p.session!=="string"||!Number.isSafeInteger(p.remaining_ms)||p.remaining_ms<=0||p.remaining_ms>3420000)throw Error("PREVIEW_RESPONSE");
+        this.session=p.session;this.deadline=this.clock()+p.remaining_ms;
+        while(answer.type==="preview-preparing"){
+          this.guard(epoch);
+          await new Promise(resolve=>setTimeout(resolve,300));
+          this.guard(epoch);
+          answer=await this.call("preview-check",{session:this.session});
+        }
+      }
       this.guard(epoch);
       const b=answer.body;
+      const range=b.transport==="range-v1";
       if(answer.type!=="preview-opened"||typeof b.session!=="string"||
-         !Number.isInteger(b.remaining_ms)||b.remaining_ms<=0||b.remaining_ms>90000||
+         !Number.isInteger(b.remaining_ms)||b.remaining_ms<=0||b.remaining_ms>(range?4500000:90000)||
          !Number.isInteger(b.frames)||b.frames<=0)throw Error("PREVIEW_RESPONSE");
-      this.session=b.session;this.frames=b.frames;this.deadline=Math.min(this.deadline,this.clock()+b.remaining_ms);
+      this.session=b.session;this.frames=b.frames;this.deadline=range?this.clock()+b.remaining_ms:Math.min(this.deadline,this.clock()+b.remaining_ms);
       this.timer=setTimeout(()=>this.autoStop("PREVIEW_EXPIRED"),Math.max(0,this.deadline-this.clock()));
       for(const src of b.sources){
         this.guard(epoch);
         const wanted=this.snapshot.inputs.find(x=>x.representation_id===src.representation_id);
         if(!wanted||wanted.sha256!==src.sha256||wanted.size_bytes!==src.size_bytes||
            this.urls.has(src.representation_id)||!["audio/wav","video/mp4","video/quicktime"].includes(src.mime)||
-           !Number.isSafeInteger(src.size_bytes)||src.size_bytes<=0||src.size_bytes>8*1024*1024)throw Error("PREVIEW_SOURCE");
+           !Number.isSafeInteger(src.size_bytes)||src.size_bytes<=0||(!range&&src.size_bytes>8*1024*1024))throw Error("PREVIEW_SOURCE");
+        if(range){
+          if(typeof src.url!=="string"||!/^\\/preview-media\\/[0-9a-f]{64}$/.test(src.url))throw Error("PREVIEW_SOURCE");
+          this.urls.set(src.representation_id,new URL(src.url,location.origin).href);continue;
+        }
         const buffer=new Uint8Array(src.size_bytes);let offset=0;
         while(offset<buffer.length){
           this.guard(epoch);
@@ -69,6 +85,7 @@ class LocalPreview{
       }
       if(this.urls.size!==this.snapshot.inputs.length||!this.urls.has(this.snapshot.master_representation_id))
         throw Error("PREVIEW_INPUTS");
+      if(range)this.liveTimer=setInterval(()=>this.recheck(epoch),5000);
       await this.load(this.audio,this.urls.get(this.snapshot.master_representation_id),epoch);
       if(this.audio.duration<this.frames/30)throw Error("PREVIEW_MASTER_COVERAGE");
       // Decode readiness and coverage of every referenced camera, not only
@@ -80,10 +97,17 @@ class LocalPreview{
         if(this.video.duration<end/30)throw Error("PREVIEW_COVERAGE");
       }
       await this.seekFrame(0,false);
-      this.guard(epoch);this.ready=true;this.signal("preview-ready");
+      this.guard(epoch);
+      if(range){
+        if(this.inFlight)await this.inFlight;
+        this.guard(epoch);
+        const ready=await this.call("preview-check",{session:this.session,ready:true});
+        if(ready.type!=="preview-live"||ready.body.session!==this.session)throw Error("PREVIEW_RESPONSE");
+      }
+      this.ready=true;this.signal("preview-ready");
       this.signal("preview-state",{frame:0,state:"paused"});
       // Recheck only during an explicitly active local view, not idle Companion.
-      this.liveTimer=setInterval(()=>this.recheck(epoch),5000);
+      if(!range)this.liveTimer=setInterval(()=>this.recheck(epoch),5000);
     }catch(error){await this.stop(false);throw Error("PREVIEW_STOP");}
   }
   async waitMedia(element,event,action,epoch){
@@ -202,7 +226,7 @@ class LocalPreview{
     qualify=qualify===true&&this.ready&&this.clock()<this.deadline;
     this.closed=true;this.ready=false;++this.epoch;this.pause();clearTimeout(this.timer);clearInterval(this.liveTimer);
     for(const element of [this.audio,this.video]){element.removeAttribute("src");element.load();}
-    for(const url of this.urls.values())URL.revokeObjectURL(url);
+    for(const url of this.urls.values())if(url.startsWith("blob:"))URL.revokeObjectURL(url);
     this.urls.clear();
     const session=this.session;this.session=null;
     try{this.signal("preview-state",{frame:0,state:"stopped"});}catch{}
