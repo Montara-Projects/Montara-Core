@@ -3,13 +3,13 @@ Never register a mix as an original. Both preview and export use registry().
 """
 import os
 from client import check,uuid4_value,sha_value,validated_ref
-from local import Registry,derived_binding,regular,hash_stream
+from local import Registry,derived_binding,regular,hash_stream,Root,SONG_DEFAULT_BUDGET,SONG_MASTER_BYTES,song_budget
 from lifecycle import (State,private,read,write,child,binding_id,SHORT_LAYOUT,short_workspace_record,
                        resolve_short_workspace,admit_short_workspace,ensure_idle_reservations)
 from montara_core.domain.companion import envelope_digest
 from integrated_client import validate_mix_envelope
 from mix_pcm import verify_bound_master,verify_master
-from integrated_client import binding,LIMIT
+from integrated_client import binding,LIMIT,SONG_MIX_PROFILE,MIX_PROFILE
 
 class IntegratedState(State):
     def __init__(self,*args,**kwargs):
@@ -18,11 +18,13 @@ class IntegratedState(State):
         self.mixes=child(self.root,"mix-attempts")
         self.derived=child(self.root,"derived-masters")
     @classmethod
-    def open_existing(cls,install,scope):
+    def open_existing(cls,install,scope,*,song_enabled=False,original_budget=SONG_DEFAULT_BUDGET):
         """Read exact existing binding without State constructor mkdir/write."""
         self=cls.__new__(cls)
         self.install=private(install);self.scope=scope
         self.workspace_layout=SHORT_LAYOUT;self.frame_enabled=True
+        check(type(song_enabled) is bool,"explicit song state")
+        self.song_enabled=song_enabled;self.original_budget=song_budget(original_budget)
         self.root=private(self.install.path/binding_id(scope))
         check(read(self.root,"scope.json")==scope,"existing state scope")
         for attr,name in (("selections","selections"),("attempts","attempts"),("work","work"),
@@ -39,7 +41,7 @@ class IntegratedState(State):
               and dest.identity[0]==self.install.identity[0],"existing destination")
         files=list(self.selections.path.iterdir())
         names={p.name for p in files}
-        check(len(names)==8 and all(p.suffix in (".json",".registered") and uuid4_value(p.stem) for p in files)
+        check((len(names)==8 or self.song_enabled and len(names)==16) and all(p.suffix in (".json",".registered") and uuid4_value(p.stem) for p in files)
               and {p.stem for p in files if p.suffix==".json"}=={p.stem for p in files if p.suffix==".registered"},
               "existing original selection journals")
         regs=[]
@@ -64,6 +66,57 @@ class IntegratedState(State):
         self.registry(regs) # exact directory identity and rehash, no registration
         return rows
 
+    def append_song_originals(self,sources,export,peer):
+        """Under installation lock, append exactly four preflighted originals.
+
+        Existing complete journals are never overwritten. An uncertain partial
+        registration fences this operation; do not generate replacement IDs.
+        """
+        from pathlib import Path
+        from uuid import uuid4
+        from local import locator
+        from client import exact_dict
+        check(self.song_enabled and getattr(peer,"song_enabled",False) and
+              "song.full.v1" in peer.negotiated,"negotiated song scope required")
+        self.ensure_idle_reservations()
+        dest=private(export)
+        check(read(self.root,"destination.json")=={"root":str(dest.path),"identity":list(dest.identity)}
+              and dest.identity[0]==self.install.identity[0],"existing destination")
+        files=list(self.selections.path.iterdir())
+        names={p.name for p in files}
+        check(len(names) in (8,16) and all(p.suffix in (".json",".registered") and uuid4_value(p.stem) for p in files)
+              and {p.stem for p in files if p.suffix==".json"}=={p.stem for p in files if p.suffix==".registered"},
+              "existing selection reconciliation required")
+        check(len(sources)==4 and tuple(s[1] for s in sources)==("video","video","audio","audio")
+              and sum(s[3] for s in sources)<=self.original_budget,"song selection budget")
+        old=[read(self.selections,p.name) for p in files if p.suffix==".json"]
+        paths={Path(x["root"])/x["filename"] for x in old}
+        selected=[Path(x[0]) for x in sources]
+        check(len(set(selected))==4,"distinct source paths")
+        overlap=set(selected)&paths
+        if overlap:
+            check(len(overlap)==4,"mixed historical/new selection denied")
+            return self.reopen_originals(sources,export)
+        check(len(names)==8,"first song catalogue quota exhausted")
+        # Validate all four exact bytes and directory identities before the first
+        # append. State.selection/register repeat the mandatory identity check.
+        for path,kind,digest,size in sources:
+            root=Root(Path(path).parent)
+            limit=min(self.original_budget,2**32+7) if kind=="audio" else self.original_budget
+            with root.open() as fd,regular(fd,locator(Path(path).name)) as stream:
+                check(hash_stream(stream,limit=limit)==(digest,size),"song source changed")
+        rows=[]
+        for path,kind,digest,size in sources:
+            sel=str(uuid4())
+            local=self.selection(sel,Path(path),kind,True)
+            check((local["sha256"],local["size_bytes"])==(digest,size),"song selection changed")
+            reg=self.register(peer,sel)
+            check(exact_dict(reg,{"representation_id","revision","sha256","size_bytes","kind","role","location_id"})
+                  and reg["revision"]==1 and reg["role"]=="original" and
+                  (reg["sha256"],reg["size_bytes"],reg["kind"])==(digest,size,kind),"song registration changed")
+            rows.append({k:reg[k] for k in ("kind","representation_id","revision","sha256","size_bytes")})
+        return rows
+
     def restore_master(self,peer,body):
         # A saved frame revision may refer to a retained master older than
         # latest MIX. Select ONLY its exact representation, not a basename,
@@ -72,7 +125,7 @@ class IntegratedState(State):
         check(exact_dict(body,{"scope","representation_id"}) and body["scope"]==self.scope and
               uuid4_value(body["representation_id"]),"restore master identity")
         row=read(self.derived,body["representation_id"]+".json")
-        b=binding(row["binding"])
+        b=binding(row["binding"],profile=row["plan"]["profile"])
         check(b["representation_id"]==body["representation_id"],"retained representation changed")
         return self.restore_mix(peer,{"scope":self.scope,"mix_revision_id":b["mix_revision_id"],
                                       "mix_plan_sha256":b["mix_plan_sha256"],"binding":b})
@@ -81,10 +134,11 @@ class IntegratedState(State):
         from mix_session import mix_choice,exact_receipt
         from client import exact_dict
         check(exact_dict(choice,{"scope","mix_revision_id","mix_plan_sha256","binding"}),"restore mix correlation")
-        b=binding(choice["binding"])
+        check(isinstance(choice["binding"],dict) and uuid4_value(choice["binding"].get("representation_id")),"restore binding identity")
+        row=read(self.derived,choice["binding"]["representation_id"]+".json")
+        b=binding(choice["binding"],profile=row["plan"]["profile"])
         check(choice["scope"]==self.scope and b["mix_revision_id"]==choice["mix_revision_id"]
               and b["mix_plan_sha256"]==choice["mix_plan_sha256"],"restore mix binding")
-        row=read(self.derived,b["representation_id"]+".json")
         root=self.mix_root(row["ref"]["id"]);rec=self.mix_record(root)
         verified=read(root,"verified.json")
         check(exact_receipt(rec,verified,row["receipt"])==b and read(root,"receipt.json")==row["receipt"] and
@@ -114,7 +168,8 @@ class IntegratedState(State):
                "generation":ref["generation"],"operation":"mix"}
         check(root.path==self.mixes.path/ref["id"] and set(record)=={"ref","request_id","envelope","envelope_sha256"}
               and record["envelope_sha256"]==envelope_digest(env),"MIX journal identity")
-        validate_mix_envelope(env,scope,record["request_id"])
+        validate_mix_envelope(env,scope,record["request_id"],song_enabled=getattr(self,"song_enabled",False),
+                              original_budget=getattr(self,"original_budget",SONG_DEFAULT_BUDGET))
         return record
     def mix_workspace(self,root):
         """Read only the journal-selected layout; never guess from directory existence."""
@@ -144,12 +199,12 @@ class IntegratedState(State):
         worker=private(self.mix_workspace(root).path/"worker")
         check(list(worker.identity)==record["worker_identity"],"MIX worker root changed")
         with worker.open() as fd,regular(fd,"master.wav") as inp:
-            check(hash_stream(inp,limit=LIMIT)==
+            check(hash_stream(inp,limit=exact["envelope"]["max_candidate_bytes"])==
                   (manifest["master"]["sha256"],manifest["master"]["size_bytes"]),"MIX bytes changed")
         return worker
     def retain_master(self,record,receipt,authority):
         """Under installation lock after receipt and independent mTLS read."""
-        b=binding(receipt["binding"]);env=record["envelope"];plan=env["snapshot"]
+        env=record["envelope"];plan=env["snapshot"];b=binding(receipt["binding"],profile=plan["profile"])
         root=self.mix_root(record["ref"]["id"])
         verified=read(root,"verified.json");manifest=verified["manifest"]
         check(authority=={"scope":self.scope,"binding":b,"manifest":manifest},"Core derived binding changed")

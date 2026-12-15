@@ -13,7 +13,7 @@ import sys
 import time
 from uuid import uuid4
 from client import check,uuid4_value,sha_value,validated_ref
-from integrated_client import MIX_CAP,LIMIT,validate_mix_envelope,binding
+from integrated_client import MIX_CAP,LIMIT,SONG_MIX_PROFILE,validate_mix_envelope,binding
 from local import regular,exclusive,hash_stream,mkdir_at,sync_dir
 from lifecycle import (private,read,write,installation_lock,reserve,release,Lease,Watch,
                        same_running,FREE_FLOOR,admit_short_workspace,SHORT_LAYOUT)
@@ -36,12 +36,13 @@ def record_for(state,row):
     env=row["envelope"]
     scope={**state.scope,"job":ref["job_id"],"task":ref["task_id"],"attempt":ref["id"],
            "generation":ref["generation"],"operation":"mix"}
-    validate_mix_envelope(env,scope,request)
+    validate_mix_envelope(env,scope,request,song_enabled=getattr(state,"song_enabled",False),
+                          original_budget=getattr(state,"original_budget",8*1024**3))
     return {"ref":ref,"request_id":request,"envelope":env,"envelope_sha256":envelope_digest(env)}
 
 def exact_receipt(record,verified,receipt):
     ref=record["ref"];env=record["envelope"];plan=env["snapshot"];master=verified["manifest"]["master"]
-    b=binding(receipt["binding"])
+    b=binding(receipt["binding"],profile=plan["profile"])
     expected={"schema":1,"receipt_id":ref["id"],"job_id":ref["job_id"],"task_id":ref["task_id"],
               "attempt_id":ref["id"],"generation":ref["generation"],"request_id":record["request_id"],
               "mix_revision_id":plan["mix_revision_id"],"mix_plan_sha256":env["snapshot_sha256"],
@@ -199,11 +200,13 @@ class MixWorker:
         with root.open() as fd,exclusive(fd,"worker.log") as log:
             code=run_native([sys.executable,"-I","-B",*(["-X","utf8"] if self.native_platform is not None else []),
                              str(self.worker),str(root.path/"worker-config.json")],
-                cwd=worker.path,env=child_env,log=log,timeout=self.timeout,stop_requested=stop_requested)
+                cwd=worker.path,env=child_env,log=log,
+                timeout=(4*env["snapshot"]["sample_count"]//48000+300 if env["profile"]==SONG_MIX_PROFILE else self.timeout),
+                stop_requested=stop_requested)
         if code!=0:raise MixFailedDrained("MIX worker failed with drained process tree")
         manifest=read(worker,"master-manifest.json")
         with worker.open() as fd,regular(fd,"master.wav") as inp:
-            check(hash_stream(inp,limit=LIMIT)==(manifest["master"]["sha256"],manifest["master"]["size_bytes"]),
+            check(hash_stream(inp,limit=env["max_candidate_bytes"])==(manifest["master"]["sha256"],manifest["master"]["size_bytes"]),
                   "MIX returned bytes")
         check(verify_master(worker.path/"master.wav",manifest,env["snapshot"],env["snapshot_sha256"])==
               manifest["master"]["sha256"],"MIX manifest verification")
@@ -278,6 +281,8 @@ class MixSession:
             parent=admit_short_workspace(self.state,rec)
             lease=Lease(self.client,rec);check(lease.refresh(),"MIX execution unauthorized")
             budget=sum(s["size_bytes"] for s in env["sources"])+1024**3+FREE_FLOOR
+            if env["profile"]==SONG_MIX_PROFILE:
+                budget+=8*(plan["sample_count"]*8+4096)
             reserve(self.state,rec,budget)
             root=private_child(self.state.mixes,ref["id"])
             write(root,"attempt.json",{**rec,"layout":SHORT_LAYOUT})

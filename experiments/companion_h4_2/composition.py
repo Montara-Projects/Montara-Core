@@ -80,9 +80,9 @@ class FrameAdapter:
             self.adapter.preflight_native()
             self._native_preflight_done=True
         return FRAME_CAPABILITY
-    def execute(self,spec,*,stop_requested):
+    def execute(self,spec,*,stop_requested,full_song=False):
         check(self.admit()==FRAME_CAPABILITY and not stop_requested(),"frame admission/authority")
-        return self.adapter.execute(spec,stop_requested=stop_requested)
+        return self.adapter.execute(spec,stop_requested=stop_requested,**({"full_song":True} if full_song else {}))
 
 class LabPhysical:
     """Synthetic fixture adapter for the accepted Ceremony and real credentials.
@@ -199,7 +199,7 @@ class IntegratedCeremony:
         preview=PreviewSession(state,preview_peer,rows)
         mix=MixSession(state,mix_peer,rows,self.mix_worker,preview_closed=lambda:preview.closed,cutoff=cutoff)
         frame=FrameSession(state,frame_peer,rows,admit_adapter=self.frame_adapter.admit,
-            execute=lambda spec,stop_requested:self.frame_adapter.execute(spec,stop_requested=lambda:stop_requested() or cutoff()),
+            execute=lambda spec,stop_requested,**policy:self.frame_adapter.execute(spec,stop_requested=lambda:stop_requested() or cutoff(),**policy),
             preview_closed=lambda:preview.closed,preview_authority=lambda:preview.last_authorized)
         # Both individual operation consents additionally require explicit
         # signed local_consent from local-page dialog; no owner-supplied flag.
