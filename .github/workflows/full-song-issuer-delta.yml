@@ -18,5 +18,7 @@ jobs:
         with:
           persist-credentials: false
       - run: |
-          python3 -m pip install --only-binary=:all: cryptography==50.0.2 cffi==2.1.1 pycparser==3.12
-          python3 -I -B tests/full_song/test_efrain_leaf_policy.py
+          python3 -m venv "$RUNNER_TEMP/leaf-delta"
+          "$RUNNER_TEMP/leaf-delta/bin/python" -m pip install --only-binary=:all: cryptography==50.0.2 cffi==2.1.1 pycparser==3.12
+          "$RUNNER_TEMP/leaf-delta/bin/python" -I -B -c 'import cryptography; assert cryptography.__version__=="50.0.2"; print("CRYPTOGRAPHY_PIN=PASS")'
+          "$RUNNER_TEMP/leaf-delta/bin/python" -I -B tests/full_song/test_efrain_leaf_policy.py
