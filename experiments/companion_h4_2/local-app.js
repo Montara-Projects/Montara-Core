@@ -95,7 +95,7 @@ async function boot(){
       need(pageProfile==="native"&&linkMode==="existing"&&operationUntil&&
         fields(a,["service_mode","owner","project","association_id","mode","device_id"])&&a.service_mode===PERSISTENT&&
         a.mode==="existing"&&["owner","project","association_id","device_id"].every(k=>UUID.test(a[k])),"RPC_RESPONSE");
-      persistent=true;admissionContext=Object.freeze({...a});
+      persistent=true;admissionContext=Object.freeze({...a});$("session-close").hidden=false;
     }
     if(Object.hasOwn(data.body,"admission_context")){
       need(!persistent,"RPC_RESPONSE");
@@ -314,4 +314,17 @@ $("preview-close").addEventListener("click",event=>{
 $("preview-play").addEventListener("click",()=>{if(localPlayer?.ready)localPlayer.play().catch(()=>stop());});
 $("preview-pause").addEventListener("click",()=>{if(localPlayer?.ready)localPlayer.pause();});
 $("preview-seek").addEventListener("change",()=>{if(localPlayer?.ready)localPlayer.seekFrame(Number($("preview-seek").value)).catch(()=>stop());});
+$("session-close").addEventListener("click",async event=>{
+  if(!persistent||busy||!event.isTrusted||document.visibilityState!=="visible"||!document.hasFocus())return;
+  if(!(["active","consent"].includes(phase)||phase==="media"&&localPlayer?.closed&&["media","mix-ready","ready"].includes(integrated?.phase)))return;
+  $("session-close").disabled=true;
+  try{
+    const r=await rpc("stop",{reason:"STOP"});
+    need(r.type==="session-closed"&&fields(r.body,[]),"RPC_RESPONSE");
+    phase="stop";clearInterval(timer);clearTimeout(linkTimer);
+    $("open").disabled=true;$("consent").disabled=true;$("pick-song").disabled=true;
+    $("status").textContent="Sesión local cerrada. Vínculo y originales conservados. Puedes volver a admitir el dispositivo.";
+    if(popup&&!popup.closed)send(r);
+  }catch(error){stop(error);}
+});
 boot();

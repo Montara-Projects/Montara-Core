@@ -950,6 +950,11 @@ window.addEventListener("message",event=>{
           try{send("ready",admissionNegotiated?{capability:FLOW,admission:persistent?PERSISTENT:ADMISSION}:flowV2?{capability:FLOW}:{});}catch{halt(false);}
         return;
     }
+    if(m.type==="session-closed"){
+        if(!persistent||workAuthorized&&!terminalReported||!fields(m.body,[])){halt(false,"FLOW_PROTOCOL");return;}
+        clearTimer();fault=true;phase="session-closed";closedPreview=null;flowRequest=null;
+        text("status","Sesión local cerrada. El vínculo sigue conservado; vuelve a abrir Companion para admitir otra sesión.");render();return;
+    }
     if(m.type==="stop"){const code=localStop(m.body);if(!revoking&&phase!=="revoked")halt(false,code||"LOCAL_STOP_UNKNOWN");return;}
     if(m.type==="admission-context"){
         const p=admissionWait;

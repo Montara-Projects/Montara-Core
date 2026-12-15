@@ -1,4 +1,4 @@
-name: Full-song client completion delta
+name: Full-song client idle-close delta
 on:
   push:
     branches: [compi-006/full-song-client]
@@ -55,7 +55,7 @@ jobs:
           node --check experiments/companion_h4_2/owner-bridge.js
           node --check experiments/companion_h4_2/preview-player.js
           node --check experiments/owner_h4_3/owner.js
-      - run: python -m unittest -v test_song_completion
+      - run: python -m unittest -v test_song_idle_close
         working-directory: experiments/companion_h4_2
         env:
           PYTHONPATH: ../../src:../companion_h3_2:../companion_h3_3:../av_h4_2:../../release/companion-h4.3

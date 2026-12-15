@@ -245,6 +245,16 @@ class IntegratedCeremony:
                     return self.accepted.message(self.channel,"active-persistent",{"scope":scope,"window_id":self.base.p.admission_ticket["window_id"],"session_until":self.base.p.session_until})
                 return self.accepted.message(self.channel,"active",scope)
             check(packet.get("type") not in {"probe","invite","certificate"},"existing cannot invite")
+        if self.song_enabled and packet==self.accepted.message(self.channel,"stop",{"reason":"STOP"}) and self.base.phase in ("active","media"):
+            # Local attended idle closure; never revoke the durable link or
+            # claim an unresolved reservation/owner intent has stopped.
+            if self.slice is not None:
+                check(self.slice.phase in ("media","mix-ready","ready") and self.slice.preview.closed,"song close not idle")
+            from lifecycle import ensure_idle_reservations
+            install=private(self.base.p.state)
+            with installation_lock(install):ensure_idle_reservations(install)
+            self.base.phase="session-closed"
+            return self.accepted.message(self.channel,"session-closed",{})
         if self.song_enabled and self.base.phase=="active" and packet.get("type")=="select-song":
             check(packet==self.accepted.message(self.channel,"select-song",{"scope":self.base.p.scope}),"song picker scope")
             result=self.base.p.select_song(self.frame_adapter)

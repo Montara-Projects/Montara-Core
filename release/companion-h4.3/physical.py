@@ -335,7 +335,7 @@ def _run(physical,accepted,adapter,worker,h41_folder,h42_folder,*,browser_open=N
         check((browser_open or webbrowser.open)("http://127.0.0.1:"+str(server.server_port)+"/#"+key.hex()+"-"+channel,new=1),"local browser refused")
         print("H43_LOCAL_READY; autoriza en Montara; no cierres Companion.",flush=True)
         first=time.monotonic()+180;delivery=None
-        while not server.rpc.failed and ceremony.phase not in ("stop","delivered"):
+        while not server.rpc.failed and ceremony.phase not in ("stop","delivered","session-closed"):
             if ceremony.waiting_stop(first):break
             if ceremony.phase=="result":
                 if delivery is None:delivery=time.monotonic()+20
@@ -348,6 +348,9 @@ def _run(physical,accepted,adapter,worker,h41_folder,h42_folder,*,browser_open=N
             with server.control_lock:
                 if ceremony.slice is not None and not ceremony.slice.preview.closed:
                     ceremony.slice.preview.close()
+        if ceremony.phase=="session-closed":
+            print("H44_LOCAL_SESSION_CLOSED=PASS; LINK_PRESERVED",flush=True)
+            return
         if ceremony.phase not in ("result","delivered"):
             waiting=ceremony.waiting_stop(first)
             failure=server.rpc.failure or getattr(base,"failure",None) or accepted.stop_body(ceremony.phase,waiting or "UNEXPECTED")
