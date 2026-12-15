@@ -106,7 +106,7 @@ def validated_ref(ref):
     return value
 
 
-def validated_manifest(value, ref, *, expected_semantics=None):
+def validated_manifest(value, ref, *, expected_semantics=None, max_candidate_bytes=256*1024**2):
     keys = {"schema", "job_id", "task_id", "attempt_id", "generation", "recipe_revision_id",
             "snapshot_sha256", "stage_semantics", "candidate"}
     check(exact_dict(value, keys) and value["schema"] == 2
@@ -117,7 +117,8 @@ def validated_manifest(value, ref, *, expected_semantics=None):
     c = value["candidate"]
     check(exact_dict(c, {"sha256", "size_bytes", "engine_version", "engine_revision"})
           and sha_value(c["sha256"]) and type(c["size_bytes"]) is int
-          and 0 < c["size_bytes"] <= 256 * 1024 * 1024
+          and type(max_candidate_bytes) is int and 0 < max_candidate_bytes <= 2*1024**3
+          and 0 < c["size_bytes"] <= max_candidate_bytes
           and c["engine_version"] == value["stage_semantics"]["engine_version"]
           and c["engine_revision"] == value["stage_semantics"]["engine_revision"])
     return value
@@ -490,10 +491,12 @@ class LifecycleClient(ChannelClient):
             envelope=value["envelope"]
             check(isinstance(envelope,dict))
             validate_envelope(envelope,envelope_digest(envelope),scope,value["request_id"],
-                              frame_enabled=self.frame_enabled and FRAME_CAPABILITY in self.negotiated)
+                              frame_enabled=self.frame_enabled and FRAME_CAPABILITY in self.negotiated,
+                              song_enabled=getattr(self,"song_enabled",False) and "song.full.v1" in self.negotiated,
+                              original_budget=getattr(self,"original_budget",8*1024**3))
             if self.frame_enabled:
                 snap=envelope["snapshot"]
-                correlation=(ref,snap["recipe_revision_id"],envelope["snapshot_sha256"],snap["stage_semantics"])
+                correlation=(ref,snap["recipe_revision_id"],envelope["snapshot_sha256"],snap["stage_semantics"],envelope["max_candidate_bytes"])
                 check(self._running_manifest is None or self._running_manifest==correlation,
                       "running assignment changed")
                 self._running_manifest=correlation
@@ -508,9 +511,9 @@ class LifecycleClient(ChannelClient):
             return super()._validate_commit_manifest(manifest,ref)
         check(FRAME_CAPABILITY in self.negotiated and self._running_manifest is not None,
               "frame commit without negotiated running assignment")
-        actual,revision,digest,semantics=self._running_manifest
+        actual,revision,digest,semantics,limit=self._running_manifest
         check(actual==ref,"frame commit reference changed")
-        validated_manifest(manifest,ref,expected_semantics=semantics)
+        validated_manifest(manifest,ref,expected_semantics=semantics,max_candidate_bytes=limit)
         check((manifest["recipe_revision_id"],manifest["snapshot_sha256"])==(revision,digest),
               "frame manifest revision changed")
 
@@ -528,7 +531,8 @@ class LifecycleClient(ChannelClient):
 
     def register_original(self,selection_id,kind,digest,size):
         check(uuid4_value(selection_id) and kind in {"video","audio"} and sha_value(digest)
-              and type(size) is int and 0<size<=32*1024*1024)
+              and type(size) is int and 0<size<=((min(self.original_budget,2**32+7) if kind=="audio" else self.original_budget)
+              if getattr(self,"song_enabled",False) and "song.full.v1" in self.negotiated else 32*1024*1024))
         value=self._exchange("register-original",{"selection_id":selection_id,"kind":kind,
             "role":"original","sha256":digest,"size_bytes":size,"consent":True})
         check(exact_dict(value,{"representation_id","revision","sha256","size_bytes","kind","role","location_id"})

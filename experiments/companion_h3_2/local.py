@@ -183,6 +183,17 @@ class Binding:
 
 FRAME_CAPABILITY = "export.stage-frame-v1"
 FRAME_PROFILE = "stage-frame-v1"
+SONG_FRAME_PROFILE = "stage-frame-song-v1"
+SONG_CAPABILITY = "song.full.v1"
+SONG_MAX_FRAMES = 23400
+SONG_SOURCE_ENDPOINT = 24*3600*30
+SONG_MASTER_BYTES = 320*1024**2
+SONG_CANDIDATE_BYTES = 2*1024**3
+SONG_DEFAULT_BUDGET = 8*1024**3
+
+def song_budget(value):
+    require(type(value) is int and 0 < value <= 2**53-1-SONG_MASTER_BYTES, "trusted original budget")
+    return value
 
 def _uuid4(value):
     try:
@@ -190,7 +201,7 @@ def _uuid4(value):
     except (ValueError,TypeError,AttributeError):
         return False
 
-def frame_snapshot(snapshot):
+def frame_snapshot(snapshot, *, full_song=False, original_budget=SONG_DEFAULT_BUDGET):
     """Experimental local admission; no conversion from schema 1 and no float time.
 
     Domain/adapter own the canonical contract. This additionally fences the
@@ -207,8 +218,10 @@ def frame_snapshot(snapshot):
             "frame profile incompatible")
     require(_uuid4(snapshot["recipe_revision_id"]) and _uuid4(snapshot["master_representation_id"]),
             "frame revision or master")
+    require(type(full_song) is bool,"explicit frame policy")
+    if full_song:song_budget(original_budget)
     shots=snapshot["shots"]
-    require(type(shots) is list and 0<len(shots)<=30,"frame shot count")
+    require(type(shots) is list and 0<len(shots)<=(1000 if full_song else 30),"frame shot count")
     cursor=0
     used={snapshot["master_representation_id"]}
     for shot in shots:
@@ -218,10 +231,10 @@ def frame_snapshot(snapshot):
             all(type(shot[k]) is int for k in ("song_start_frame","source_start_frame","frame_count")),
             "frame shot identity")
         require(shot["song_start_frame"]==cursor and shot["source_start_frame"]>=0 and
-                0<shot["frame_count"] and shot["source_start_frame"]+shot["frame_count"]<=1800,
+                0<shot["frame_count"] and shot["source_start_frame"]+shot["frame_count"]<=(SONG_SOURCE_ENDPOINT if full_song else 1800),
                 "frame interval or continuity")
         cursor+=shot["frame_count"]
-        require(cursor<=1800,"frame pilot duration")
+        require(cursor<=(SONG_MAX_FRAMES if full_song else 1800),"frame duration")
         used.add(shot["representation_id"])
     inputs=snapshot["inputs"]
     require(type(inputs) is list and 2<=len(inputs)<=3,"frame input count")
@@ -229,10 +242,13 @@ def frame_snapshot(snapshot):
         require(type(item) is dict and set(item)=={"representation_id","sha256","size_bytes"} and
                 _uuid4(item["representation_id"]) and type(item["sha256"]) is str and
                 re.fullmatch("[0-9a-f]{64}",item["sha256"]) is not None and
-                type(item["size_bytes"]) is int and 0<item["size_bytes"]<=32*1024**2,
+                type(item["size_bytes"]) is int and 0<item["size_bytes"]<=(
+                    (SONG_MASTER_BYTES if item["representation_id"]==snapshot["master_representation_id"] else original_budget)
+                    if full_song else 32*1024**2),
                 "frame input identity")
     require([i["representation_id"] for i in inputs]==sorted(used) and
-            sum(i["size_bytes"] for i in inputs)<=96*1024**2,"frame input set")
+            sum(i["size_bytes"] for i in inputs if not full_song or i["representation_id"]!=snapshot["master_representation_id"])
+            <=(original_budget if full_song else 96*1024**2),"frame input set")
     return cursor
 
 def derived_binding(source):
@@ -247,8 +263,8 @@ def derived_binding(source):
     return b
 
 
-def frame_sources(snapshot,sources):
-    frame_snapshot(snapshot)
+def frame_sources(snapshot,sources,*,full_song=False,original_budget=SONG_DEFAULT_BUDGET):
+    frame_snapshot(snapshot,full_song=full_song,original_budget=original_budget)
     expected={i["representation_id"]:i for i in snapshot["inputs"]}
     require(type(sources) is list and len(sources)==len(expected),"frame source set")
     seen=set()
@@ -258,7 +274,8 @@ def frame_sources(snapshot,sources):
             require(rep==snapshot["master_representation_id"],"derived source must be master")
             derived_binding(source)
         else:
-            require(source["role"]=="original" and "mix_binding" not in source,"invalid original role")
+            require(source["role"]=="original" and "mix_binding" not in source and
+                    (not full_song or rep!=snapshot["master_representation_id"]),"invalid original role")
         require(rep in expected and rep not in seen and
                 type(source["revision"]) is int and source["revision"]>0 and
                 source["kind"]==("audio" if rep==snapshot["master_representation_id"] else "video") and
@@ -267,12 +284,13 @@ def frame_sources(snapshot,sources):
         seen.add(rep)
     require(seen==set(expected),"frame source set")
 
-def frame_mode(snapshot,allowed):
+def frame_mode(snapshot,allowed,*,full_song=False,original_budget=SONG_DEFAULT_BUDGET):
     require(type(snapshot.get("schema")) is int,"snapshot schema")
     if snapshot["schema"]==1:
+        require(not full_song,"song requires frame schema2")
         return False
     require(allowed is True and snapshot["schema"]==2,"frame capability not enabled")
-    frame_snapshot(snapshot)
+    frame_snapshot(snapshot,full_song=full_song,original_budget=original_budget)
     return True
 
 
@@ -316,11 +334,12 @@ class Registry:
                 "revision already bound to other bytes")
         self.bindings[key] = binding
 
-    def stage(self, context, sources, snapshot, snapshot_sha256, scope, workspace_root, *, on_created=None):
+    def stage(self, context, sources, snapshot, snapshot_sha256, scope, workspace_root, *, on_created=None,
+              full_song=False, original_budget=SONG_DEFAULT_BUDGET):
         """Snapshot is Core supplied; no path is accepted from it."""
-        is_frame=frame_mode(snapshot,self.frame_enabled)
+        is_frame=frame_mode(snapshot,self.frame_enabled,full_song=full_song,original_budget=original_budget)
         if is_frame:
-            frame_sources(snapshot,sources)
+            frame_sources(snapshot,sources,full_song=full_song,original_budget=original_budget)
         require(snapshot_digest(snapshot) == snapshot_sha256
                 and snapshot["stage_semantics"] == (stage_semantics(schema=2) if is_frame else stage_semantics()),
                 "snapshot or pin mismatch")
@@ -385,18 +404,21 @@ class Registry:
                       "staged_bytes": sum(x.size_bytes for x in inputs)}
 
 
-def validate_envelope(envelope, expected_digest, expected_scope, request_id, *, frame_enabled=False):
+def validate_envelope(envelope, expected_digest, expected_scope, request_id, *, frame_enabled=False,
+                      song_enabled=False, original_budget=SONG_DEFAULT_BUDGET):
     """Trusted in-process adapter: verify complete envelope before file I/O."""
     digest = hashlib.sha256(canonical_json(envelope).encode("utf-8")).hexdigest()
     require(digest == expected_digest, "envelope digest mismatch")
-    is_frame=frame_mode(envelope["snapshot"],frame_enabled)
+    full_song=envelope.get("profile")==SONG_FRAME_PROFILE
+    require(not full_song or song_enabled is True,"song capability not enabled")
+    is_frame=frame_mode(envelope["snapshot"],frame_enabled,full_song=full_song,original_budget=original_budget)
     require(type(envelope.get("schema")) is int and envelope["schema"] == 1 and type(envelope.get("protocol")) is int
             and envelope["protocol"] == 1
             and envelope.get("capability") == (FRAME_CAPABILITY if is_frame else "export.stage-engineering-v0")
-            and envelope.get("profile") == (FRAME_PROFILE if is_frame else "stage-engineering-v0"),
+            and envelope.get("profile") == ((SONG_FRAME_PROFILE if full_song else FRAME_PROFILE) if is_frame else "stage-engineering-v0"),
             "operation capability or profile incompatible")
     if is_frame:
-        frame_sources(envelope["snapshot"],envelope["sources"])
+        frame_sources(envelope["snapshot"],envelope["sources"],full_song=full_song,original_budget=original_budget)
     require(envelope["scope"] == expected_scope and envelope["request_id"] == request_id
             and expected_scope["operation"] == "export", "execution scope mismatch")
     require(snapshot_digest(envelope["snapshot"]) == envelope["snapshot_sha256"]
@@ -405,8 +427,9 @@ def validate_envelope(envelope, expected_digest, expected_scope, request_id, *, 
     require(envelope["snapshot"]["profile"] == {
         "width": 1920, "height": 1080, "fps": 30, "video_codec": "h264",
         "audio_codec": "aac", "container": "mp4"}, "profile incompatible")
-    require(0 < envelope["max_candidate_bytes"] <= 256 * 1024 * 1024,
-            "candidate byte limit")
+    require(type(envelope["max_candidate_bytes"]) is int and
+            (envelope["max_candidate_bytes"]==SONG_CANDIDATE_BYTES if full_song else
+             0 < envelope["max_candidate_bytes"] <= 256 * 1024 * 1024), "candidate byte limit")
     return envelope
 
 

@@ -142,7 +142,12 @@ def key_and_csr(root,*,create=False):
     return key,csr
 
 
-def verified_certificate(root,bundle,request,issuer_ca,now,*,allow_expired=False):
+def leaf_validity_limit(policy):
+    check(policy in ("leaf-24h-v1","leaf-7d-v1"),"trusted leaf policy")
+    return (604800 if policy=="leaf-7d-v1" else 86400)+60
+
+
+def verified_certificate(root,bundle,request,issuer_ca,now,*,allow_expired=False,leaf_policy="leaf-24h-v1"):
     from cryptography import x509
     from cryptography.hazmat.primitives import hashes,serialization
     from cryptography.x509.oid import ExtendedKeyUsageOID,ExtensionOID
@@ -171,7 +176,7 @@ def verified_certificate(root,bundle,request,issuer_ca,now,*,allow_expired=False
           "unexpected issued certificate usage")
     start=int(cert.not_valid_before_utc.timestamp())
     end=int(cert.not_valid_after_utc.timestamp())
-    check(end==bundle["expires_at"] and 0<end-start<=86460 and
+    check(end==bundle["expires_at"] and 0<end-start<=leaf_validity_limit(leaf_policy) and
           int(issuer.not_valid_before_utc.timestamp())<=start and
           end<=int(issuer.not_valid_after_utc.timestamp()) and
           (allow_expired or start<=now<end),"issued certificate validity")
@@ -185,7 +190,7 @@ class CredentialProfile:
     confirmation. A generation with no confirmation intent can be abandoned
     explicitly; an uncertain one needs authenticated hello or owner resolution.
     """
-    def __init__(self,root,state,ca,issuer_ca,service,*,clock=time.time):
+    def __init__(self,root,state,ca,issuer_ca,service,*,clock=time.time,leaf_policy="leaf-24h-v1"):
         check(type(service) is RemoteService,"explicit remote service required")
         self.root=private(root)
         self.state=private(state)
@@ -193,6 +198,8 @@ class CredentialProfile:
         self.issuer_ca=trusted_pem(issuer_ca)
         self.service=service
         self.clock=clock
+        leaf_validity_limit(leaf_policy)
+        self.leaf_policy=leaf_policy # trusted launcher policy; do not rewrite historical profile.json
         self.config={"schema":1,"state_identity":list(self.state.identity),
                      "service":{"name":service.name,"port":service.port},
                      "server_ca_sha256":sha(trusted_pem(ca)),
@@ -353,7 +360,7 @@ class CredentialProfile:
         folder,req=self.pending_request()
         check(optional(folder,"confirm-intent.json") is None,"confirmation uncertain; recover instead")
         check(self.now()<req["invitation_expires_at"],"invitation expired")
-        raw=verified_certificate(folder,bundle,req,self.issuer_ca,self.now())
+        raw=verified_certificate(folder,bundle,req,self.issuer_ca,self.now(),leaf_policy=self.leaf_policy)
         put(folder,"device.crt",raw)
         write(folder,"issued.json",{k:bundle[k] for k in ("certificate_sha256","expires_at","scope")})
         return folder
@@ -362,7 +369,7 @@ class CredentialProfile:
         issued=read(folder,"issued.json")
         check(exact_dict(issued,{"certificate_sha256","expires_at","scope"}),"invalid issued journal")
         bundle={**issued,"certificate":private_bytes(folder,"device.crt",MAX_PEM).decode("ascii")}
-        verified_certificate(folder,bundle,req,self.issuer_ca,self.now(),allow_expired=allow_expired)
+        verified_certificate(folder,bundle,req,self.issuer_ca,self.now(),allow_expired=allow_expired,leaf_policy=self.leaf_policy)
         return bundle
 
     def hello(self,folder,scope,host,port):
