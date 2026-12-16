@@ -3,7 +3,7 @@ import time
 from dataclasses import replace
 from montara_core.domain.channel import (CAPABILITIES, ChannelDenied, MAX_CREDENTIAL_SECONDS,
     fingerprint, validate_binding, negotiate, LIFECYCLE)
-from montara_core.domain.companion import CAPABILITY, PROTOCOL, FRAME_CAPABILITY
+from montara_core.domain.companion import CAPABILITY, PROTOCOL, FRAME_CAPABILITY, SONG_CAPABILITY
 from montara_core.domain.jobs import AttemptRef, validate_key
 from montara_core.domain.mix import MIX_CAPABILITY
 from montara_core.domain.projects import validate_id, InvalidValue
@@ -19,12 +19,13 @@ FIELDS = {
 
 
 class ChannelService:
-    def __init__(self,store,*,pairing=None,lifecycle=False,frame_recipes=False,mix_enabled=False):
+    def __init__(self,store,*,pairing=None,lifecycle=False,frame_recipes=False,mix_enabled=False, full_song=False):
         self._store=store
         self._pairing=pairing
         self._lifecycle=lifecycle
         self._frame_recipes=frame_recipes is True
         self._mix_enabled=mix_enabled is True
+        self._full_song=full_song is True
 
     @property
     def lifecycle_enabled(self):
@@ -81,10 +82,10 @@ class ChannelService:
         if set(body)!=fields|{"nonce"}|({"issued_at"} if timed else set()):
             raise InvalidValue("invalid request schema")
         if operation=="hello":
-            caps=negotiate(body["protocol_min"],body["protocol_max"],body["capabilities"],lifecycle=self._lifecycle,frame_recipes=self._frame_recipes,mix_enabled=self._mix_enabled)
+            caps=negotiate(body["protocol_min"],body["protocol_max"],body["capabilities"],lifecycle=self._lifecycle,frame_recipes=self._frame_recipes,mix_enabled=self._mix_enabled,full_song=self._full_song)
         else:
-            caps=negotiate(body["protocol"],body["protocol"],body["capabilities"],lifecycle=self._lifecycle,frame_recipes=self._frame_recipes,mix_enabled=self._mix_enabled)
-        if ({FRAME_CAPABILITY,MIX_CAPABILITY}.intersection(caps)) and not timed:
+            caps=negotiate(body["protocol"],body["protocol"],body["capabilities"],lifecycle=self._lifecycle,frame_recipes=self._frame_recipes,mix_enabled=self._mix_enabled,full_song=self._full_song)
+        if ({FRAME_CAPABILITY,MIX_CAPABILITY,SONG_CAPABILITY}.intersection(caps)) and not timed:
             raise ChannelDenied("frame capability requires timed lifecycle request")
         if (timed and LIFECYCLE not in caps) or (operation in extensions and (not timed or LIFECYCLE not in caps)):
             raise ChannelDenied("lifecycle capability required")
@@ -92,6 +93,8 @@ class ChannelService:
         cert=fingerprint(certificate_sha256)
         peer=(self._store.consume_lifecycle_nonce(cert,body["nonce"],body["issued_at"]) if timed
               else self._store.consume_channel_nonce(cert,body["nonce"]))
+        if SONG_CAPABILITY in caps and self._store.song_budget(peer.actor,peer.project,peer.device_id) is None:
+            caps.remove(SONG_CAPABILITY)
         peer = replace(peer, capabilities=frozenset(caps))
         if operation=="hello":
             if self._frame_recipes:

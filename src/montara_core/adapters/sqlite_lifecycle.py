@@ -11,8 +11,8 @@ from montara_core.adapters.sqlite_jobs import SQLiteJobStore
 from montara_core.domain.projects import InvalidValue, validate_id
 from montara_core.domain.pilot import MAX_FILE_BYTES, MAX_INPUT_BYTES, validate_pilot_recipe
 from montara_core.domain.execution import Shot, FrameShot
-from montara_core.domain.mix import MIX_CAPABILITY, is_mix
-from montara_core.domain.companion import FRAME_CAPABILITY
+from montara_core.domain.mix import MIX_CAPABILITY, is_mix, SONG_MAX_WAV_BYTES
+from montara_core.domain.companion import FRAME_CAPABILITY, SONG_CAPABILITY
 from montara_core.application.media import MediaService
 from montara_core.application.companion import CompanionService
 
@@ -58,8 +58,10 @@ class SQLiteLifecycleStore(SQLiteDatabase):
         digest=fingerprint(body["sha256"])
         size=body["size_bytes"]
         kind=body["kind"]
+        budget=self.song_budget(peer.actor,peer.project,peer.device_id) if SONG_CAPABILITY in peer.capabilities else None
+        max_file=MAX_FILE_BYTES if budget is None else min(budget,SONG_MAX_WAV_BYTES) if kind=="audio" else budget
         if (kind not in ("video","audio") or body["role"]!="original" or body["consent"] is not True
-            or type(size) is not int or not 0<size<=MAX_FILE_BYTES):
+            or type(size) is not int or not 0<size<=max_file):
             raise InvalidValue("invalid original declaration")
         with self._connection() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -74,7 +76,12 @@ class SQLiteLifecycleStore(SQLiteDatabase):
             else:
                 count,total=db.execute("SELECT count(*),coalesce(sum(r.size_bytes),0) FROM lifecycle_originals l "
                     "JOIN representations r ON r.id=l.representation_id WHERE l.device_id=?",(peer.device_id,)).fetchone()
-                if count>=(4 if getattr(self,"_mix_enabled",False) and MIX_CAPABILITY in peer.capabilities else MAX_ORIGINALS) or total+size>MAX_INPUT_BYTES:
+                maximum=(4 if getattr(self,"_mix_enabled",False) and MIX_CAPABILITY in peer.capabilities else MAX_ORIGINALS)
+                quota=MAX_INPUT_BYTES
+                if budget is not None:
+                    maximum=8
+                    quota=self.song_quota(peer.actor,peer.project,peer.device_id)
+                if count>=maximum or total+size>quota:
                     raise TransitionError("original declaration capacity")
                 asset,rep,loc=(str(uuid4()) for _ in range(3))
                 db.execute("INSERT INTO assets VALUES (?,?,?)",(asset,peer.project,kind))
@@ -145,7 +152,7 @@ class SQLiteLifecycleStore(SQLiteDatabase):
         if set(body)!=fields[operation] or body["consent"] is not True:
             raise InvalidValue("explicit owner action required")
         if operation in ("save-recipe","save-frame-recipe"):
-            if not isinstance(body["shots"],list) or not 1<=len(body["shots"])<=30:
+            if not isinstance(body["shots"],list) or not 1<=len(body["shots"])<=(1000 if operation=="save-frame-recipe" else 30):
                 raise InvalidValue("invalid shots")
             frame = operation == "save-frame-recipe"
             if frame and not getattr(self, "_frame_enabled", False):
@@ -157,7 +164,8 @@ class SQLiteLifecycleStore(SQLiteDatabase):
                 from montara_core.domain.media import validate_frame_recipe
                 from montara_core.domain.execution import OutputProfile
                 validate_frame_recipe(body["master"], shots, OutputProfile())
-            validate_pilot_recipe(shots)
+            if not frame:
+                validate_pilot_recipe(shots)
             return asdict(MediaService(self).save_recipe(actor,body["project_id"],body["expected_revision"],body["master"],shots))
         if operation=="create-job":
             return asdict(CompanionService(self).create_job(actor,body["project_id"],body["key"],body["recipe_id"]))
