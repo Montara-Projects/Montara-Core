@@ -362,5 +362,66 @@ class FullSongTests(unittest.TestCase):
 
 
 
+    def test_same_epoch_7d_maintenance_composition(self):
+        """New composition seam only: real SQLite, issuer/IPC port doubles."""
+        from unittest.mock import patch
+        old=self.cert
+        epoch=str(uuid4())
+        association=str(uuid4())
+        device=self.scope["device"]
+        original=self.scope.copy()
+        # The maintenance launcher keeps the same scope/DB and selects 7d.
+        self.promote(0)
+        now=self.approved["expires_at"]+1
+        transport=Transport()
+        profile={"schema":1,"window_id":str(uuid4()),"ingress":"exclusive-vpc-v1",
+            "plans":[{"owner":self.owner,"project":self.project,"association_id":association,
+                      "mode":"renewal","device_id":device,"predecessor":old,"epoch_id":epoch}]}
+        with patch("time.time",return_value=now):
+            net=NetworkAdmission(self.core,profile,close_at=now+1800,
+                ca_until=now+180*86400,transport=transport,
+                inspect_leaf=self.issuer.leaves.__getitem__,service_mode="window-v1")
+            # The predecessor may be expired; its identity, not its TLS
+            # authority, is retained. Browser authority remains N1/session.
+            self.session=Session(self.owner,time.monotonic()+3600,secrets.token_urlsafe(32))
+            context=net.context(self.session,{"project_id":self.project})
+            self.assertEqual(context["epoch_id"],epoch)
+            self.assertEqual(context["predecessor"],old)
+            inv=net.renewal_browser(self.session,"invite",{"project_id":self.project,
+                "rotate_device_id":device,"consent":True})
+            csr="same-epoch-fixture-"+str(uuid4())
+            confirmation=secrets.token_urlsafe(32)
+            approved=net.renewal_browser(self.session,"invite-approve",{"invitation":inv["invitation"],
+                "csr":csr,"csr_sha256":sha256(csr.encode()).hexdigest(),
+                "confirmation_sha256":sha256(confirmation.encode()).hexdigest(),"consent":True})
+            self.assertEqual(approved["expires_at"],now+604800)
+            self.assertEqual(self.issuer.requests,[86400,604800])
+            self.assertEqual(approved["scope"],original)
+            fp=approved["certificate_sha256"]
+            self.assertNotEqual(fp,old)
+            self.assertEqual(net.admit(self.session,{**context,"challenge":secrets.token_hex(32),
+                "consent":True},"8.8.8.8"),{"schema":1,"status":"pending"})
+            self.assertEqual(net.dispatch(fp,"pair-confirm",{"nonce":str(uuid4()),
+                "code":inv["invitation"],"confirmation":confirmation})["scope"],original)
+            self.assertEqual(net.dispatch(fp,"hello",self.message("hello"))["scope"],original)
+            status=net.renewal_browser(self.session,"renewal-status",{"project_id":self.project})
+            self.assertEqual(status,{"schema":1,"window_id":profile["window_id"],
+                "epoch_id":epoch,"scope":original,"association_id":association,
+                "previous_fingerprint":old,"certificate_sha256":fp,"expires_at":now+604800,
+                "state":"confirmed","hello_verified":True})
+            self.assertEqual([x[0] for x in transport.events],["admit","confirm"])
+            self.assertNotIn("session_until",transport.events[0][1])
+            self.assertNotIn("session_until",transport.events[1][1])
+            with self.assertRaises(ChannelDenied):
+                self.core.channel.dispatch(old,"hello",self.message("hello"))
+            with self.assertRaises(ChannelDenied):
+                net.dispatch(fp,"discover",self.message("discover"))
+            with sqlite3.connect(self.path) as db:
+                self.assertEqual(db.execute("SELECT id FROM channel_devices WHERE owner_id=?",
+                    (self.owner,)).fetchall(),[(device,)])
+                self.assertEqual(db.execute("SELECT count(*) FROM jobs").fetchone()[0],0)
+
+
+
 if __name__=="__main__":
     unittest.main()
