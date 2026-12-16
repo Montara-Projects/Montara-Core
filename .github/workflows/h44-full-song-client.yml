@@ -1,10 +1,14 @@
-name: Full-song client idle-close delta
+name: Full-song client first-leaf delta
 on:
   push:
     branches: [compi-006/full-song-client]
     paths:
       - '.github/workflows/h44-full-song-client.yml'
-      - 'experiments/companion_h4_2/test_song_completion.py'
+      - 'release/companion-h4.3/renew_leaf.py'
+      - 'release/companion-h4.3/launch.py'
+      - 'release/companion-h4.3/slot_runtime.py'
+      - 'release/companion-h4.3/prepare.py'
+      - 'experiments/companion_h4_2/test_same_epoch_leaf.py'
       - 'release/companion-h4.3/song-source-plan.json'
 permissions:
   contents: read
@@ -48,14 +52,9 @@ jobs:
           print("SOURCE_RECIPE_SONG_PINNED")
           PY
       - run: python -m pip install cryptography==50.0.2
-      - name: Compile only the changed Python and JavaScript sources
-        run: |
-          python -m compileall -q experiments/companion_h3_2/local.py experiments/companion_h3_3/{client,credentials,lifecycle}.py experiments/companion_h4_2/{composition,frame_session,integrated_client,integrated_state,mix_session,preview,song_range}.py release/companion-h4.3/{launch,physical,prepare,slot_runtime,song_selection}.py
-          node --check experiments/companion_h4_2/local-app.js
-          node --check experiments/companion_h4_2/owner-bridge.js
-          node --check experiments/companion_h4_2/preview-player.js
-          node --check experiments/owner_h4_3/owner.js
-      - run: python -m unittest -v test_song_idle_close
+      - name: Compile only maintenance delta
+        run: python -m compileall -q release/companion-h4.3/{launch,slot_runtime,prepare,renew_leaf}.py experiments/companion_h4_2/test_same_epoch_leaf.py
+      - run: python -m unittest -v test_same_epoch_leaf
         working-directory: experiments/companion_h4_2
         env:
-          PYTHONPATH: ../../src:../companion_h3_2:../companion_h3_3:../av_h4_2:../../release/companion-h4.3
+          PYTHONPATH: ../../src:../companion_h3_2:../companion_h3_3:../../release/companion-h4.3

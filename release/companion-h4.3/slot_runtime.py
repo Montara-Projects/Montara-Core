@@ -63,7 +63,7 @@ def paths():
         GIT_CONFIG_COUNT="1",GIT_CONFIG_KEY_0="core.autocrlf",GIT_CONFIG_VALUE_0="false",GIT_TERMINAL_PROMPT="0")
     return native_fs,git
 
-def preflight(expected_manifest,*,seal_sha=None):
+def preflight(expected_manifest,*,seal_sha=None,maintenance_only=False):
     macos=sys.platform=="darwin"
     if macos:
         import mac_profile as native
@@ -121,6 +121,21 @@ def preflight(expected_manifest,*,seal_sha=None):
     need(site.is_relative_to(SLOT/"venv"),"private site-packages")
     for dist,row in m["wheels"].items():
         need(importlib.metadata.version(dist)==row["version"],"wheel version mismatch")
+    if maintenance_only:
+        # The same sealed slot/provenance/inventory precedes either path.
+        # First leaf rotation has no AV admission/worker/session.
+        need(not macos and song and seal_sha is not None and
+             "app/h43/renew_leaf.py" in m["files"],"sealed Windows song maintenance")
+        for name,folder in (("credentials","companion_h3_3"),("client","companion_h3_3"),
+                            ("pairing","companion_h3_3"),("lifecycle","companion_h3_3"),
+                            ("local","companion_h3_2"),("renew_leaf","h43")):
+            mod=importlib.import_module(name)
+            need(Path(mod.__file__).resolve()==APP/folder/(name+".py"),"maintenance import outside slot")
+        for name in ("cryptography","montara_core","win32api"):
+            mod=importlib.import_module(name)
+            need(Path(mod.__file__).resolve().is_relative_to(site),"maintenance dependency outside slot")
+        print("H44_LEAF_SLOT=PASS NO_AV NO_SESSION",flush=True)
+        return
     for name in ("numpy","scipy","cv2","PIL","cryptography","jwt","soundfile","pyloudnorm",
                  "future","typing_extensions","montara_core")+(() if macos else ("win32api",)):
         mod=importlib.import_module(name)

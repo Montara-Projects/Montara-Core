@@ -8,11 +8,25 @@ import slot_runtime as slot
 
 def main():
     parser=argparse.ArgumentParser(allow_abbrev=False)
-    for name in ("manifest-sha256","seal-sha256","config-sha256","approval"):
+    for name in ("manifest-sha256","seal-sha256","approval"):
         parser.add_argument("--"+name,required=True)
-    parser.add_argument("--config",required=True,type=Path)
+    mode=parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--config",type=Path)
+    mode.add_argument("--maintenance-plan",type=Path)
+    parser.add_argument("--config-sha256")
+    parser.add_argument("--plan-sha256")
     a=parser.parse_args()
-    slot.need(a.approval=="FER_APPROVED_H43_PHYSICAL_SESSION","separate physical authorization")
+    if a.maintenance_plan is not None:
+        slot.need(a.approval=="FER_APPROVED_H44_LEAF_7D_MAINTENANCE" and
+                  a.plan_sha256 is not None and a.config_sha256 is None,
+                  "separate first-leaf maintenance authorization")
+        slot.preflight(a.manifest_sha256,seal_sha=a.seal_sha256,maintenance_only=True)
+        from renew_leaf import attended
+        attended(slot.ROOT,a.maintenance_plan,a.plan_sha256,
+                 {"manifest_sha256":a.manifest_sha256,"seal_sha256":a.seal_sha256})
+        return
+    slot.need(a.approval=="FER_APPROVED_H43_PHYSICAL_SESSION" and
+              a.config_sha256 is not None and a.plan_sha256 is None,"separate physical authorization")
     adapter,worker=slot.preflight(a.manifest_sha256,seal_sha=a.seal_sha256)
     from physical import NativePhysical,private_file,run
     from composition import accepted_bridge

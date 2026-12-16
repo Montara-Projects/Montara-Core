@@ -51,7 +51,7 @@ def payload_paths():
         ("av_h4_2",("mix_pcm.py",))):
         for name in names:result["app/"+folder+"/"+name]=RECIPE/"experiments"/folder/name
     for name in ("bridge.py",):result["app/h41/"+name]=RECIPE/"release/companion-h4.1"/name
-    for name in ("physical.py","song_selection.py","slot_runtime.py","launch.py","protected_release.py","protected-bundle-manifest.json"):result["app/h43/"+name]=HERE/name
+    for name in ("physical.py","song_selection.py","renew_leaf.py","slot_runtime.py","launch.py","protected_release.py","protected-bundle-manifest.json"):result["app/h43/"+name]=HERE/name
     result["app/h43/package_helper.py"]=RECIPE/"release/companion-h3.10-wan/package.py"
     return result
 
