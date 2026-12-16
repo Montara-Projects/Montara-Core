@@ -1,0 +1,20 @@
+name: Full-song integration delta — Archi
+on:
+  push:
+    branches: [archi-004/check-readmit-7d]
+permissions:
+  contents: read
+jobs:
+  focal:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12.12"
+      - name: Only two new differential cases (no build)
+        run: |
+          PYTHONPATH=src:tests python -B -m unittest -v \
+            test_h44_full_song.FullSongTests.test_expired_lease_pending_work_preserved \
+            test_h44_full_song.FullSongTests.test_same_epoch_7d_maintenance_composition
