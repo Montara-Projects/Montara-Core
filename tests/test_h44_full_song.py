@@ -299,5 +299,68 @@ class FullSongTests(unittest.TestCase):
             next_net.admit(self.session,next_body,"8.8.8.8")
 
 
+    def test_expired_lease_pending_work_preserved(self):
+        from dataclasses import replace
+        self.promote(0)
+        transport=Transport()
+        now=int(time.time())
+        profile={"schema":1,"window_id":str(uuid4()),"ingress":"exclusive-vpc-v1",
+            "plans":[{"owner":self.owner,"project":self.project,"association_id":str(uuid4()),
+                      "mode":"existing","device_id":self.scope["device"]}]}
+        net=NetworkAdmission(self.core,profile,close_at=None,ca_until=now+100000,
+            server_until=now+50000,transport=transport,inspect_leaf=self.issuer.leaves.__getitem__,
+            service_mode="persistent-v1")
+        def ticket():
+            c=net.context(self.session,{"project_id":self.project})
+            c.pop("challenge_until")
+            return {**c,"consent":True}
+        net.admit(self.session,ticket(),"8.8.8.8")
+        net.dispatch(self.cert,"hello",self.message("hello"))
+        own=[self.original("audio",1000),self.original("audio",1000)]
+        revision=self.save_mix(own)
+        key="expired-admission-work"
+        job=net.persistent_browser(self.session,"create-mix-job",{"project_id":self.project,
+            "key":key,"mix_revision_id":revision["id"],"consent":True})
+        active=net._leases[self.cert]
+
+        def snapshot():
+            with sqlite3.connect(self.path) as db:
+                rows={table:db.execute("SELECT * FROM "+table+" ORDER BY rowid").fetchall()
+                      for table in ("jobs","attempts","channel_assignments","companion_grants")}
+            caches=[dict(getattr(self.core.identity,name)) for name in
+                    ("_frame_ready","_mix_ready","_song_ready")]
+            return rows,caches
+
+        def assert_denied(state):
+            # Expire only this device's lease on both clocks in the model,
+            # while the service, credential and fresh challenge remain valid.
+            expired=replace(active,until=int(time.time())-1,mono_until=time.monotonic()-1)
+            net._leases[self.cert]=expired
+            self.assertFalse(net._valid(expired))
+            before=snapshot()
+            self.assertEqual(self.core.jobs.get_job(self.owner,job["id"]).state,state)
+            events=copy.deepcopy(transport.events)
+            with self.assertRaises(ChannelDenied):
+                net.admit(self.session,ticket(),"8.8.8.8")
+            self.assertEqual(transport.events,events)
+            self.assertEqual(snapshot(),before)
+            self.assertEqual(net._leases[self.cert],expired)
+            self.assertFalse(net.stopped)
+
+        with self.subTest(state="queued"):
+            assert_denied("queued")
+        # Independent running case, with a real persisted grant. Restore
+        # only the test lease to arrange the second state; no product retry.
+        net._leases[self.cert]=active
+        ref=net.persistent_browser(self.session,"claim",{"job_id":job["id"],"consent":True})
+        net.persistent_browser(self.session,"assign",{"device_id":self.scope["device"],
+            "ref":ref,"request_id":key,"consent":True})
+        net.dispatch(self.cert,"issue-execution",self.message("issue-execution",ref=ref,request_id=key))
+        self.assertTrue(snapshot()[0]["companion_grants"])
+        with self.subTest(state="running"):
+            assert_denied("running")
+
+
+
 if __name__=="__main__":
     unittest.main()

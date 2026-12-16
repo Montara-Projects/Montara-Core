@@ -273,11 +273,11 @@ class NetworkAdmission:
                     previous=[l for l in self._leases.values() if self._valid(l) and
                               (l.event["owner"]==session.account or l.event["device_id"]==body["device_id"])]
                     require(len(previous)<=1 and (not previous or previous[0].phase=="active"))
+                # Even an expired/missing lease may leave queued or running work.
+                # Check idle transactionally before changing grants/readiness or IPC.
+                self._core.identity.invalidate_admission_grants(session.account,p["project"],body["device_id"],require_idle=True)
                 if previous:
-                    self._core.identity.invalidate_admission_grants(session.account,p["project"],body["device_id"],require_idle=True)
                     self._retire_lease(previous[0],deadline)
-                else:
-                    self._core.identity.invalidate_admission_grants(session.account,p["project"],body["device_id"])
             else:
                 with self._state:
                     require(not any(l.event["owner"]==session.account or l.event["device_id"]==body["device_id"] or
