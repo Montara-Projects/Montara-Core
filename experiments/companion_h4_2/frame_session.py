@@ -6,7 +6,7 @@ import hashlib
 import os
 import time
 from client import validated_ref,uuid4_value,sha_value,FRAME_CAPABILITY,check
-from local import frame_snapshot,frame_sources,validate_envelope,hash_stream,regular,verify_portable_receipt
+from local import frame_snapshot,frame_sources,validate_envelope,hash_stream,regular,verify_portable_receipt,SONG_FRAME_PROFILE,SONG_CAPABILITY
 from lifecycle import (installation_lock,exact_record,read,run_once,workspace_path)
 from montara_core.domain.companion import envelope_digest
 from montara_core.domain.execution import canonical_json
@@ -66,7 +66,7 @@ class FrameSession:
                       "export must match the closed authorized preview")
                 self.state.registry(self.authorized["sources"])
         self.ready=choice
-        self.ready_until=started+120
+        self.ready_until=(self.clock() if getattr(self.client,"song_enabled",False) else started)+120
         self.phase="ready"
         return dict(choice)
     def validate_assignment(self,body,row):
@@ -81,12 +81,18 @@ class FrameSession:
         env=row["envelope"]
         scope={**self.state.scope,"job":ref["job_id"],"task":ref["task_id"],
                "attempt":ref["id"],"generation":ref["generation"],"operation":"export"}
-        validate_envelope(env,envelope_digest(env),scope,body["request_id"],frame_enabled=True)
+        validate_envelope(env,envelope_digest(env),scope,body["request_id"],frame_enabled=True,
+                          song_enabled=getattr(self.client,"song_enabled",False) and SONG_CAPABILITY in self.client.negotiated,
+                          original_budget=getattr(self.state,"original_budget",8*1024**3))
         snap=env["snapshot"]
         check(snap["schema"]==2 and env["capability"]==FRAME_CAPABILITY and
               (snap["recipe_revision_id"],env["snapshot_sha256"])==
               (choice["recipe_revision_id"],choice["snapshot_sha256"]),"frame snapshot changed")
-        frame_sources(snap,env["sources"])
+        frame_sources(snap,env["sources"],full_song=env["profile"]==SONG_FRAME_PROFILE,
+                      original_budget=getattr(self.state,"original_budget",8*1024**3))
+        if env["profile"]==SONG_FRAME_PROFILE:
+            frames=sum(s["frame_count"] for s in snap["shots"])
+            check(self.client.close_at-time.time()>(4*frames+29)//30+300+120,"insufficient song export horizon")
         metadata={m["representation_id"]:m for m in self.consented}
         check(len(metadata)==len(self.consented),"duplicate consented source")
         if self.authorized is not None:

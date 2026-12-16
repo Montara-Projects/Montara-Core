@@ -8,8 +8,9 @@ const FrameEditor=(()=>{
     const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
     const integer=x=>Number.isSafeInteger(x);
     const exact=(o,k)=>!!o&&typeof o==="object"&&!Array.isArray(o)&&Object.keys(o).sort().join(",")===k.slice().sort().join(",");
+    function shotLimit(ctx){return ctx?.profile==="stage-frame-song-v1"?1000:30;}
     function validate(shots,ctx){
-        if(!Array.isArray(shots)||!shots.length||shots.length>30||!ctx||!integer(ctx.songFrames)||ctx.songFrames<=0)return false;
+        if(!Array.isArray(shots)||!shots.length||shots.length>shotLimit(ctx)||!ctx||!integer(ctx.songFrames)||ctx.songFrames<=0)return false;
         let elapsed=0;
         for(const s of shots){
             if(!exact(s,keys)||!uuid.test(s.representation_id)||!Object.hasOwn(ctx.sourceFrames,s.representation_id)||
@@ -50,7 +51,7 @@ const FrameEditor=(()=>{
         return next;
     }
     function split(shots,index,tick,ctx){
-        if(!validate(shots,ctx)||!integer(index)||index<0||index>=shots.length||!integer(tick)||shots.length>=30)throw Error("invalid split");
+        if(!validate(shots,ctx)||!integer(index)||index<0||index>=shots.length||!integer(tick)||shots.length>=shotLimit(ctx))throw Error("invalid split");
         const s=shots[index],n=tick-s.song_start_frame;
         if(n<=0||n>=s.frame_count)throw Error("split boundary");
         const next=shots.map(s=>({...s}));
