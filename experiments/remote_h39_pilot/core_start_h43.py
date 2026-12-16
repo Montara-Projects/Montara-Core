@@ -65,12 +65,14 @@ def unique(pairs):
 
 BETA_MODE = "private-beta-v1"
 PERSISTENT_MODE = "persistent-v1"
+RENEWAL_MODE = "renewal-7d-v1"
 PERSISTENT_KEYS = {"service_mode","session_seconds","leaf_policy","song_scopes","song_original_bytes"}
 
 
 def persistent_options(profile):
     """Trusted composition only; never infer persistent from a missing cutoff."""
-    if profile.get("service_mode") != PERSISTENT_MODE:
+    mode=profile.get("service_mode")
+    if mode not in (PERSISTENT_MODE,RENEWAL_MODE):
         require(not (set(profile) & (PERSISTENT_KEYS|{"service_until"})))
         return None
     require(PERSISTENT_KEYS <= set(profile) and profile.get("authority_mode")==BETA_MODE
@@ -86,7 +88,17 @@ def persistent_options(profile):
                 and type(q["historical_bytes"]) is int and q["historical_bytes"]>=0)
         rows.append((q["owner"],q["project"],q["device"],q["historical_bytes"]))
     require(all(len({r[i] for r in rows})==len(rows) for i in range(3)))
-    if profile["close_at"] is None:
+    if mode==RENEWAL_MODE:
+        # Same promoted scope, current predecessor (possibly expired), same epoch.
+        # Only the existing finite renewal-v1 wire/IPC path is enabled.
+        require(type(profile["close_at"]) is int and profile["close_at"]>0 and
+                "service_until" not in profile and "admission" in profile and len(rows)==1)
+        plans=parse_profile(profile["admission"])
+        require(len(plans)==1)
+        p=next(iter(plans.values()))
+        require(p["mode"]=="renewal" and p["epoch_id"]==profile["trust_epoch"].get("epoch_id") and
+                (p["owner"],p["project"],p["device_id"])==rows[0][:3])
+    elif profile["close_at"] is None:
         require(type(profile.get("service_until")) is int and "admission" in profile)
         plans=parse_profile(profile["admission"])
         require(all(p["mode"]=="existing" for p in plans.values()))
@@ -159,7 +171,7 @@ def compose(config, profile, *, initialize=False, for_cancel=False):
     close = profile["close_at"]
     # Persistent service validity is a certificate/Edge authority bound,
     # not an admission/session deadline. Closed profile never serves.
-    if song is not None and not for_cancel:
+    if song is not None and profile.get("service_mode")==PERSISTENT_MODE and not for_cancel:
         require(close is None and type(profile["service_until"]) is int and now+8<profile["service_until"])
         close=profile["service_until"]
     elif not for_cancel:
@@ -169,7 +181,8 @@ def compose(config, profile, *, initialize=False, for_cancel=False):
                                    policy=profile.get("trust_epoch",{}).get("policy",LEGACY_POLICY),
                                    leaf_policy=profile.get("leaf_policy",LEAF_LAB_POLICY))
     if not for_cancel:
-        require(issuer.ca_expires_at >= close + 86400)
+        margin=7*86400 if profile.get("service_mode")==RENEWAL_MODE else 86400
+        require(issuer.ca_expires_at >= close + margin)
     cafile = canonical(profile["client_ca"])
     require(cafile.read_bytes() == issuer.ca_pem.encode("ascii"))
     certfile = canonical(profile["server_cert"])
@@ -283,6 +296,8 @@ def serve(config, profile):
             server_until=int(x509.load_pem_x509_certificate(cert.read_bytes()).not_valid_after_utc.timestamp())
             mode={"service_mode":PERSISTENT_MODE,"session_seconds":profile["session_seconds"],
                   "server_until":min(server_until,profile["service_until"])}
+        elif profile.get("service_mode")==RENEWAL_MODE:
+            mode={"service_mode":"window-v1"}
         admission = NetworkAdmission(core, profile["admission"], close_at=profile["close_at"],
                                      ca_until=ca_until, transport=transport,
                                      inspect_leaf=inspect_admission_leaf,**mode)
