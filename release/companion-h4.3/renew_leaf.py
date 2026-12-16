@@ -13,7 +13,7 @@ import time
 
 from client import check,exact_dict,sha_value,uuid4_value,validate_scope,remote_service_option,validate_remote_endpoint,_unique
 from credentials import CredentialProfile,checked_invitation,private_bytes,put,sha
-from lifecycle import private,read,write,binding_id,installation_lock,ensure_idle_reservations
+from lifecycle import private,read,write,child,binding_id,installation_lock,ensure_idle_reservations
 from pairing import load_scope
 
 APPROVAL="FER_APPROVED_H44_LEAF_7D_MAINTENANCE"
@@ -119,8 +119,8 @@ class Rotation:
     def now(self):return int(self.clock())
     def window(self):
         check(self.now()+10<self.plan["cutoff"]<=self.now()+3600,"maintenance window")
-    def record(self,name,value):write(self.folder,name+".json",value)
-    def get(self,name):return read(self.folder,name+".json")
+    def record(self,name,value):write(private(self.folder.path/"journal"),name+".json",value)
+    def get(self,name):return read(private(self.folder.path/"journal"),name+".json")
     def envelope(self,value,extra):
         check(exact_dict(value,{"schema",*self.binding,*extra}) and type(value["schema"]) is int and
               value["schema"]==1 and all(value[k]==v for k,v in self.binding.items()),"operator correlation")
@@ -134,6 +134,7 @@ class Rotation:
         check(bundle["certificate_sha256"]==active["certificate_sha256"]==anchor and
               req["scope"]==self.scope and load_scope(folder.path,folder.path/"device.crt")==self.scope,
               "predecessor identity")
+        child(self.folder,"journal") # separate immutable journal from operator envelopes
         self.record("prepared",{**self.fixed,"generation_count":count})
     def prepared(self):
         row=self.get("prepared")

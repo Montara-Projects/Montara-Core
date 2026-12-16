@@ -129,7 +129,7 @@ class FirstSameEpoch(unittest.TestCase):
         readback=self.status(common,inv,bundle)
         with self.assertRaisesRegex(Exception,"closure"):
             r.finalize({**readback,"closed":False},"c"*64)
-        self.assertFalse((self.op.path/"complete.json").exists())
+        self.assertFalse((self.op.path/"journal"/"complete.json").exists())
         self.assertEqual(len(r.finalize(readback,sha(enc(readback)))),64)
         self.assert_history()
     def test_uncertain_confirmation_recovers_only_exact_hello_no_replay(self):
