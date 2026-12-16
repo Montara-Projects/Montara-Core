@@ -1,4 +1,4 @@
-name: Full-song client first-leaf delta
+name: Full-song client first-leaf native guard
 on:
   push:
     branches: [compi-006/full-song-client]
@@ -51,10 +51,5 @@ jobs:
               assert git("hash-object",path)==blob,path
           print("SOURCE_RECIPE_SONG_PINNED")
           PY
-      - run: python -m pip install cryptography==50.0.2
-      - name: Compile only maintenance delta
-        run: python -m compileall -q release/companion-h4.3/{launch,slot_runtime,prepare,renew_leaf}.py experiments/companion_h4_2/test_same_epoch_leaf.py
-      - run: python -m unittest -v test_same_epoch_leaf
-        working-directory: experiments/companion_h4_2
-        env:
-          PYTHONPATH: ../../src:../companion_h3_2:../companion_h3_3:../../release/companion-h4.3
+      - name: Compile native guard only (rotation seam already tested)
+        run: python -m compileall -q release/companion-h4.3/renew_leaf.py

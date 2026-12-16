@@ -225,9 +225,12 @@ class Rotation:
 def attended(root,plan_path,plan_sha,slot_binding):
     check(sys.platform=="win32" and sys.flags.isolated and sys.flags.dont_write_bytecode and
           sys.stdin.isatty() and sys.stdout.isatty(),"attended installed Windows slot")
-    import ctypes
+    import ctypes,win32api
     from native_fs import verify_private
-    check(not ctypes.windll.shell32.IsUserAnAdmin(),"ordinary Windows user")
+    check(sys.getwindowsversion().build==19045 and not ctypes.windll.shell32.IsUserAnAdmin() and
+          ctypes.windll.kernel32.GetDriveTypeW(str(root.anchor))==3 and
+          win32api.GetVolumeInformation(str(root.anchor))[4].upper()=="NTFS",
+          "ordinary Windows 19045 and local NTFS required")
     plan_path=Path(plan_path)
     folder=private(plan_path.parent)
     check(plan_path.name=="plan.json" and folder.path.parent==root/"maintenance","private operation plan")
