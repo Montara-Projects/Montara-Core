@@ -3,10 +3,10 @@
 // before the old ceremony's media-phase switch; no second listener/handshake.
 // No local RPC media operation is callable directly by the owner window.
 class FrameOwnerBridge{
-  constructor({origin,popup,channel,scope,rpc,send,player,askPreview,onStop,askMix=null,askExport=null,cancelMixConsent=null,flowV2=false,flowAlive=()=>true,flowRemaining=()=>0}){
+  constructor({origin,popup,channel,scope,rpc,send,player,askPreview,onStop,askMix=null,askExport=null,cancelMixConsent=null,flowV2=false,flowAlive=()=>true,flowRemaining=()=>0,songEnabled=false}){
     Object.assign(this,{origin,popup,channel,scope,rpc,send,player,askPreview,onStop,askMix,askExport,cancelMixConsent});
     this.phase="media";this.serial=0;this.choice=null;
-    this.flowV2=flowV2;this.flowAlive=flowAlive;this.flowRemaining=flowRemaining;
+    this.flowV2=flowV2;this.flowAlive=flowAlive;this.flowRemaining=flowRemaining;this.songEnabled=songEnabled;
     this.flowRequest=null;this.lastFlowSerial=0;this.qualifiedChoice=null;this.techTimer=null;
   }
   fields(o,keys){return o&&typeof o==="object"&&!Array.isArray(o)&&Object.keys(o).sort().join(",")===keys.slice().sort().join(",");}
@@ -64,7 +64,11 @@ class FrameOwnerBridge{
     if(decision!=="approved")return;
     // Technical budget begins only after the actual local decision. The
     // authoritative administrative cutoff always wins.
-    const technical=Math.min(isPreview?20000:60000,this.flowRemaining());
+    const frames=isPreview&&this.songEnabled?b.snapshot.shots.reduce((n,s)=>n+s.frame_count,0):0;
+    if(this.songEnabled&&isPreview&&(!Number.isSafeInteger(frames)||frames<1||frames>23400||this.flowRemaining()<(Math.ceil(4*frames/30)+300+frames/30+120)*1000))throw Error("FLOW_PROTOCOL");
+    const exportFrames=this.player.frames;
+    if(this.songEnabled&&!isPreview&&(!Number.isSafeInteger(exportFrames)||exportFrames<1||exportFrames>23400||this.flowRemaining()<(2*(Math.ceil(4*exportFrames/30)+300)+120)*1000))throw Error("FLOW_PROTOCOL");
+    const technical=Math.min(isPreview?(this.songEnabled?(Math.ceil(4*frames/30)+300)*1000:20000):(this.songEnabled?(Math.ceil(4*exportFrames/30)+300)*1000:60000),this.flowRemaining());
     if(technical<=0)throw Error("FLOW_PROTOCOL");
     const deadline=performance.now()+technical;
     this.techTimer=setTimeout(()=>{if(serial===this.serial)this.stop(isPreview?"PREVIEW_OPEN_TIMEOUT":"EXPORT_PREPARE_TIMEOUT");},technical);

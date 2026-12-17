@@ -209,7 +209,7 @@ class SQLiteInvitationStore(SQLiteDatabase):
                 raise InvalidValue("invalid CSR") from None
             if db.execute("SELECT 1 FROM remote_issued_keys WHERE spki_sha256=?",(spki,)).fetchone():
                 raise ChannelDenied("certificate key already issued")
-            expires=now+CREDENTIAL_TTL
+            expires=now+getattr(self,"_credential_ttl",CREDENTIAL_TTL)
             try:
                 issued=issuer.issue(csr,now=now,expires_at=expires)
                 if (not isinstance(issued,dict) or set(issued)!={"certificate","certificate_sha256","spki_sha256","expires_at"}

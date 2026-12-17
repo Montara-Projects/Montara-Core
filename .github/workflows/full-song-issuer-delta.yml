@@ -1,0 +1,20 @@
+name: Full-song first renewal 7d differential
+on:
+  push:
+    branches: ['efrain-007/full-song-issuer']
+    paths:
+      - 'tests/full_song/test_efrain_first_renewal.py'
+permissions:
+  contents: read
+jobs:
+  renewal:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: |
+          python3 -m venv "$RUNNER_TEMP/renewal-delta"
+          "$RUNNER_TEMP/renewal-delta/bin/python" -m pip install --only-binary=:all: cryptography==50.0.2 cffi==2.1.1 pycparser==3.12 PyJWT==2.15.1
+          "$RUNNER_TEMP/renewal-delta/bin/python" -I -B tests/full_song/test_efrain_first_renewal.py

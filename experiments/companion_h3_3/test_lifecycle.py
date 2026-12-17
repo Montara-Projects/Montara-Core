@@ -251,11 +251,11 @@ class Tests(unittest.TestCase):
         self.client.commit.assert_not_called()
 
     def test_qa_h36_01_staging_partial_owned_cleanup(self):
-        def fail_copy(stream,*,limit,target=None):
+        def fail_copy(stream,*,limit,target=None,still_allowed=None):
             if target is not None:
                 target.write(b"partial")
                 raise OSError("injected ENOSPC")
-            return hash_stream(stream,limit=limit,target=target)
+            return hash_stream(stream,limit=limit,target=target,still_allowed=still_allowed)
         with patch("local.hash_stream",side_effect=fail_copy):
             with installation_lock(self.state.install), self.assertRaises(OSError):
                 run_once(self.client,self.state,self.execute)

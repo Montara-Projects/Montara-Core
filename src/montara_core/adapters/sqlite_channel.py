@@ -5,7 +5,7 @@ from montara_core.adapters.sqlite_jobs import SQLiteJobStore
 from montara_core.adapters.sqlite_publication import SQLitePublicationStore
 from montara_core.domain.channel import Peer, ChannelDenied, ChannelReplay, MAX_NONCES
 from montara_core.domain.jobs import JobState, TransitionError
-from montara_core.domain.companion import FRAME_CAPABILITY
+from montara_core.domain.companion import FRAME_CAPABILITY, SONG_CAPABILITY
 from montara_core.domain.mix import MIX_CAPABILITY, is_mix
 
 
@@ -73,6 +73,22 @@ class SQLiteChannelStore(SQLiteDatabase):
         self._retire(db,device_id)
         db.execute("INSERT INTO channel_credentials VALUES (?,?,?,0)",(fingerprint,device_id,expires))
 
+    def invalidate_admission_grants(self,actor,project,device_id,*,require_idle=False):
+        """Scope-specific volatile authorization reset, never a job/receipt reset."""
+        with self._connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            # A revoked configured device must not prevent service for another owner.
+            if db.execute("SELECT 1 FROM channel_devices d JOIN projects p ON p.id=d.project_id AND p.owner_id=d.owner_id WHERE d.id=? AND d.owner_id=? AND p.id=?",(device_id,actor,project)).fetchone() is None:
+                raise ChannelDenied("admission scope denied")
+            if require_idle and db.execute("SELECT 1 FROM jobs WHERE project_id=? AND state IN ('queued','running')",(project,)).fetchone():
+                raise ChannelDenied("active work must settle before replacing admission")
+            db.execute("DELETE FROM companion_grants WHERE attempt_id IN (SELECT attempt_id FROM channel_assignments WHERE device_id=?)",(device_id,))
+            rows=db.execute("SELECT fingerprint FROM channel_credentials WHERE device_id=?",(device_id,)).fetchall()
+            with self._frame_ready_lock:
+                for (fp,) in rows:
+                    for cache in (self._frame_ready,self._mix_ready,self._song_ready):
+                        cache.pop(fp,None)
+
     def revoke_channel(self, actor, device_id):
         with self._connection() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -95,6 +111,7 @@ class SQLiteChannelStore(SQLiteDatabase):
                 ready=[(self._frame_ready,FRAME_CAPABILITY)]
                 if getattr(self,"_mix_enabled",False):
                     ready.append((self._mix_ready,MIX_CAPABILITY))
+                    ready.append((self._song_ready,SONG_CAPABILITY))
                 for cache,capability in ready:
                     for cert,until in list(cache.items()):
                         if until<=now:
@@ -122,6 +139,12 @@ class SQLiteChannelStore(SQLiteDatabase):
             if row is None or self._mix_ready.get(row[0],0)<=time.monotonic():
                 raise ChannelDenied("fresh MIX capability required")
 
+    def _require_song_ready(self,db,device_id):
+        row=db.execute("SELECT fingerprint FROM channel_credentials WHERE device_id=? AND revoked=0 AND expires>?",(device_id,int(time.time()))).fetchone()
+        with self._frame_ready_lock:
+            if row is None or self._song_ready.get(row[0],0)<=time.monotonic():
+                raise ChannelDenied("fresh full-song capability required")
+
     def assign_channel(self, actor, ref, device_id, request_id):
         with self._connection() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -143,6 +166,8 @@ class SQLiteChannelStore(SQLiteDatabase):
                     self._require_mix_ready(db,device_id)
                     # Verify every consented source including the derived binding before assignment.
                     self._sources(db,job,document,device_id)
+            if getattr(self,"_mix_enabled",False) and self._song_document_budget(db,actor,project,device_id,document) is not None:
+                self._require_song_ready(db,device_id)
             existing=db.execute("SELECT device_id,request_id FROM channel_assignments WHERE attempt_id=?",(ref.id,)).fetchone()
             if existing==(device_id,request_id):
                 return

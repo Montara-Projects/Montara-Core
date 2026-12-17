@@ -228,7 +228,7 @@ class SQLiteMediaStore(SQLiteDatabase):
         schema = shot_schema(shots)
         if schema == 2 and not getattr(self, "_frame_enabled", False):
             raise InvalidValue("frame recipes disabled")
-        if self._pilot is not None or schema == 2:
+        if self._pilot is not None or (schema==2 and not getattr(self,"_mix_enabled",False)):
             validate_pilot_recipe(shots)
         with self._connection() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -243,9 +243,14 @@ class SQLiteMediaStore(SQLiteDatabase):
                 raise TransitionError("explicit frame revision cannot be downgraded")
             if self._pilot is not None and latest and latest[1] >= MAX_RECIPES:
                 raise TransitionError("pilot recipe revision limit reached")
+            song_record=None
             if getattr(self,"_mix_enabled",False):
                 if schema==2:
-                    self._validate_mix_master(db,actor,project,master,shots,current=True)
+                    record=self._validate_mix_master(db,actor,project,master,shots,current=True)
+                    from montara_core.domain.mix import SONG_PROFILE
+                    if record["manifest"]["profile"]==SONG_PROFILE:
+                        song_record=record
+                    validate_pilot_recipe(shots,full_song=song_record is not None)
                 elif self._derived_record(db,representation=master) is not None:
                     raise InvalidValue("derived master requires frame recipe")
             inputs = {master: "audio"}
@@ -274,6 +279,8 @@ class SQLiteMediaStore(SQLiteDatabase):
                         json.dumps(payload), json.dumps(asdict(profile))))
             db.executemany("INSERT INTO recipe_inputs VALUES (?,?)",
                            [(recipe.id, identity) for identity in inputs])
+            if song_record is not None:
+                self._song_frame_bound(db,actor,recipe,self._snapshot_document(db,recipe),song_record["device"])
             return recipe
 
     def get_recipe(self, actor, recipe):

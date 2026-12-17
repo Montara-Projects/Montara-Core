@@ -23,7 +23,8 @@ from client import (LifecycleClient,ChannelError,ChannelRejected,validate_scope,
 from pairing import load_scope
 from local import (Root,Registry,Publication,LocalError,require,name,locator,
                    regular,exclusive,hash_stream,link_at,unlink_at,sync_dir,
-                   mkdir_at,validate_envelope,verify_portable_receipt,frame_mode,frame_snapshot)
+                   mkdir_at,validate_envelope,verify_portable_receipt,frame_mode,frame_snapshot,
+                   SONG_FRAME_PROFILE,SONG_DEFAULT_BUDGET,SONG_MASTER_BYTES,song_budget)
 from montara_core.domain.companion import envelope_digest
 from montara_core.domain.execution import canonical_json
 
@@ -85,7 +86,11 @@ def binding_id(scope):
 
 class State:
     """One installation root, independent association state keyed by full scope."""
-    def __init__(self,root,scope,*,workspace_layout=LEGACY_LAYOUT,frame_enabled=False):
+    def __init__(self,root,scope,*,workspace_layout=LEGACY_LAYOUT,frame_enabled=False,
+                 song_enabled=False,original_budget=SONG_DEFAULT_BUDGET):
+        require(type(song_enabled) is bool and (not song_enabled or frame_enabled),"explicit song state")
+        self.song_enabled=song_enabled
+        self.original_budget=song_budget(original_budget)
         require(type(frame_enabled) is bool,"explicit frame mode")
         self.frame_enabled=frame_enabled
         require(workspace_layout in (LEGACY_LAYOUT,SHORT_LAYOUT),"unknown workspace layout")
@@ -107,7 +112,8 @@ class State:
                 ({".mp4",".mov"} if kind=="video" else {".wav"}),"unsupported original")
         root=Root(p.parent)
         with root.open() as fd,regular(fd,locator(p.name)) as stream:
-            digest,size=hash_stream(stream,limit=MAX_FILE)
+            limit=(min(self.original_budget,2**32-1) if kind=="audio" else self.original_budget) if getattr(self,"song_enabled",False) else MAX_FILE
+            digest,size=hash_stream(stream,limit=limit)
         record={"selection_id":selection_id,"root":str(root.path),"identity":list(root.identity),
                 "filename":p.name,"kind":kind,"sha256":digest,"size_bytes":size}
         require((self.selections.path/(selection_id+".json")).exists() or
@@ -124,8 +130,12 @@ class State:
         write(self.selections,selection_id+".registered",result)
         return result
 
-    def registry(self,sources):
-        registry=Registry(frame_enabled=self.frame_enabled)
+    def registry(self,sources,*,still_allowed=None):
+        full_song=getattr(self,"song_enabled",False)
+        if full_song:
+            require(sum(s["size_bytes"] for s in sources)<=self.original_budget,"original budget")
+        registry=Registry(frame_enabled=self.frame_enabled,still_allowed=still_allowed,**({"max_file":max(self.original_budget,SONG_MASTER_BYTES),
+                            "max_total":self.original_budget+SONG_MASTER_BYTES} if full_song else {}))
         context=tuple(self.scope[k] for k in ("environment","owner","project","device"))
         files=list(self.selections.path.glob("*.registered"))
         require(len(files)<=256,"selection capacity")
@@ -168,7 +178,8 @@ class State:
                "attempt":ref["id"],"generation":ref["generation"],"operation":"export"}
         envelope=assignment["envelope"]
         digest=envelope_digest(envelope)
-        validate_envelope(envelope,digest,scope,assignment["request_id"],frame_enabled=self.frame_enabled)
+        validate_envelope(envelope,digest,scope,assignment["request_id"],frame_enabled=self.frame_enabled,
+                          song_enabled=getattr(self,"song_enabled",False),original_budget=getattr(self,"original_budget",SONG_DEFAULT_BUDGET))
         record={"ref":ref,"request_id":assignment["request_id"],"envelope":envelope,
                 "envelope_sha256":digest}
         write(self.attempts,ref["id"]+".json",record)
@@ -183,7 +194,8 @@ def exact_record(state,ref):
     scope={**state.scope,"job":actual["job_id"],"task":actual["task_id"],
            "attempt":ref,"generation":actual["generation"],"operation":"export"}
     validate_envelope(record["envelope"],record["envelope_sha256"],scope,record["request_id"],
-                      frame_enabled=state.frame_enabled)
+                      frame_enabled=state.frame_enabled,song_enabled=getattr(state,"song_enabled",False),
+                      original_budget=getattr(state,"original_budget",SONG_DEFAULT_BUDGET))
     return record
 
 
@@ -383,10 +395,10 @@ def recover(client,state,record):
 
 
 @contextmanager
-def installation_lock(root):
+def installation_lock(root,*,filename="companion.lock"):
     """Single active invocation across all links; OS releases lock at process exit."""
     # Keep a stable file permanently; unlinking a lock could split ownership.
-    filename="companion.lock"
+    require(filename in ("companion.lock","companion-session.lock"),"known local lock")
     with root.open() as fd:
         try:
             with exclusive(fd,filename) as out:
@@ -453,6 +465,7 @@ def ensure_idle_reservations(install):
         if not sha_value(scope_dir.name):continue
         association=private(scope_dir)
         require(not pending_owner_intents(association),"previous owner intent unresolved")
+        require(not any(association.path.glob("preview-*")),"previous preview custody unresolved")
         folder=association.path/"reservations"
         if not os.path.lexists(folder):continue
         reservations=private(folder)
@@ -473,6 +486,7 @@ def reserve(state,record,budget):
         if not scope_dir.is_dir() or not sha_value(scope_dir.name):
             continue
         root=private(scope_dir)
+        require(not any(root.path.glob("preview-*")),"previous preview custody unresolved")
         folder=root.path/"reservations"
         if not folder.exists():
             continue
@@ -504,7 +518,8 @@ def budget_for(envelope):
     require(len({x["representation_id"] for x in inputs})==len(inputs),"duplicate inputs")
     staged=sum(s["size_bytes"] for s in inputs)
     snapshot=envelope["snapshot"]
-    seconds=(frame_snapshot(snapshot)/30 if snapshot.get("schema")==2 else
+    seconds=(frame_snapshot(snapshot,full_song=envelope.get("profile")==SONG_FRAME_PROFILE,
+                           original_budget=max(1,staged))/30 if snapshot.get("schema")==2 else
              sum(s["end_ms"]-s["start_ms"] for s in snapshot["shots"])/1000)
     candidate=max(envelope["max_candidate_bytes"],math.ceil((seconds+20.2)*18_192_000/8))
     scratch=max(512*MIB,6*candidate+256*MIB)
@@ -620,7 +635,8 @@ def confirmed_stop(state,ref):
 
 def exact_manifest(record,manifest):
     snap=record["envelope"]["snapshot"]
-    validated_manifest(manifest,record["ref"],expected_semantics=snap["stage_semantics"])
+    validated_manifest(manifest,record["ref"],expected_semantics=snap["stage_semantics"],
+                       max_candidate_bytes=record["envelope"]["max_candidate_bytes"])
     require((manifest["snapshot_sha256"],manifest["recipe_revision_id"])==
             (record["envelope"]["snapshot_sha256"],snap["recipe_revision_id"]),"manifest snapshot changed")
     return manifest
@@ -805,14 +821,18 @@ def execute_new(client,state,record,execute):
                     row=short_workspace_record(record,created_root.identity)
                 write(state.attempts,ref+".staged",row)
             spec,_=registry.stage(context,env["sources"],env["snapshot"],env["snapshot_sha256"],
-                                  env["scope"],parent.path,on_created=created)
+                                  env["scope"],parent.path,on_created=created,
+                                  full_song=env.get("profile")==SONG_FRAME_PROFILE,
+                                  original_budget=getattr(state,"original_budget",SONG_DEFAULT_BUDGET),
+                                  still_allowed=(lambda:not watch.should_stop()) if env.get("profile")==SONG_FRAME_PROFILE else None)
             if watch.should_stop() or not within_budget(state,ref,budget):
                 raise LocalError("authorization lost before execution")
             # Durable boundary immediately before adapter invocation. A crash
             # after this marker is ambiguous unless confirmed stop/return exists.
             write(state.attempts,ref+".engine-started",{"attempt":ref})
             try:
-                candidate=execute(spec,stop_requested=watch.should_stop)
+                candidate=execute(spec,stop_requested=watch.should_stop,**(
+                    {"full_song":True} if env.get("profile")==SONG_FRAME_PROFILE else {}))
             except Exception as exc:
                 from montara_core.adapters import zucker_engine
                 # Optional type: compatible with Engine releases predating

@@ -211,6 +211,8 @@ def create_authenticated_server(port, origin, core, auth, *, pilot=False, networ
                             return self._json(200,network_admission.renewal_browser(session,operation,self._mutation_body))
                         if operation == "revoke":
                             return self._json(200,network_admission.revoke(session,self._mutation_body))
+                        if getattr(network_admission,"persistent",False):
+                            return self._json(200,network_admission.persistent_browser(session,operation,self._mutation_body))
                     return self._json(200,pairing.browser_request(session,operation,self._mutation_body))
                 # Owner-only, read-only recipe metadata on the isolated H3
                 # surface. Do not expose H2 artifact, locator or job routes.

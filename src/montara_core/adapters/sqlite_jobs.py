@@ -109,12 +109,19 @@ class SQLiteJobStore(SQLiteDatabase):
                 if shot_schema(recipe.shots) == 2 and not (companion and getattr(self, "_frame_enabled", False)):
                     raise TransitionError("frame execution requires opted-in companion")
                 mix=getattr(self,"_mix_enabled",False)
+                record=None
                 if mix and shot_schema(recipe.shots)==2:
-                    self._validate_mix_master(connection,actor,project,recipe.master_representation_id,recipe.shots,current=True)
+                    record=self._validate_mix_master(connection,actor,project,recipe.master_representation_id,recipe.shots,current=True)
                 SQLiteMediaStore._validated_recipe_locations(connection, recipe, companion=companion,lifecycle=self._lifecycle_enabled,mix=mix)
                 snapshot = SQLiteMediaStore._snapshot_document(connection, recipe)
                 if self._pilot is not None or companion:
-                    validate_pilot_snapshot(snapshot)
+                    budget=None if record is None else self._song_document_budget(connection,actor,project,record["device"],snapshot)
+                    if budget is not None:
+                        self._require_song_ready(connection,record["device"])
+                        self._song_frame_bound(connection,actor,recipe,snapshot,record["device"])
+                        if connection.execute("SELECT 1 FROM jobs WHERE project_id=? AND state IN ('queued','running')",(project,)).fetchone():
+                            raise TransitionError("project has active work")
+                    validate_pilot_snapshot(snapshot,song_budget=budget)
             job_id = str(uuid4())
             connection.execute(
                 "INSERT INTO jobs(id, project_id, request_key, state, generation) "

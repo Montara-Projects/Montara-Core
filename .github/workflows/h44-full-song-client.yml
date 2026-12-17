@@ -1,0 +1,55 @@
+name: Full-song client first-leaf native guard
+on:
+  push:
+    branches: [compi-006/full-song-client]
+    paths:
+      - '.github/workflows/h44-full-song-client.yml'
+      - 'release/companion-h4.3/renew_leaf.py'
+      - 'release/companion-h4.3/launch.py'
+      - 'release/companion-h4.3/slot_runtime.py'
+      - 'release/companion-h4.3/prepare.py'
+      - 'experiments/companion_h4_2/test_same_epoch_leaf.py'
+      - 'release/companion-h4.3/song-source-plan.json'
+permissions:
+  contents: read
+jobs:
+  completion:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Compose exact disjoint reviewed source deltas (CI workspace only)
+        run: |
+          python - <<'PY'
+          import json,subprocess
+          from pathlib import Path
+          plan=json.loads(Path("release/companion-h4.3/song-source-plan.json").read_text())
+          def git(*args):
+              return subprocess.check_output(["git",*args],text=True).strip()
+          base=plan["base"]
+          own=set(git("diff","--name-only",base,"HEAD").splitlines())
+          used=set(own)
+          for dep in plan["dependencies"]:
+              sha=dep["commit"]
+              subprocess.run(["git","fetch","--no-tags","origin",sha],check=True)
+              assert git("rev-parse",sha)==sha
+              anchor=git("merge-base",base,sha)
+              # PR83 branches from the Archi candidate. Compare to actual
+              # PR base (merge-base with the preceding Archi dependency).
+              if dep["pr"]==83:
+                  anchor=git("merge-base",plan["dependencies"][0]["commit"],sha)
+              names=set(git("diff","--name-only",anchor,sha).splitlines())
+              assert names and not names&used, (dep,names&used)
+              used|=names
+              subprocess.run(["git","checkout",sha,"--",*sorted(names)],check=True)
+              print("SOURCE_DELTA",dep["pr"],sha,len(names))
+          for path,blob in plan["av_blobs"].items():
+              assert git("hash-object",path)==blob,path
+          print("SOURCE_RECIPE_SONG_PINNED")
+          PY
+      - name: Compile native guard only (rotation seam already tested)
+        run: python -m compileall -q release/companion-h4.3/renew_leaf.py

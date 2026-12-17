@@ -76,7 +76,7 @@ def main():
         scope.update(owner=owner_id,project=project_id,device=device_id,origin=origin,environment="h43-physical")
         ot=threading.Thread(target=owner.serve_forever,daemon=True);ot.start()
         class Ceremony:
-            def __init__(self,windows):self.channel=secrets.token_hex(32);self.phase="idle";self.windows=windows
+            def __init__(self,windows):self.channel=secrets.token_hex(32);self.phase="idle";self.song_enabled=False;self.windows=windows
             def dispatch(self,p):
                 kind,b=p["type"],p["body"];calls.append(kind)
                 def reply(t,v):return accepted.message(self.channel,t,v)
