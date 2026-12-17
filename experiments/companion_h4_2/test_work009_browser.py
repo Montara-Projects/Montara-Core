@@ -83,7 +83,7 @@ def main():
         ot=threading.Thread(target=owner.serve_forever,daemon=True);ot.start()
         key=secrets.token_bytes(32);channel=secrets.token_hex(32);calls=[]
         class Ceremony:
-            def __init__(self):self.channel=channel;self.phase="idle"
+            def __init__(self):self.channel=channel;self.phase="idle";self.song_enabled=False
             def dispatch(self,p):
                 calls.append(p["type"])
                 if p["type"]=="info":
