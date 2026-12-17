@@ -93,7 +93,7 @@ def main(brave_path=None):
         ot=threading.Thread(target=owner.serve_forever,daemon=True);ot.start()
         class Ceremony:
             def __init__(self):
-                self.channel=secrets.token_hex(32);self.phase="idle"
+                self.channel=secrets.token_hex(32);self.phase="idle";self.song_enabled=False
                 self.preview=PreviewSession.__new__(PreviewSession)
                 self.preview.clock=lambda:clock[0]
                 self.preview.integrated=True;self.preview.last_authorized=None
