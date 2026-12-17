@@ -22,7 +22,7 @@ from local import regular,hash_stream,mkdir_at,sync_dir
 from integrated_client import IntegratedClient,MIX_CAP
 from integrated_state import IntegratedState
 from mix_session import MixSession,MixWorker
-from preview import PreviewSession,preview_handler
+from preview import PreviewSession,SongPreviewSession,preview_handler
 from frame_session import FrameSession
 from slice import FrameSlice
 
@@ -80,9 +80,9 @@ class FrameAdapter:
             self.adapter.preflight_native()
             self._native_preflight_done=True
         return FRAME_CAPABILITY
-    def execute(self,spec,*,stop_requested):
+    def execute(self,spec,*,stop_requested,full_song=False):
         check(self.admit()==FRAME_CAPABILITY and not stop_requested(),"frame admission/authority")
-        return self.adapter.execute(spec,stop_requested=stop_requested)
+        return self.adapter.execute(spec,stop_requested=stop_requested,**({"full_song":True} if full_song else {}))
 
 class LabPhysical:
     """Synthetic fixture adapter for the accepted Ceremony and real credentials.
@@ -151,35 +151,41 @@ class IntegratedCeremony:
         self.environment=physical_environment or "h42-lab"
         self.accepted,self.base=accepted,base
         self.sources=tuple(sources);self.frame_adapter,self.mix_worker=frame_adapter,mix_worker
+        self.song_enabled=getattr(base.p,"song_enabled",False)
         self.channel=base.channel
         self.slice=None
-        check(len(self.sources)==4 and tuple(s[1] for s in self.sources)==("video","video","audio","audio"),
+        check((self.song_enabled and not self.sources) or len(self.sources)==4 and tuple(s[1] for s in self.sources)==("video","video","audio","audio"),
               "four synthetic sources required")
     @property
     def phase(self):
         return self.base.phase
     def cutoff(self):
-        return time.time()>=self.base.p.close_at-5
+        p=self.base.p
+        return time.time()>=p.close_at-5 or (self.song_enabled and (p.stop_event.is_set() or time.monotonic()>=p.mono_until-5))
     def waiting_stop(self,first_deadline):
-        return self.base.waiting_stop(first_deadline)
+        return "WINDOW_CLOSED" if self.cutoff() else self.base.waiting_stop(first_deadline)
     def _prepare(self):
         p=self.base.p
         check(not self.cutoff() and p.scope["environment"]==self.environment,"synthetic active scope required")
         existing=getattr(p,"mode","initial")=="existing"
+        if self.song_enabled:check(len(self.sources)==4 and p.source_meta is not None,"complete local song selection required")
         # Selected credential is checked under the same lock as custody.
         with installation_lock(private(p.state)):
             folder,scope=p.profile.selected()
             check(scope==p.scope,"selected credential scope changed")
         args=(p.host,p.port,p.trust/"server-ca.pem",folder/"device.crt",folder/"device.key",scope)
         kw={"timeout":5,"remote_service":p.service}
+        if self.song_enabled:kw.update(song_enabled=True,original_budget=p.original_budget)
         cutoff=lambda:self.cutoff()
         with installation_lock(private(p.state)):
             check(p.profile.selected()==(folder,scope),"selected credential changed")
             registration=IntegratedClient(*args,**kw,mix_enabled=True,close_at=p.close_at)
             registration.hello()
             if existing:
-                state=IntegratedState.open_existing(p.state,scope)
-                rows=state.reopen_originals(self.sources,p.export)
+                state=IntegratedState.open_existing(p.state,scope,song_enabled=self.song_enabled,
+                                                    original_budget=getattr(p,"original_budget",8*1024**3))
+                rows=(state.append_song_originals(self.sources,p.export,registration) if self.song_enabled else
+                      state.reopen_originals(self.sources,p.export))
             else:
                 state=IntegratedState(p.state,scope,workspace_layout=SHORT_LAYOUT,frame_enabled=True)
                 check(not any(state.selections.path.iterdir()) and not any(state.mixes.path.iterdir()) and
@@ -196,16 +202,21 @@ class IntegratedCeremony:
         preview_peer=IntegratedClient(*args,**kw,mix_enabled=True,close_at=p.close_at)
         frame_peer=IntegratedClient(*args,**kw,mix_enabled=True,frame_enabled=True,close_at=p.close_at)
         mix_peer=IntegratedClient(*args,**kw,mix_enabled=True,close_at=p.close_at)
-        preview=PreviewSession(state,preview_peer,rows)
+        preview=(SongPreviewSession(state,preview_peer,rows,cutoff=cutoff) if self.song_enabled else PreviewSession(state,preview_peer,rows))
         mix=MixSession(state,mix_peer,rows,self.mix_worker,preview_closed=lambda:preview.closed,cutoff=cutoff)
         frame=FrameSession(state,frame_peer,rows,admit_adapter=self.frame_adapter.admit,
-            execute=lambda spec,stop_requested:self.frame_adapter.execute(spec,stop_requested=lambda:stop_requested() or cutoff()),
+            execute=lambda spec,stop_requested,**policy:self.frame_adapter.execute(spec,stop_requested=lambda:stop_requested() or cutoff(),**policy),
             preview_closed=lambda:preview.closed,preview_authority=lambda:preview.last_authorized)
         # Both individual operation consents additionally require explicit
         # signed local_consent from local-page dialog; no owner-supplied flag.
         self.slice=FrameSlice(self.channel,frame,preview,export_consent=lambda:True,mix=mix,mix_consent=lambda:True,
                               existing=existing,managed=self.environment=="h43-physical")
         out={"scope":scope,"representations":rows}
+        if self.song_enabled:
+            check(len(self.sources)==4 and len(p.source_meta)==4,"exact local selection")
+            out["song"]={"profile":"full-song-v1","budget_bytes":p.original_budget,
+                         "sources":[{**{k:r[k] for k in ("representation_id","sha256","size_bytes","kind")},
+                                     "units":m["units"]} for r,m in zip(rows,p.source_meta,strict=True)]}
         if existing:out["recovery"]=self.slice.reopen_work()
         return out
     def dispatch(self,packet):
@@ -214,6 +225,7 @@ class IntegratedCeremony:
             reply=self.base.dispatch(packet)
             if getattr(self.base.p,"mode","initial")=="existing":
                 reply["body"]["mode"]="existing"
+            if self.song_enabled:reply["body"]["persistent_context"]=self.base.p.persistent_context()
             cutoff=getattr(self.base.p,"close_at",None)
             if type(cutoff) is int and reply["body"].get("link_until")==cutoff-330:
                 reply["body"]["operation_until"]=cutoff-5
@@ -229,8 +241,26 @@ class IntegratedCeremony:
                 self.base.phase="confirming"
                 scope=self.base.p.resume(packet["body"])
                 self.base.phase="active"
+                if self.song_enabled:
+                    return self.accepted.message(self.channel,"active-persistent",{"scope":scope,"window_id":self.base.p.admission_ticket["window_id"],"session_until":self.base.p.session_until})
                 return self.accepted.message(self.channel,"active",scope)
             check(packet.get("type") not in {"probe","invite","certificate"},"existing cannot invite")
+        if self.song_enabled and packet==self.accepted.message(self.channel,"stop",{"reason":"STOP"}) and self.base.phase in ("active","media"):
+            # Local attended idle closure; never revoke the durable link or
+            # claim an unresolved reservation/owner intent has stopped.
+            if self.slice is not None:
+                check(self.slice.phase in ("media","mix-ready","ready") and self.slice.preview.closed,"song close not idle")
+            from lifecycle import ensure_idle_reservations
+            install=private(self.base.p.state)
+            with installation_lock(install):ensure_idle_reservations(install)
+            self.base.phase="session-closed"
+            return self.accepted.message(self.channel,"session-closed",{})
+        if self.song_enabled and self.base.phase=="active" and packet.get("type")=="select-song":
+            check(packet==self.accepted.message(self.channel,"select-song",{"scope":self.base.p.scope}),"song picker scope")
+            result=self.base.p.select_song(self.frame_adapter)
+            if result is None:return self.accepted.message(self.channel,"selection-cancelled",{})
+            self.sources=tuple(self.base.p.sources)
+            return self.accepted.message(self.channel,"song-selected",result)
         if self.base.phase=="active" and packet.get("type")=="prepare-av":
             check(packet==self.accepted.message(self.channel,"prepare-av",{"scope":self.base.p.scope}),"media scope")
             self.base.phase="registering"
@@ -250,6 +280,28 @@ class IntegratedCeremony:
 def loopback_server(accepted,ceremony,h41_folder,local_folder,*,key,origin,native_platform=None,source_labels=None):
     assets,script_hash=local_assets(h41_folder,local_folder,origin,native_platform=native_platform,source_labels=source_labels)
     rpc=accepted.Rpc(key,ceremony.channel,ceremony.dispatch)
-    server=accepted.ExclusiveHTTP(("127.0.0.1",0),preview_handler(accepted.handler(rpc,assets,script_hash)))
+    handler=accepted.handler(rpc,assets,script_hash)
+    if ceremony.song_enabled:
+        import threading
+        from socketserver import ThreadingMixIn
+        class SongHTTP(ThreadingMixIn,accepted.ExclusiveHTTP):
+            daemon_threads=False
+            def __init__(self,*args):
+                self.read_slots=threading.BoundedSemaphore(6)
+                self.control_lock=threading.Lock()
+                super().__init__(*args)
+            def process_request(self,request,address):
+                if not self.read_slots.acquire(blocking=False):
+                    self.shutdown_request(request);return
+                try:super().process_request(request,address)
+                except BaseException:self.read_slots.release();raise
+            def process_request_thread(self,request,address):
+                try:super().process_request_thread(request,address)
+                finally:self.read_slots.release()
+        def view():
+            return ceremony.slice.preview.media_view() if ceremony.slice is not None else None
+        server=SongHTTP(("127.0.0.1",0),preview_handler(handler,view_provider=view))
+    else:
+        server=accepted.ExclusiveHTTP(("127.0.0.1",0),preview_handler(handler))
     server.rpc=rpc
     return server

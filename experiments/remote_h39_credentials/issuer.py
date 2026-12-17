@@ -81,9 +81,12 @@ class LabIssuer:
     def inspect(self,csr_pem):
         return digest_spki(_parse(csr_pem))
 
+    def _max_leaf_validity(self):
+        return MAX_VALIDITY
+
     def issue(self,csr_pem,*,now,expires_at):
         at=utc(now);end=utc(expires_at)
-        if (not 0<expires_at-now<=MAX_VALIDITY
+        if (not 0<expires_at-now<=self._max_leaf_validity()
             or at<self._ca.not_valid_before_utc or at>=self._ca.not_valid_after_utc
             or end>self._ca.not_valid_after_utc):
             raise IssuerError("certificate validity refused")

@@ -20,6 +20,11 @@ EXTRACT_BLOB = "626565407d9ffd4815ccf19ffb410b4293fca492"
 TYPES_BLOB = "3424b7bb3e635c1962e97ec1c8a7b9f97031babc"
 PIPELINE_BLOB = "b0b7583f20cd56b9e9dae29dc3f3df8bb0d22102"
 PROFILE = "mix-pcm-lab-v1"
+SONG_PROFILE = "mix-pcm-song-v1"
+SONG_MAX_SAMPLES = 48000 * 780
+SONG_MAX_MASTER_BYTES = 320 * 1024**2
+# Classic RIFF only, with the original inventory budget independently enforced.
+SONG_MAX_SOURCE_BYTES = 2**32 - 1
 
 
 def canonical(value):
@@ -76,7 +81,7 @@ def validate_plan(plan, expected_digest):
     require(set(plan) == {"schema", "profile", "mix_revision_id", "mixer_revision",
                           "wrapper_revision", "sample_rate", "song_start_sample", "sample_count",
                           "tracks", "master_policy"}, "unsupported MIX plan fields")
-    require(type(plan["schema"]) is int and plan["schema"] == 1 and plan["profile"] == PROFILE
+    require(type(plan["schema"]) is int and plan["schema"] == 1 and plan["profile"] in (PROFILE, SONG_PROFILE)
             and plan["mixer_revision"] == MIXER_PIN and plan["wrapper_revision"] == WRAPPER_PIN,
             "unsupported MIX profile or pin")
     uid(plan["mix_revision_id"])
@@ -84,11 +89,16 @@ def validate_plan(plan, expected_digest):
             and plan["master_policy"] == "v1-automatic-no-reference-target-minus15",
             "unsupported rate or mastering policy")
     integer(plan["song_start_sample"], 0, 48000 * 86400)
-    integer(plan["sample_count"], 48000, 48000 * 60)
-    # This first slice intentionally uses the existing millisecond extractor.
-    # No rounding of an unrepresentable sample position is permitted.
-    require(plan["song_start_sample"] % 48 == 0 and plan["sample_count"] % 48 == 0,
-            "window is outside exact millisecond extraction profile")
+    song = plan["profile"] == SONG_PROFILE
+    integer(plan["sample_count"], 1600 if song else 48000, SONG_MAX_SAMPLES if song else 48000 * 60)
+    if song:
+        require(plan["sample_count"] % 1600 == 0, "song window is not frame exact")
+        require(plan["song_start_sample"] + plan["sample_count"] <= 48000 * 86400,
+                "song window exceeds source endpoint")
+    else:
+        # Keep the historical millisecond extractor and its validation unchanged.
+        require(plan["song_start_sample"] % 48 == 0 and plan["sample_count"] % 48 == 0,
+                "window is outside exact millisecond extraction profile")
     require(isinstance(plan["tracks"], list) and len(plan["tracks"]) == 2, "two tracks required")
     ids = []
     for row in plan["tracks"]:
@@ -98,9 +108,9 @@ def validate_plan(plan, expected_digest):
         ids.append(row["representation_id"])
         require(isinstance(row["sha256"], str) and len(row["sha256"]) == 64
                 and all(c in "0123456789abcdef" for c in row["sha256"]), "invalid source hash")
-        integer(row["size_bytes"], 1, 100000000)
+        integer(row["size_bytes"], 1, SONG_MAX_SOURCE_BYTES if song else 100000000)
         integer(row["offset_samples"], -48000 * 86400, 48000 * 86400)
-        require(row["offset_samples"] % 48 == 0, "offset not representable without rounding")
+        require(song or row["offset_samples"] % 48 == 0, "offset not representable without rounding")
         require(row["role"] in {"bass", "keys", "guitar_electric", "synth", "vocal"}
                 and type(row["mute"]) is bool and type(row["fader_db"]) in (int, float)
                 and math.isfinite(row["fader_db"]) and -60 <= row["fader_db"] <= 12,
@@ -163,7 +173,7 @@ def verify_master(path, expected, plan, plan_sha):
     require(set(expected) == {"schema", "profile", "mix_revision_id", "mix_plan_sha256",
                               "mixer_revision", "wrapper_revision", "master", "meter",
                               "applied_controls_sha256"}, "invalid master manifest")
-    require(expected["schema"] == 1 and expected["profile"] == PROFILE
+    require(expected["schema"] == 1 and expected["profile"] == plan["profile"]
             and expected["mix_revision_id"] == plan["mix_revision_id"]
             and expected["mix_plan_sha256"] == plan_sha
             and expected["mixer_revision"] == MIXER_PIN and expected["wrapper_revision"] == WRAPPER_PIN,
@@ -171,6 +181,8 @@ def verify_master(path, expected, plan, plan_sha):
     master = expected["master"]
     require(set(master) == {"sha256", "size_bytes", "sample_rate", "channels",
                            "frames", "sample_width", "codec"}, "invalid PCM manifest")
+    if plan["profile"] == SONG_PROFILE:
+        integer(master["size_bytes"], 1, SONG_MAX_MASTER_BYTES)
     identity(path, master)
     info = pcm_master_info(path)
     require(info == {k: master[k] for k in info} and info["frames"] == plan["sample_count"]
@@ -200,9 +212,59 @@ def verify_bound_master(path, manifest, plan, plan_sha, binding):
     return verify_master(path, manifest, plan, plan_sha)
 
 
+def song_extract_timeout(sample_count):
+    """Bounded local phase watchdog, not a grant or admission lifetime."""
+    integer(sample_count, 1600, SONG_MAX_SAMPLES)
+    require(sample_count % 1600 == 0, "song window is not frame exact")
+    return (4 * sample_count + 47999) // 48000 + 300
+
+
+def song_window_command(ffmpeg, source, source_start, overlap, delay, count, channels, target):
+    """Cut integer PCM samples at 48 kHz, without floating-point seeks or ms rounding."""
+    integer(count, 1600, SONG_MAX_SAMPLES)
+    require(count % 1600 == 0 and channels in (1, 2), "invalid song extraction shape")
+    integer(source_start, 0, 48000 * 86400 * 2)
+    integer(overlap, 0, count)
+    integer(delay, 0, 48000 * 86400 * 2)
+    command = [str(ffmpeg), "-v", "error", "-xerror", "-nostdin", "-y"]
+    if overlap:
+        require(delay + overlap <= count, "song overlap outside window")
+        command += ["-i", str(source)]
+        filters = (f"atrim=start_sample={source_start}:end_sample={source_start + overlap},"
+                   f"asetpts=PTS-STARTPTS,adelay={delay}S:all=1,apad=whole_len={count},"
+                   f"atrim=end_sample={count}")
+    else:
+        layout = "mono" if channels == 1 else "stereo"
+        command += ["-f", "lavfi", "-i", f"anullsrc=r=48000:cl={layout}"]
+        filters = f"atrim=end_sample={count}"
+    return command + ["-vn", "-af", filters, "-ac", str(channels), "-ar", "48000",
+                      "-c:a", "pcm_f32le", str(target)]
+
+
+def verify_extracted_window(source, out, *, source_start, overlap, delay, count, channels):
+    """Independent sample oracle, shared by both profiles; never trust the filter graph."""
+    import soundfile as sf
+    import numpy as np
+    with sf.SoundFile(str(source)) as original, sf.SoundFile(str(out)) as extracted:
+        position = 0
+        while position < count:
+            block_count = min(65536, count - position)
+            wanted = np.zeros((block_count, channels), dtype=np.float32)
+            a, b = max(position, delay), min(position + block_count, delay + overlap)
+            if b > a:
+                original.seek(source_start + a - delay)
+                block = original.read(b-a, dtype="float32", always_2d=True)
+                require(len(block) == b-a, "source PCM window truncated")
+                wanted[a-position:b-position] = block
+            actual = extracted.read(block_count, dtype="float32", always_2d=True)
+            require(np.array_equal(wanted, actual), "extracted PCM samples differ from authorized window")
+            position += block_count
+
+
 def execute(plan, plan_sha, sources, root, v1, mixer, ffmpeg, ffprobe):
     """One fresh worker/process; trusted private paths from caller, no remote I/O."""
     validate_plan(plan, plan_sha)
+    song = plan["profile"] == SONG_PROFILE
     require(set(sources) == {x["representation_id"] for x in plan["tracks"]}, "missing or extra staged source")
     require(root.is_dir() and not any(root.iterdir()), "fresh private work directory required")
     for tool in (ffmpeg, ffprobe):
@@ -211,7 +273,9 @@ def execute(plan, plan_sha, sources, root, v1, mixer, ffmpeg, ffprobe):
     for row in plan["tracks"]:
         source = sources[row["representation_id"]]
         identity(source, row)
-        info = pcm_info(source)
+        # For song sources verify the entire RIFF structure, including WAVE extensible.
+        # Legacy keeps its original wave parser and behavior.
+        info = pcm_master_info(source) if song else pcm_info(source)
         require(info["sample_rate"] == 48000 and info["channels"] in (1, 2)
                 and info["sample_width"] in (2, 3), "unsupported source PCM")
         original_info[row["representation_id"]] = info
@@ -225,7 +289,6 @@ def execute(plan, plan_sha, sources, root, v1, mixer, ffmpeg, ffprobe):
     from mixer_adapter.single_song import SingleSongMix
     import track_types
     import soundfile as sf
-    import numpy as np
 
     tracks = root / "tracks"
     tracks.mkdir()
@@ -238,14 +301,20 @@ def execute(plan, plan_sha, sources, root, v1, mixer, ffmpeg, ffprobe):
         source_start = max(0, start - offset)
         overlap = max(0, min(end, offset + source_frames) - max(start, offset))
         delay = max(0, offset - start)
-        require(source_start % 48 == 0 and overlap % 48 == 0 and delay % 48 == 0,
-                "source window would be rounded")
         name = f"track-{index}.wav"
         out = tracks / name
-        command = window_command(str(ffmpeg), str(sources[rid]), source_start / 48000,
-                                 overlap / 48000, delay // 48, plan["sample_count"] / 48000,
-                                 original_info[rid]["channels"], 48000, str(out))
-        subprocess.run(command, check=True, timeout=60)
+        if song:
+            command = song_window_command(ffmpeg, sources[rid], source_start, overlap, delay,
+                                          plan["sample_count"], original_info[rid]["channels"], out)
+            timeout = song_extract_timeout(plan["sample_count"])
+        else:
+            require(source_start % 48 == 0 and overlap % 48 == 0 and delay % 48 == 0,
+                    "source window would be rounded")
+            command = window_command(str(ffmpeg), str(sources[rid]), source_start / 48000,
+                                     overlap / 48000, delay // 48, plan["sample_count"] / 48000,
+                                     original_info[rid]["channels"], 48000, str(out))
+            timeout = 60
+        subprocess.run(command, check=True, timeout=timeout)
         info = sf.info(str(out))
         print("EXTRACTED_PCM=" + canonical(dict(format=info.format, subtype=info.subtype,
              sample_rate=info.samplerate, frames=info.frames, channels=info.channels)), flush=True)
@@ -255,20 +324,8 @@ def execute(plan, plan_sha, sources, root, v1, mixer, ffmpeg, ffprobe):
         # A WAVEX container is not a lossy codec. Independently validate the
         # exact physical sample sequence (PCM16/24 fit exactly in float32).
         # Check before DSP, in bounded blocks, including intentional silence.
-        with sf.SoundFile(str(sources[rid])) as original, sf.SoundFile(str(out)) as extracted:
-            position = 0
-            while position < plan["sample_count"]:
-                count = min(65536, plan["sample_count"] - position)
-                wanted = np.zeros((count, info.channels), dtype=np.float32)
-                a, b = max(position, delay), min(position + count, delay + overlap)
-                if b > a:
-                    original.seek(source_start + a - delay)
-                    block = original.read(b-a, dtype="float32", always_2d=True)
-                    require(len(block) == b-a, "source PCM window truncated")
-                    wanted[a-position:b-position] = block
-                actual = extracted.read(count, dtype="float32", always_2d=True)
-                require(np.array_equal(wanted, actual), "extracted PCM samples differ from authorized window")
-                position += count
+        verify_extracted_window(sources[rid], out, source_start=source_start, overlap=overlap,
+                                delay=delay, count=plan["sample_count"], channels=info.channels)
         roles[name] = {"type": row["role"], "side": "", "chosen": True}
         faders[name], mutes[name] = row["fader_db"], row["mute"]
     job = SingleSongMix(tracks, root / "mix", track_types=track_types.validate(roles))
@@ -311,11 +368,13 @@ def seal_master(master, root, plan, plan_sha, lufs, peak, controls_sha):
             "wrong final master PCM")
     require(math.isfinite(lufs) and math.isfinite(peak) and peak <= -1.0,
             "master meter failed")
+    if plan["profile"] == SONG_PROFILE:
+        integer(master.stat().st_size, 1, SONG_MAX_MASTER_BYTES)
     # Rename only actual verified WAV within this new private attempt.
     candidate = root / "master.wav"
     require(not candidate.exists(), "candidate exists")
     master.rename(candidate)
-    manifest = dict(schema=1, profile=PROFILE, mix_revision_id=plan["mix_revision_id"],
+    manifest = dict(schema=1, profile=plan["profile"], mix_revision_id=plan["mix_revision_id"],
                     mix_plan_sha256=plan_sha, mixer_revision=MIXER_PIN, wrapper_revision=WRAPPER_PIN,
                     master=dict(info, sha256=digest(candidate),
                                 size_bytes=candidate.stat().st_size),

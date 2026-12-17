@@ -3,7 +3,7 @@ from dataclasses import dataclass, field
 import re
 from montara_core.domain.projects import InvalidValue, validate_id
 from montara_core.domain.jobs import validate_key
-from montara_core.domain.companion import CAPABILITY, PROTOCOL, FRAME_CAPABILITY
+from montara_core.domain.companion import CAPABILITY, PROTOCOL, FRAME_CAPABILITY, SONG_CAPABILITY
 from urllib.parse import urlsplit
 from montara_core.domain.mix import MIX_CAPABILITY
 
@@ -67,7 +67,7 @@ def validate_origin_environment(origin, environment):
         raise InvalidValue("invalid origin") from None
 
 
-def negotiate(low, high, offered, *, lifecycle=False, frame_recipes=False, mix_enabled=False):
+def negotiate(low, high, offered, *, lifecycle=False, frame_recipes=False, mix_enabled=False, full_song=False):
     if (type(low) is not int or type(high) is not int or not 1<=low<=PROTOCOL<=high<=65535
         or not isinstance(offered,list) or len(offered)>32
         or any(not isinstance(v,str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,80}",v) for v in offered)
@@ -78,4 +78,6 @@ def negotiate(low, high, offered, *, lifecycle=False, frame_recipes=False, mix_e
         supported |= {FRAME_CAPABILITY}
     if lifecycle and mix_enabled and (CAPABILITIES | {LIFECYCLE}).issubset(offered):
         supported |= {MIX_CAPABILITY}
+    if full_song and frame_recipes and mix_enabled and lifecycle and (CAPABILITIES | {LIFECYCLE, MIX_CAPABILITY}).issubset(offered):
+        supported |= {SONG_CAPABILITY}
     return sorted(supported.intersection(offered))

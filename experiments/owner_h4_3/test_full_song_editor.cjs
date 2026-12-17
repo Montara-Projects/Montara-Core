@@ -1,0 +1,13 @@
+"use strict";
+const assert=require("node:assert/strict");
+const editor=require("./frame-editor.js");
+const rep="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+const sourceFrames={[rep]:23400};
+const legacy={songFrames:23400,sourceFrames};
+const song={...legacy,profile:"stage-frame-song-v1"};
+const shots=Array.from({length:31},(_,i)=>({representation_id:rep,song_start_frame:i*600,source_start_frame:i*600,frame_count:i===30?5400:600}));
+assert.equal(editor.validate(shots,legacy),false);
+assert.equal(editor.validate(shots,song),true);
+assert.equal(editor.validate(editor.split(shots,0,300,song),song),true);
+assert.equal(editor.validate([{...shots[0],source_start_frame:23400},...shots.slice(1)],song),false);
+console.log("full-song editor: legacy limit, 31 cuts, split and coverage PASS");

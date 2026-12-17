@@ -12,11 +12,19 @@ import stat
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes,serialization
 from cryptography.hazmat.primitives.asymmetric import ec
-from issuer import LabIssuer,IssuerError,utc,digest_spki,_name,_key_usage
+from issuer import LabIssuer,IssuerError,utc,digest_spki,_name,_key_usage,MAX_VALIDITY
 
 CA_SECONDS=7*86400
 LEGACY_POLICY="h43-7d-v1"
 EPOCH_POLICY="h44-180d-v1"
+LEAF_LAB_POLICY="leaf-24h-v1"
+LEAF_BETA_POLICY="leaf-7d-v1"
+
+
+def leaf_seconds(ca_policy,leaf_policy):
+    require(type(leaf_policy) is str and leaf_policy in (LEAF_LAB_POLICY,LEAF_BETA_POLICY))
+    require(leaf_policy!=LEAF_BETA_POLICY or ca_policy==EPOCH_POLICY)
+    return MAX_VALIDITY if leaf_policy==LEAF_LAB_POLICY else 7*86400
 
 
 def policy_seconds(policy):
@@ -83,9 +91,10 @@ def _encode(key,cert):
         "certificate":cert.public_bytes(serialization.Encoding.PEM).decode("ascii")},
         sort_keys=True,separators=(",",":"))+"\n").encode("ascii")
 
-def _decode(raw,pin,now,policy=LEGACY_POLICY):
+def _decode(raw,pin,now,policy=LEGACY_POLICY,*,leaf_policy=LEAF_LAB_POLICY):
     require(type(pin) is str and PIN.fullmatch(pin) is not None)
     try:
+        leaf_limit=leaf_seconds(policy,leaf_policy)
         obj=json.loads(raw)
         require(type(obj) is dict and set(obj)=={"format","private_key","certificate"} and type(obj["format"]) is int and obj["format"]==1)
         key=serialization.load_pem_private_key(obj["private_key"].encode("ascii"),password=None)
@@ -108,6 +117,7 @@ def _decode(raw,pin,now,policy=LEGACY_POLICY):
             and (cert.not_valid_after_utc-cert.not_valid_before_utc).total_seconds()==policy_seconds(policy)+60)
         result=object.__new__(PersistentIssuer)
         result._key=key;result._ca=cert;result.ca_expires_at=int(cert.not_valid_after_utc.timestamp())
+        result._leaf_limit=leaf_limit
         return result
     except Exception:
         raise IssuerError("private authority invalid or unavailable") from None
@@ -115,6 +125,11 @@ def _decode(raw,pin,now,policy=LEGACY_POLICY):
 class PersistentIssuer(LabIssuer):
     def __init__(self,*args,**kwargs):
         raise IssuerError("use explicit initialize or load")
+
+    def _max_leaf_validity(self):
+        # Only the trusted composition loading the existing private CA selects this.
+        # Never a request/CSR field or a change to the CA custody record.
+        return self._leaf_limit
 
     @property
     def ca_sha256(self):
@@ -140,8 +155,8 @@ class PersistentIssuer(LabIssuer):
             raise IssuerError("authority initialization refused; preserve partial state") from None
 
     @classmethod
-    def load(cls,path,*,expected_ca_sha256,now,policy=LEGACY_POLICY):
-        try:return _decode(_bytes(path),expected_ca_sha256,now,policy)
+    def load(cls,path,*,expected_ca_sha256,now,policy=LEGACY_POLICY,leaf_policy=LEAF_LAB_POLICY):
+        try:return _decode(_bytes(path),expected_ca_sha256,now,policy,leaf_policy=leaf_policy)
         except Exception:raise IssuerError("authority load refused; no regeneration") from None
 
 def copy_authority(source,destination,*,expected_ca_sha256,now,policy=LEGACY_POLICY):

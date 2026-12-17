@@ -11,6 +11,10 @@ CAPABILITY = "export.stage-engineering-v0"
 PROFILE = "stage-engineering-v0"
 FRAME_CAPABILITY = "export.stage-frame-v1"
 FRAME_PROFILE = "stage-frame-v1"
+SONG_FRAME_PROFILE = "stage-frame-song-v1"
+SONG_CAPABILITY = "song.full.v1"
+SONG_MAX_CANDIDATE_BYTES = 2 * 1024**3
+SONG_DEFAULT_ORIGINAL_BYTES = 8 * 1024**3
 MAX_TTL = 300
 MAX_CANDIDATE_BYTES = 256 * 1024 * 1024
 
