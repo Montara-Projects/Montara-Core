@@ -5,13 +5,16 @@ param(
     [Parameter(Mandatory=$true)][string]$Root,
     [Parameter(Mandatory=$true)][ValidatePattern('^[0-9a-f]{40}$')][string]$RecipeCommit,
     [Parameter(Mandatory=$true)][ValidatePattern('^[0-9a-f]{40}$')][string]$RecipeTree,
-    [ValidateSet('Plan','Build','Verify','Session')][string]$Mode='Plan',
+    [Parameter(Mandatory=$true)][ValidatePattern('^[0-9a-f]{64}$')][string]$CoreManifestSha256,
+    [ValidateSet('Plan','Build','Verify','Session','Maintenance')][string]$Mode='Plan',
     [string]$Approval,
     [string]$Closure,
     [string]$ClosureSha256,
     [string]$ManifestSha256,
     [string]$SealSha256,
     [string]$Config,
+    [string]$MaintenancePlan,
+    [string]$PlanSha256,
     [string]$ConfigSha256
 )
 $ErrorActionPreference='Stop'
@@ -57,7 +60,7 @@ try{
     $tree=& $git -C $recipe rev-parse 'HEAD^{tree}';Need ($LASTEXITCODE -eq 0 -and $tree -ceq $RecipeTree) 'recipe tree'
     $dirty=& $git -C $recipe status --porcelain --untracked-files=all;Need ($LASTEXITCODE -eq 0 -and !$dirty) 'recipe clean'
     $prep=Join-Path $here 'prepare.py';Plain $prep
-    $common=@('-I','-B',$prep,'--root',$Root,'--recipe-commit',$RecipeCommit,'--recipe-tree',$RecipeTree)
+    $common=@('-I','-B',$prep,'--root',$Root,'--recipe-commit',$RecipeCommit,'--recipe-tree',$RecipeTree,'--core-manifest-sha256',$CoreManifestSha256)
     if($Mode -eq 'Plan'){
         RunPython $py ($common+@('--mode','plan'))
     }elseif($Mode -eq 'Build'){
@@ -74,7 +77,13 @@ try{
         Write-Output 'H43_UPDATE_BLOCK=PASS; ACTIVATION=NO; AV=0'
     }else{
         Digest $ManifestSha256;Digest $SealSha256
-        if($Mode -eq 'Session'){
+        if($Mode -eq 'Maintenance'){
+            Need ($Approval -ceq 'FER_APPROVED_H44_LEAF_7D_MAINTENANCE') 'maintenance authorization'
+            Digest $PlanSha256;Plain $MaintenancePlan
+            Need ((Hash $MaintenancePlan) -ceq $PlanSha256) 'maintenance plan digest'
+            RunPython $py ($common+@('--mode','maintenance','--manifest-sha256',$ManifestSha256,'--seal-sha256',$SealSha256,
+                                  '--maintenance-plan',$MaintenancePlan,'--plan-sha256',$PlanSha256,'--approval',$Approval))
+        }elseif($Mode -eq 'Session'){
             Need ($Approval -ceq 'FER_APPROVED_H43_PHYSICAL_SESSION') 'session authorization'
             Digest $ConfigSha256;Plain $Config
             Need ((Hash $Config) -ceq $ConfigSha256) 'session config digest'

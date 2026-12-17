@@ -30,6 +30,8 @@ struct Release: Codable {
     var python: String { "runtime/bin/python3.12" }
     var prepare: String { recipe + "/release/companion-h4.3/mac_prepare.py" }
     var decision: String { update + "/mac-build-decision.json" }
+    var provenance: String { update + "/song-core-provenance.json" }
+    var coreWheel: String { update + "/core-wheel/montara_core-0.1.0-py3-none-any.whl" }
     func validate() throws {
         #if MONTARA_PRIVATE_QA
         guard schema == 2, team_id.isEmpty, session_authority_public_key != nil,
@@ -46,7 +48,8 @@ struct Release: Codable {
               !files.isEmpty, files.count <= 100000,
               files[python]?.executable == true, files[prepare] != nil,
               files["mac-profile.json"]?.sha256 == profile_sha256,
-              files[decision]?.sha256 == closure_sha256 else { throw Refusal.invalidRelease }
+              files[decision]?.sha256 == closure_sha256,
+              files[provenance] != nil, files[coreWheel] != nil else { throw Refusal.invalidRelease }
         var total: UInt64 = 0
         for (path, row) in files {
             guard safeRelative(path), permitted(path), hex(row.sha256, 64), row.bytes <= 2 * 1024 * 1024 * 1024 else { throw Refusal.invalidRelease }
@@ -79,17 +82,17 @@ struct Release: Codable {
     func permittedDirectory(_ path: String) -> Bool {
         let roots = ["runtime", "media", "git", "notices", "wheels", "checkouts/renderer",
                      "checkouts/engine", "checkouts/mix-wrapper-h43", "checkouts/mixer-h43", recipe]
-        return roots.contains { $0 == path || $0.hasPrefix(path + "/") || path.hasPrefix($0 + "/") }
+        return path == update + "/core-wheel" || roots.contains { $0 == path || $0.hasPrefix(path + "/") || path.hasPrefix($0 + "/") }
     }
     func permitted(_ path: String) -> Bool {
-        path == "mac-profile.json" || path == decision ||
+        path == "mac-profile.json" || path == decision || path == provenance || path == coreWheel ||
         [ "runtime/", "media/", "git/", "notices/", "wheels/",
           "checkouts/renderer/", "checkouts/engine/", "checkouts/mix-wrapper-h43/", "checkouts/mixer-h43/", recipe + "/" ].contains { path.hasPrefix($0) }
     }
     func args(root: URL, mode: String) -> [String] {
         ["-I", "-B", root.appendingPathComponent(prepare).path,
          "--root", root.path, "--recipe-commit", recipe_commit, "--recipe-tree", recipe_tree,
-         "--profile-sha256", profile_sha256, "--mode", mode]
+         "--profile-sha256", profile_sha256, "--core-manifest-sha256", files[provenance]?.sha256 ?? "", "--mode", mode]
     }
 }
 func hex(_ s: String, _ count: Int) -> Bool {

@@ -16,6 +16,7 @@ SLOT=APP.parent
 ROOT=SLOT.parent.parent
 sys.path.insert(0,str(HERE))
 import protected_release as protected
+import song_release as song_release
 CORE,TREE=protected.CORE,protected.TREE
 BASE_PY="4d6f5f81a4bca11191c4c7c6b43632694d0a4ce74e068619d8fdc161d469859a"
 GIT="177bc8a9af84fa3a400c694c975fda731d048279c074e1a93947ce8b067ebb48"
@@ -88,12 +89,20 @@ def preflight(expected_manifest,*,seal_sha=None,maintenance_only=False):
         need(sha(manifest)==expected_manifest==SLOT.name,"candidate identity")
         m=read(manifest)
         runtime=target();expected_tools=tools()
-    protected.verify_slot_manifest(m)
-    protected.verify_wheel(SLOT/"wheels"/protected.WHEEL)
+    embedded=HERE/song_release.PROVENANCE
+    native.verify_private(embedded)
+    provenance=song_release.source_manifest(embedded,m["core_manifest_sha256"])
+    song_release.verify_slot_manifest(m,provenance)
+    song_release.verify_wheel(SLOT/"wheels"/song_release.WHEEL,provenance)
     protected.verify_provenance(HERE/"protected-bundle-manifest.json")
+    if not macos:
+        prior=ROOT/"slots"/song_release.SLOT08
+        native.verify_private(prior/"installed.json")
+        need(sha(prior/"installed.json")==song_release.SLOT08_SEAL and
+             sha(prior/"manifest.json")==song_release.SLOT08,"accepted slot08 seal")
     need(m["format"]==6 and m["scope"]==(native.SCOPE if macos else "private-synthetic-windows") and
-         m["core_commit"]==CORE and m["core_tree"]==TREE and m["layout"]=="short-v1" and
-         m["baseline_seal_sha256"]==(None if macos else BASE_SEAL) and m["runtime"]==runtime and m["tools"]==expected_tools,
+         m["layout"]=="short-v1" and
+         m["baseline_seal_sha256"]==(None if macos else song_release.SLOT08_SEAL) and m["runtime"]==runtime and m["tools"]==expected_tools,
          "manifest profile")
     compatibility=m["compatibility"]
     legacy_caps=["lifecycle.v1","mix.pcm.v1","export.stage-frame-v1"]
@@ -147,7 +156,7 @@ def preflight(expected_manifest,*,seal_sha=None,maintenance_only=False):
         need(Path(mod.__file__).resolve()==APP/folder/(name+".py"),"client import outside slot")
     if macos:
         from mac_wheel_plan import load_closure
-        plan,rows=load_closure()
+        plan,rows=load_closure(core_row=provenance['wheel'])
         need(m["wheels"]=={k:{f:v[f] for f in ("file","version","bytes","sha256")} for k,v in rows.items()},
              "Mac wheel closure")
         native.mapped_images(ROOT,SLOT,site/"_soundfile_data/libsndfile_arm64.dylib")
