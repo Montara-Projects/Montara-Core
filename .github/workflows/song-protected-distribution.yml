@@ -1,0 +1,32 @@
+name: Protected song distribution source delta
+on:
+  push:
+    branches: [compi-006/song-protected-distribution]
+permissions:
+  contents: read
+jobs:
+  provenance-fixture:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Parse only changed Python recipes and run synthetic provenance fixture
+        shell: bash
+        run: |
+          cd release/companion-h4.3
+          python3 -B -c 'import ast,pathlib; paths=[pathlib.Path(x) for x in ("prepare.py","mac_prepare.py","slot_runtime.py","mac_wheel_plan.py","song_release.py","test_song_release_fixture.py","mac-graphical/assemble.py","mac-graphical/assemble_private.py")]; [ast.parse(x.read_text(),filename=str(x)) for x in paths]; print("RECIPE_AST=PASS")'
+          python3 -B test_song_release_fixture.py
+      - name: Parse Windows entrypoint only
+        shell: pwsh
+        run: |
+          $tokens=$null; $errors=$null
+          [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PWD 'release/companion-h4.3/update.ps1'),[ref]$tokens,[ref]$errors) | Out-Null
+          if ($errors.Count -ne 0) { throw 'PowerShell parse failed' }
+          Write-Output 'WINDOWS_ENTRYPOINT_SYNTAX=PASS'
+  mac-source-parse:
+    runs-on: macos-14
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Swift parse only, no compilation or application build
+        run: swiftc -frontend -parse release/companion-h4.3/mac-graphical/Release.swift
