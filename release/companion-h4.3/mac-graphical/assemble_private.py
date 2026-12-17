@@ -15,6 +15,8 @@ import sys
 sys.path.insert(0,str(Path(__file__).resolve().parent))
 from assemble import (HERE,RECIPE,SCOPE,need,sha,hexid,read,command,inventory,headroom)
 from private_media import expected_rows
+sys.path.insert(0,str(HERE.parent))
+import song_release as song
 
 def canonical(x):
     return json.dumps(x,sort_keys=True,separators=(",",":"),ensure_ascii=True).encode("ascii")
@@ -55,10 +57,15 @@ def main():
          rows["mac-profile.json"]["sha256"]==d["profile_sha256"] and
          rows["updates/"+rev+"/mac-build-decision.json"]["sha256"]==d["closure_sha256"] and
          "notices/fixture-manifest.json" in rows and not rows["notices/fixture-manifest.json"]["executable"],"approved seed pins")
-    need(read(a.seed/"updates"/rev/"mac-build-decision.json")=={"schema":1,"scope":SCOPE,"status":"GO_PRIVATE_BUILD",
-         "recipe_commit":rev,"recipe_tree":tree,"profile_sha256":d["profile_sha256"]},"ordinary Build decision")
+    update=a.seed/"updates"/rev
+    provenance=song.source_manifest(update/song.PROVENANCE,rows["updates/"+rev+"/"+song.PROVENANCE]["sha256"])
+    song.verify_source(provenance,command,"/usr/bin/git",RECIPE)
+    song.verify_wheel(song.wheel_path(update),provenance,RECIPE/"src")
+    need(read(update/"mac-build-decision.json")=={"schema":2,"scope":SCOPE,"status":"GO_PRIVATE_BUILD",
+         "recipe_commit":rev,"recipe_tree":tree,"profile_sha256":d["profile_sha256"],**song.pins(provenance),
+         "baseline_manifest_sha256":None,"baseline_seal_sha256":None},"ordinary Build decision")
     manifest={"schema":2,"scope":SCOPE,"team_id":"",**{k:d[k] for k in ("recipe_commit","recipe_tree","profile_sha256",
-        "closure_sha256","session_authority_public_key")},"build_headroom_bytes":headroom(a.seed)+256*1024**2,**inv}
+        "closure_sha256","session_authority_public_key")},"build_headroom_bytes":headroom(a.seed,rev)+256*1024**2,**inv}
     os.umask(0o077)
     a.output.mkdir(mode=0o700)
     content=a.output/"Contents";content.mkdir()

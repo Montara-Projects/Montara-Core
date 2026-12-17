@@ -41,7 +41,9 @@ def command(args,cwd=None):
 def inventory(seed,revision):
     allowed=("runtime/","media/","git/","notices/","wheels/","checkouts/renderer/","checkouts/engine/",
              "checkouts/mix-wrapper-h43/","checkouts/mixer-h43/","updates/"+revision+"/recipe/")
-    exact={"mac-profile.json","updates/"+revision+"/mac-build-decision.json"}
+    exact={"mac-profile.json","updates/"+revision+"/mac-build-decision.json",
+           "updates/"+revision+"/song-core-provenance.json",
+           "updates/"+revision+"/core-wheel/montara_core-0.1.0-py3-none-any.whl"}
     rows={};directories=[];folded={};total=0
     for parent,dirs,files in os.walk(seed,followlinks=False):
         for name in sorted(dirs+files):
@@ -63,10 +65,11 @@ def inventory(seed,revision):
             total+=st.st_size
             need(total<=12*1024**3 and len(rows)<=100000,"seed budget")
     return {"files":rows,"directories":sorted(directories)}
-def headroom(seed):
+def headroom(seed,revision):
     unpacked=0;compressed=0
     paths=list((seed/"wheels").glob("*.whl"))
-    need(len(paths)==26,"Mac combined wheels")
+    need(len(paths)==25 and not any(p.name.startswith("montara_core-") for p in paths),"Mac dependency wheels")
+    paths.append(seed/"updates"/revision/"core-wheel/montara_core-0.1.0-py3-none-any.whl")
     for p in paths:
         compressed+=p.stat().st_size
         with zipfile.ZipFile(p) as z:unpacked+=sum(x.file_size for x in z.infolist())
@@ -113,12 +116,21 @@ def main():
     need(command([git,"-C",staged,"rev-parse","HEAD"])==rev and
          command([git,"-C",staged,"rev-parse","HEAD^{tree}"])==tree and
          not command([git,"-C",staged,"status","--porcelain","--untracked-files=all"]),"exact staged recipe")
-    need(read(a.seed/"updates"/rev/"mac-build-decision.json")=={"schema":1,"scope":SCOPE,"status":"GO_PRIVATE_BUILD",
-         "recipe_commit":rev,"recipe_tree":tree,"profile_sha256":d["profile_sha256"]},"ordinary Build decision")
+    # Same protected source and wheel as the private QA assembler; commercial
+    # signing/notarization/admission policy is unchanged.
+    sys.path.insert(0,str(HERE.parent))
+    import song_release as song
+    update=a.seed/"updates"/rev
+    provenance=song.source_manifest(update/song.PROVENANCE,rows["updates/"+rev+"/"+song.PROVENANCE]["sha256"])
+    song.verify_source(provenance,command,git,RECIPE)
+    song.verify_wheel(song.wheel_path(update),provenance,RECIPE/"src")
+    need(read(update/"mac-build-decision.json")=={"schema":2,"scope":SCOPE,"status":"GO_PRIVATE_BUILD",
+         "recipe_commit":rev,"recipe_tree":tree,"profile_sha256":d["profile_sha256"],**song.pins(provenance),
+         "baseline_manifest_sha256":None,"baseline_seal_sha256":None},"ordinary Build decision")
     # All embedded binaries must already have been reviewed/signed from
     # inside out; this tool does not rewrite, strip or re-sign donor files.
     manifest={"schema":1,"scope":SCOPE,**{k:d[k] for k in ("recipe_commit","recipe_tree","profile_sha256",
-        "closure_sha256","team_id","session_authority_public_key")},"build_headroom_bytes":headroom(a.seed),**seed_inventory}
+        "closure_sha256","team_id","session_authority_public_key")},"build_headroom_bytes":headroom(a.seed,rev),**seed_inventory}
     os.umask(0o077)
     a.output.mkdir(mode=0o700)
     content=a.output/"Contents";content.mkdir()

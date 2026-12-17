@@ -28,7 +28,7 @@ def row(name,value):
          value["version"],"invalid wheel row")
     return {"name":name,"file":f,"version":value["version"],"bytes":value["bytes"],"sha256":value["sha256"]}
 
-def closure(plan,delta=None):
+def closure(plan,delta=None,*,core_row=None):
     """One exact name/version per distribution, no Windows wheel fallback."""
     common={**plan["historical"],**plan["additional"]}
     need("pywin32" in common and len(common)==26,"ordinary H43 wheel closure")
@@ -61,17 +61,17 @@ def closure(plan,delta=None):
                  value["file"]==NATIVE_DELTA[name] and value["version"]==common[name]["version"],
                  "Mac delta identity")
             known[name]=row(name,value)
-    core=row("montara-core",plan["core_wheel"])
+    core=row("montara-core",plan["core_wheel"] if core_row is None else core_row)
     need(core["file"]=="montara_core-0.1.0-py3-none-any.whl","protected Core wheel")
     known["montara-core"]=core
     return dict(sorted(known.items()))
 
-def load_closure(*,require_complete=True):
+def load_closure(*,require_complete=True,core_row=None):
     plan=json.loads((HERE/"wheel-plan.json").read_bytes())
     p=HERE/"mac-wheel-delta.json"
     delta=json.loads(p.read_bytes()) if p.is_file() else None
     need(not require_complete or delta is not None,"Mac native delta not yet reviewed")
-    return plan,closure(plan,delta)
+    return plan,closure(plan,delta,core_row=core_row)
 
 def check_wheels(folder,rows,*,allow_missing=False):
     """Read only the explicitly pinned basenames. Never scan another home."""
